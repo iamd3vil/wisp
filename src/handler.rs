@@ -1,17 +1,13 @@
-use std::collections::HashMap;
-use std::future::Future;
-use std::hash::{Hash, Hasher};
-use std::str::Split;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
 use crate::command::ServerCommand;
-use crate::error::ServerResult;
+use crate::dispatch_cache::DispatchCache;
+use crate::error::{ServerError, ServerResult};
+use crate::outbound::Sender;
 use crate::protocol::{self, ConnectOptions};
-use ahash::AHasher;
+use ahash::AHashMap;
 use bytes::Bytes;
-use dashmap::DashMap;
-use tokio::sync::{RwLock, mpsc};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Trait defining the callbacks for handling NATS client commands.
 /// Implement this trait to define the server's behavior.
@@ -24,7 +20,7 @@ pub trait NatsServerHandler: Send + Sync + 'static {
         &self,
         client_id: u64,
         options: &ConnectOptions,
-        sender: &mpsc::Sender<ServerCommand>,
+        sender: &Sender,
     ) -> impl Future<Output = ServerResult<()>> + Send;
 
     /// Called when a client issues a PUB command.
@@ -34,7 +30,7 @@ pub trait NatsServerHandler: Send + Sync + 'static {
         subject: &str,
         reply_to: Option<&str>,
         payload: Bytes,
-        sender: &mpsc::Sender<ServerCommand>,
+        sender: &Sender,
     ) -> impl Future<Output = ServerResult<()>> + Send;
 
     /// Called when a client issues a SUB command.
@@ -44,7 +40,7 @@ pub trait NatsServerHandler: Send + Sync + 'static {
         subject: &str,
         queue_group: Option<&str>,
         sid: &str,
-        sender: &mpsc::Sender<ServerCommand>,
+        sender: &Sender,
     ) -> impl Future<Output = ServerResult<()>> + Send;
 
     /// Called when a client issues an UNSUB command.
@@ -53,521 +49,331 @@ pub trait NatsServerHandler: Send + Sync + 'static {
         client_id: u64,
         sid: &str,
         max_msgs: Option<u64>,
-        sender: &mpsc::Sender<ServerCommand>,
+        sender: &Sender,
     ) -> impl Future<Output = ServerResult<()>> + Send;
 
     /// Called when a client issues a PING command.
     fn handle_ping(
         &self,
         client_id: u64,
-        sender: &mpsc::Sender<ServerCommand>,
+        sender: &Sender,
     ) -> impl Future<Output = ServerResult<()>> + Send;
 
     /// Called when a client issues a PONG command.
     fn handle_pong(
         &self,
         client_id: u64,
-        sender: &mpsc::Sender<ServerCommand>,
+        sender: &Sender,
     ) -> impl Future<Output = ServerResult<()>> + Send;
 
     /// Called when a client connection is closed (normally or due to error).
     fn handle_disconnect(&self, client_id: u64) -> impl Future<Output = ()> + Send;
 }
 
-#[derive(Debug, Default)]
-struct WildcardSidNode {
-    sid: Option<Arc<str>>,
-    multi_level_sid: Option<Arc<str>>,
-    star_child: Option<Box<WildcardSidNode>>,
-    token_children: HashMap<String, WildcardSidNode>,
-}
-
-impl WildcardSidNode {
-    fn is_empty(&self) -> bool {
-        self.sid.is_none()
-            && self.multi_level_sid.is_none()
-            && self.star_child.is_none()
-            && self.token_children.is_empty()
-    }
-}
-
-#[derive(Debug, Default)]
-struct WildcardSidIndex {
-    root: WildcardSidNode,
-}
-
-impl WildcardSidIndex {
-    fn insert(&mut self, pattern: &str, sid: &str) {
-        let sid = Arc::<str>::from(sid);
-        Self::insert_recursive(&mut self.root, pattern.split('.'), &sid);
-    }
-
-    fn insert_recursive(node: &mut WildcardSidNode, mut tokens: Split<'_, char>, sid: &Arc<str>) {
-        let Some(token) = tokens.next() else {
-            node.sid = Some(Arc::clone(sid));
-            return;
-        };
-
-        if token == ">" {
-            node.multi_level_sid = Some(Arc::clone(sid));
-            return;
-        }
-
-        if token == "*" {
-            let child = node
-                .star_child
-                .get_or_insert_with(|| Box::new(WildcardSidNode::default()));
-            Self::insert_recursive(child.as_mut(), tokens, sid);
-            return;
-        }
-
-        let child = node.token_children.entry(token.to_string()).or_default();
-        Self::insert_recursive(child, tokens, sid);
-    }
-
-    fn remove(&mut self, pattern: &str, sid: &str) {
-        let _ = Self::remove_recursive(&mut self.root, pattern.split('.'), sid);
-    }
-
-    fn remove_recursive(
-        node: &mut WildcardSidNode,
-        mut tokens: Split<'_, char>,
-        sid: &str,
-    ) -> bool {
-        let Some(token) = tokens.next() else {
-            if node.sid.as_deref() == Some(sid) {
-                node.sid = None;
-            }
-            return node.is_empty();
-        };
-
-        if token == ">" {
-            if node.multi_level_sid.as_deref() == Some(sid) {
-                node.multi_level_sid = None;
-            }
-            return node.is_empty();
-        }
-
-        if token == "*" {
-            let remove_star_child = if let Some(star_child) = node.star_child.as_mut() {
-                Self::remove_recursive(star_child.as_mut(), tokens, sid)
-            } else {
-                false
-            };
-
-            if remove_star_child {
-                node.star_child = None;
-            }
-
-            return node.is_empty();
-        }
-
-        let remove_token_child = if let Some(token_child) = node.token_children.get_mut(token) {
-            Self::remove_recursive(token_child, tokens, sid)
-        } else {
-            false
-        };
-
-        if remove_token_child {
-            node.token_children.remove(token);
-        }
-
-        node.is_empty()
-    }
-
-    fn resolve(&self, subject: &str) -> Option<Arc<str>> {
-        Self::resolve_recursive(&self.root, subject.split('.'))
-    }
-
-    fn resolve_recursive(node: &WildcardSidNode, mut tokens: Split<'_, char>) -> Option<Arc<str>> {
-        let Some(token) = tokens.next() else {
-            if let Some(sid) = node.sid.as_ref() {
-                return Some(Arc::clone(sid));
-            }
-            return node.multi_level_sid.as_ref().map(Arc::clone);
-        };
-
-        let remaining = tokens;
-
-        if let Some(token_child) = node.token_children.get(token) {
-            if let Some(sid) = Self::resolve_recursive(token_child, remaining.clone()) {
-                return Some(sid);
-            }
-        }
-
-        if let Some(star_child) = node.star_child.as_ref() {
-            if let Some(sid) = Self::resolve_recursive(star_child.as_ref(), remaining.clone()) {
-                return Some(sid);
-            }
-        }
-
-        node.multi_level_sid.as_ref().map(Arc::clone)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.root.is_empty()
-    }
-}
-
-#[derive(Debug, Clone)]
-struct SubscriberDispatch {
+#[derive(Debug)]
+struct Subscription {
+    id: u64,
     client_id: u64,
-    sender: mpsc::Sender<ServerCommand>,
-    msg_header_prefix: Bytes,
+    sid: String,
+    subject: String,
+    queue: Option<String>,
+    sender: Sender,
+    echo: Arc<AtomicBool>,
+    active: AtomicBool,
+    delivered: AtomicU64,
+    limit: AtomicU64,
+}
+
+impl Subscription {
+    fn reserve(&self, publisher: u64) -> Option<bool> {
+        if !self.active.load(Ordering::Acquire)
+            || (self.client_id == publisher && !self.echo.load(Ordering::Relaxed))
+        {
+            return None;
+        }
+        let n = self.delivered.fetch_add(1, Ordering::Relaxed);
+        let limit = self.limit.load(Ordering::Acquire);
+        if n >= limit {
+            return None;
+        }
+        Some(n + 1 == limit)
+    }
 }
 
 #[derive(Debug)]
-struct CachedDispatch {
-    dispatches: Arc<Vec<SubscriberDispatch>>,
-    last_access_tick: AtomicU64,
+struct SubscriberDispatch {
+    subscription: Arc<Subscription>,
+    header: Bytes,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default)]
+struct QueueDispatch {
+    members: Vec<SubscriberDispatch>,
+    next: AtomicUsize,
+}
+
+#[derive(Debug, Default)]
+struct DispatchPlan {
+    broadcast: Vec<SubscriberDispatch>,
+    queues: Vec<QueueDispatch>,
+}
+
+#[derive(Debug)]
+struct RoutingTable {
+    next_id: u64,
+    // Index subscription IDs, not client IDs: overlapping subscriptions must
+    // each receive a delivery and each SID has its own lifetime and counter.
+    index: submap::SubMap<u64>,
+    subscriptions: AHashMap<u64, Arc<Subscription>>,
+    by_client: AHashMap<u64, AHashMap<String, u64>>,
+    echo: AHashMap<u64, Arc<AtomicBool>>,
+}
+
+impl RoutingTable {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            index: submap::SubMap::new()
+                .separator('.')
+                .wildcard(">")
+                .match_any("*"),
+            subscriptions: AHashMap::new(),
+            by_client: AHashMap::new(),
+            echo: AHashMap::new(),
+        }
+    }
+
+    fn remove(&mut self, id: u64) -> bool {
+        let Some(sub) = self.subscriptions.remove(&id) else {
+            return false;
+        };
+        sub.active.store(false, Ordering::Release);
+        self.index.unregister_client(&id);
+        if let Some(sids) = self.by_client.get_mut(&sub.client_id) {
+            sids.remove(&sub.sid);
+            if sids.is_empty() {
+                self.by_client.remove(&sub.client_id);
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug)]
+struct LastDispatch {
+    subject: String,
+    generation: u64,
+    plan: Option<Arc<DispatchPlan>>,
+}
+
+/// At most five 2 ms pauses per 1024 publications, across all recipients.
+#[derive(Debug, Default)]
+struct StallBudget {
+    publications: usize,
+    pauses: usize,
+}
+impl StallBudget {
+    fn reserve_pause(&mut self, pressured: bool) -> bool {
+        if self.publications == 1024 {
+            self.publications = 0;
+            self.pauses = 0;
+        }
+        self.publications += 1;
+        if pressured && self.pauses < 5 {
+            self.pauses += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct ClientHandler {
-    clients: Arc<DashMap<u64, mpsc::Sender<ServerCommand>>>,
+    routing: Arc<RwLock<RoutingTable>>,
+    generation: Arc<AtomicU64>,
+    cache: Arc<DispatchCache<DispatchPlan>>,
+    // Each connection gets its own two-hit last-subject cache. Repeated
+    // subjects avoid shared hash-table locks; changing subjects reuse storage.
+    last_dispatch: Mutex<Option<LastDispatch>>,
+    stall_budget: Mutex<StallBudget>,
+}
 
-    // Sharded subscription maps to reduce contention on hot paths
-    subscriptions: Arc<Vec<RwLock<submap::SubMap<u64>>>>,
-    // Dedicated shard for wildcard-first subscriptions (e.g., "*.foo", ">")
-    wildcard_subscriptions: Arc<RwLock<submap::SubMap<u64>>>,
-    wildcard_has_subscribers: Arc<AtomicBool>,
-
-    // Map from client_id to subject -> SID for exact SID lookup and UNSUB cleanup.
-    sid_map: Arc<DashMap<u64, DashMap<String, String>>>,
-
-    // Per-client reverse wildcard index to avoid linear wildcard SID scans.
-    wildcard_sid_index: Arc<DashMap<u64, WildcardSidIndex>>,
-
-    // Cache resolved subscriber lists per publish subject (uses ahash for faster hashing)
-    dispatch_cache: Arc<DashMap<String, Arc<CachedDispatch>, ahash::RandomState>>,
-    dispatch_cache_capacity: usize,
-    dispatch_cache_tick: Arc<AtomicU64>,
-    dispatch_cache_evictions: Arc<AtomicU64>,
+impl Clone for ClientHandler {
+    fn clone(&self) -> Self {
+        Self {
+            routing: self.routing.clone(),
+            generation: self.generation.clone(),
+            cache: self.cache.clone(),
+            last_dispatch: Mutex::new(None),
+            stall_budget: Mutex::new(StallBudget::default()),
+        }
+    }
 }
 
 impl ClientHandler {
-    const NUM_SUB_SHARDS: usize = 64;
-    const DEFAULT_DISPATCH_CACHE_CAPACITY: usize = 100_000;
-
     pub fn new() -> Self {
-        let mut shards = Vec::with_capacity(Self::NUM_SUB_SHARDS);
-        for _ in 0..Self::NUM_SUB_SHARDS {
-            shards.push(RwLock::new(Self::create_submap()));
-        }
-
-        let dispatch_cache_capacity = std::env::var("WISP_DISPATCH_CACHE_CAPACITY")
+        let capacity = std::env::var("WISP_DISPATCH_CACHE_CAPACITY")
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(Self::DEFAULT_DISPATCH_CACHE_CAPACITY);
-
-        ClientHandler {
-            clients: Arc::new(DashMap::new()),
-            subscriptions: Arc::new(shards),
-            wildcard_subscriptions: Arc::new(RwLock::new(Self::create_submap())),
-            wildcard_has_subscribers: Arc::new(AtomicBool::new(false)),
-            sid_map: Arc::new(DashMap::new()),
-            wildcard_sid_index: Arc::new(DashMap::new()),
-            dispatch_cache: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
-            dispatch_cache_capacity,
-            dispatch_cache_tick: Arc::new(AtomicU64::new(0)),
-            dispatch_cache_evictions: Arc::new(AtomicU64::new(0)),
+            .and_then(|s| s.parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(100_000);
+        Self {
+            routing: Arc::new(RwLock::new(RoutingTable::new())),
+            generation: Arc::new(AtomicU64::new(0)),
+            cache: Arc::new(DispatchCache::new(capacity)),
+            last_dispatch: Mutex::new(None),
+            stall_budget: Mutex::new(StallBudget::default()),
         }
     }
 
-    fn create_submap() -> submap::SubMap<u64> {
-        submap::SubMap::new().separator('.').wildcard("*")
+    fn invalidate(&self) {
+        // Called under the routing write lock. A cache miss holds a read lock
+        // through plan construction and insertion, preventing stale fills.
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
-    fn subject_prefix(subject: &str) -> &str {
-        subject.split('.').next().unwrap_or("")
+    fn remove(&self, id: u64) {
+        let mut routing = self.routing.write().unwrap();
+        if routing.remove(id) {
+            self.invalidate();
+        }
     }
 
-    fn is_wildcard_prefix(prefix: &str) -> bool {
-        prefix.is_empty() || prefix == "*" || prefix == ">"
-    }
-
-    fn shard_index(prefix: &str) -> usize {
-        let mut hasher = AHasher::default();
-        prefix.hash(&mut hasher);
-        (hasher.finish() as usize) % Self::NUM_SUB_SHARDS
-    }
-
-    fn next_dispatch_cache_tick(&self) -> u64 {
-        self.dispatch_cache_tick.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    fn maybe_evict_dispatch_cache_entries(&self) {
-        while self.dispatch_cache.len() > self.dispatch_cache_capacity {
-            let mut lru_key: Option<String> = None;
-            let mut lru_tick = u64::MAX;
-
-            for entry in self.dispatch_cache.iter() {
-                let access_tick = entry.value().last_access_tick.load(Ordering::Relaxed);
-                if access_tick < lru_tick {
-                    lru_tick = access_tick;
-                    lru_key = Some(entry.key().clone());
-                }
+    fn dispatches(&self, subject: &str) -> Arc<DispatchPlan> {
+        let generation = self.generation.load(Ordering::Acquire);
+        {
+            let last = self.last_dispatch.lock().unwrap();
+            if let Some(last) = last.as_ref()
+                && last.generation == generation
+                && last.subject == subject
+                && let Some(plan) = &last.plan
+            {
+                return plan.clone();
             }
-
-            let Some(key) = lru_key else {
-                break;
+        }
+        if let Some(plan) = self.cache.get(subject, generation) {
+            self.remember(subject, generation, &plan);
+            return plan;
+        }
+        let routing = self.routing.read().unwrap();
+        let generation = self.generation.load(Ordering::Acquire);
+        let mut plan = DispatchPlan::default();
+        let mut queues: AHashMap<&str, Vec<SubscriberDispatch>> = AHashMap::new();
+        for id in routing.index.get_subscribers(subject) {
+            let sub = &routing.subscriptions[&id];
+            // submap permits a zero-token trailing wildcard. NATS requires at
+            // least one token after the prefix before a terminal `>` can match.
+            if !subject_matches(&sub.subject, subject) {
+                continue;
+            }
+            let dispatch = SubscriberDispatch {
+                subscription: sub.clone(),
+                header: protocol::format_msg_header_prefix(subject, &sub.sid),
             };
-
-            if self.dispatch_cache.remove(&key).is_none() {
-                break;
+            if let Some(queue) = sub.queue.as_deref() {
+                queues.entry(queue).or_default().push(dispatch);
+            } else {
+                plan.broadcast.push(dispatch);
             }
-
-            self.dispatch_cache_evictions
-                .fetch_add(1, Ordering::Relaxed);
         }
-    }
-
-    fn invalidate_dispatch_cache_for_subscription(&self, subscription: &str) {
-        if !protocol::subject_contains_wildcard(subscription) {
-            self.dispatch_cache.remove(subscription);
-            return;
-        }
-
-        let keys_to_remove: Vec<String> = self
-            .dispatch_cache
-            .iter()
-            .filter_map(|entry| {
-                if Self::subject_matches(subscription, entry.key()) {
-                    return Some(entry.key().clone());
-                }
-                None
+        plan.queues = queues
+            .into_values()
+            .map(|members| QueueDispatch {
+                members,
+                next: AtomicUsize::new(0),
             })
             .collect();
+        let plan = Arc::new(plan);
+        self.cache.insert(subject, generation, plan.clone());
+        self.remember(subject, generation, &plan);
+        plan
+    }
 
-        for key in keys_to_remove {
-            self.dispatch_cache.remove(&key);
+    fn remember(&self, subject: &str, generation: u64, plan: &Arc<DispatchPlan>) {
+        let mut last = self.last_dispatch.lock().unwrap();
+        match last.as_mut() {
+            Some(last) if last.subject == subject && last.generation == generation => {
+                last.plan = Some(plan.clone());
+            }
+            Some(last) => {
+                last.subject.clear();
+                last.subject.push_str(subject);
+                last.generation = generation;
+                last.plan = None;
+            }
+            None => {
+                *last = Some(LastDispatch {
+                    subject: subject.into(),
+                    generation,
+                    plan: None,
+                })
+            }
         }
     }
 
-    fn invalidate_dispatch_cache_for_subscriptions(&self, subscriptions: &[String]) {
-        for subscription in subscriptions {
-            self.invalidate_dispatch_cache_for_subscription(subscription);
-        }
-    }
-
-    fn client_subjects(&self, client_id: u64) -> Vec<String> {
-        let Some(subject_map) = self.sid_map.get(&client_id) else {
-            return Vec::new();
+    async fn deliver(
+        &self,
+        dispatch: &SubscriberDispatch,
+        publisher: u64,
+        reply: &Option<Bytes>,
+        payload: &Bytes,
+        pressured: &mut bool,
+    ) -> bool {
+        let sub = &dispatch.subscription;
+        let Some(last) = sub.reserve(publisher) else {
+            return false;
         };
-
-        subject_map
-            .iter()
-            .map(|entry| entry.key().clone())
-            .collect()
-    }
-
-    fn find_subject_for_sid(&self, client_id: u64, sid: &str) -> Option<String> {
-        let subject_map = self.sid_map.get(&client_id)?;
-
-        for entry in subject_map.iter() {
-            if entry.value().as_str() == sid {
-                return Some(entry.key().clone());
-            }
-        }
-
-        None
-    }
-
-    fn upsert_wildcard_sid_index(&self, client_id: u64, subject: &str, sid: &str) {
-        let mut index = self
-            .wildcard_sid_index
-            .entry(client_id)
-            .or_insert_with(WildcardSidIndex::default);
-        index.insert(subject, sid);
-    }
-
-    fn remove_wildcard_sid_index(&self, client_id: u64, subject: &str, sid: &str) {
-        let mut should_remove_client_entry = false;
-
-        if let Some(mut index) = self.wildcard_sid_index.get_mut(&client_id) {
-            index.remove(subject, sid);
-            should_remove_client_entry = index.is_empty();
-        }
-
-        if should_remove_client_entry {
-            self.wildcard_sid_index.remove(&client_id);
-        }
-    }
-
-    async fn remove_subscription_from_shard(&self, client_id: u64, subject: &str) {
-        let prefix = Self::subject_prefix(subject);
-
-        if Self::is_wildcard_prefix(prefix) {
-            let mut shard = self.wildcard_subscriptions.write().await;
-            shard.unsubscribe(subject, &client_id);
-
-            if shard.list_topics(&client_id).is_empty() {
-                shard.unregister_client(&client_id);
-            }
-
-            self.wildcard_has_subscribers
-                .store(shard.subscription_count() > 0, Ordering::Relaxed);
-            return;
-        }
-
-        let idx = Self::shard_index(prefix);
-        let mut shard = self.subscriptions[idx].write().await;
-        shard.unsubscribe(subject, &client_id);
-
-        if shard.list_topics(&client_id).is_empty() {
-            shard.unregister_client(&client_id);
-        }
-    }
-
-    async fn unregister_client_from_all_shards(&self, client_id: u64) {
-        for shard in self.subscriptions.iter() {
-            shard.write().await.unregister_client(&client_id);
-        }
-
-        let mut wildcard_shard = self.wildcard_subscriptions.write().await;
-        wildcard_shard.unregister_client(&client_id);
-        self.wildcard_has_subscribers
-            .store(wildcard_shard.subscription_count() > 0, Ordering::Relaxed);
-    }
-
-    fn resolve_sid_for_subject(&self, client_id: u64, subject: &str) -> Option<Arc<str>> {
-        if let Some(subject_map) = self.sid_map.get(&client_id) {
-            if let Some(sid_ref) = subject_map.get(subject) {
-                return Some(Arc::<str>::from(sid_ref.value().as_str()));
-            }
-        }
-
-        let index = self.wildcard_sid_index.get(&client_id)?;
-        index.resolve(subject)
-    }
-
-    fn subject_matches(pattern: &str, subject: &str) -> bool {
-        if pattern == subject {
-            return true;
-        }
-
-        let mut pattern_tokens = pattern.split('.');
-        let mut subject_tokens = subject.split('.');
-
-        loop {
-            match (pattern_tokens.next(), subject_tokens.next()) {
-                (Some(">"), _) => return true,
-                (Some(p), Some(s)) => {
-                    if p == "*" || p == s {
-                        continue;
-                    }
-                    return false;
-                }
-                (Some(p), None) => {
-                    if p == ">" && pattern_tokens.next().is_none() {
-                        return true;
-                    }
-                    return false;
-                }
-                (None, Some(_)) => return false,
-                (None, None) => return true,
-            }
-        }
-    }
-
-    async fn build_dispatches(&self, subject: &str) -> Vec<SubscriberDispatch> {
-        let prefix = Self::subject_prefix(subject);
-
-        let targeted_clients: Vec<u64> = if !Self::is_wildcard_prefix(prefix) {
-            let idx = Self::shard_index(prefix);
-            let targeted = {
-                let shard = self.subscriptions[idx].read().await;
-                shard.get_subscribers(subject)
-            };
-            targeted.into_iter().collect()
-        } else {
-            Vec::new()
+        let msg = ServerCommand::SendMessage {
+            header_prefix: dispatch.header.clone(),
+            reply_to: reply.clone(),
+            payload_len: payload.len(),
+            payload: payload.clone(),
         };
-
-        let wildcard_clients: Vec<u64> = if self.wildcard_has_subscribers.load(Ordering::Relaxed) {
-            let wildcard = {
-                let shard = self.wildcard_subscriptions.read().await;
-                shard.get_subscribers(subject)
-            };
-            wildcard.into_iter().collect()
-        } else {
-            Vec::new()
+        // Over-limit admission closes the entire subscriber connection. No
+        // publisher waits on queue space or on that subscriber's socket.
+        let sent = match sub.sender.try_send_with_pressure(msg) {
+            Ok(pressure) => {
+                *pressured |= pressure;
+                true
+            }
+            Err(_) => false,
         };
-
-        if targeted_clients.is_empty() && wildcard_clients.is_empty() {
-            return Vec::new();
+        if last || !sent {
+            self.remove(sub.id);
         }
-
-        let mut client_ids = Vec::with_capacity(targeted_clients.len() + wildcard_clients.len());
-        let mut targeted_iter = targeted_clients.into_iter().peekable();
-        let mut wildcard_iter = wildcard_clients.into_iter().peekable();
-
-        while let (Some(&targeted_id), Some(&wildcard_id)) =
-            (targeted_iter.peek(), wildcard_iter.peek())
-        {
-            if targeted_id < wildcard_id {
-                client_ids.push(targeted_iter.next().expect("peek guaranteed next"));
-                continue;
-            }
-
-            if wildcard_id < targeted_id {
-                client_ids.push(wildcard_iter.next().expect("peek guaranteed next"));
-                continue;
-            }
-
-            client_ids.push(targeted_iter.next().expect("peek guaranteed next"));
-            let _ = wildcard_iter.next();
-        }
-
-        client_ids.extend(targeted_iter);
-        client_ids.extend(wildcard_iter);
-
-        let mut dispatches = Vec::with_capacity(client_ids.len());
-
-        for client_id in client_ids {
-            if let Some(sender_ref) = self.clients.get(&client_id) {
-                let sender = sender_ref.value().clone();
-                drop(sender_ref);
-
-                let sid = self
-                    .resolve_sid_for_subject(client_id, subject)
-                    .unwrap_or_else(|| Arc::<str>::from("1"));
-                let msg_header_prefix = protocol::format_msg_header_prefix(subject, sid.as_ref());
-
-                dispatches.push(SubscriberDispatch {
-                    client_id,
-                    sender,
-                    msg_header_prefix,
-                });
-            }
-        }
-
-        dispatches
+        sent
     }
+}
 
-    async fn get_or_build_dispatches(&self, subject: &str) -> Arc<Vec<SubscriberDispatch>> {
-        let access_tick = self.next_dispatch_cache_tick();
-
-        if let Some(entry) = self.dispatch_cache.get(subject) {
-            entry
-                .value()
-                .last_access_tick
-                .store(access_tick, Ordering::Relaxed);
-            return Arc::clone(&entry.value().dispatches);
+fn subject_matches(pattern: &str, subject: &str) -> bool {
+    let mut p = pattern.split('.');
+    let mut s = subject.split('.');
+    loop {
+        match (p.next(), s.next()) {
+            (Some(">"), Some(_)) => return p.next().is_none(),
+            (Some("*"), Some(_)) => {}
+            (Some(a), Some(b)) if a == b => {}
+            (None, None) => return true,
+            _ => return false,
         }
-
-        let dispatches = Arc::new(self.build_dispatches(subject).await);
-        self.dispatch_cache.insert(
-            subject.to_string(),
-            Arc::new(CachedDispatch {
-                dispatches: Arc::clone(&dispatches),
-                last_access_tick: AtomicU64::new(access_tick),
-            }),
-        );
-        self.maybe_evict_dispatch_cache_entries();
-        dispatches
     }
+}
+
+fn valid_subscription(subject: &str) -> bool {
+    let mut tokens = subject.split('.').peekable();
+    while let Some(t) = tokens.next() {
+        if t.is_empty() || t.bytes().any(|b| b.is_ascii_whitespace()) {
+            return false;
+        }
+        if t == ">" {
+            return tokens.peek().is_none();
+        }
+        if t != "*" && (t.contains('*') || t.contains('>')) {
+            return false;
+        }
+    }
+    true
 }
 
 impl NatsServerHandler for ClientHandler {
@@ -575,50 +381,56 @@ impl NatsServerHandler for ClientHandler {
         &self,
         client_id: u64,
         options: &ConnectOptions,
-        _sender: &mpsc::Sender<ServerCommand>,
+        _sender: &Sender,
     ) -> ServerResult<()> {
-        println!("[Client {}] CONNECT: {:?}", client_id, options);
+        let mut routing = self.routing.write().unwrap();
+        routing
+            .echo
+            .entry(client_id)
+            .or_insert_with(|| Arc::new(AtomicBool::new(true)))
+            .store(options.echo, Ordering::Relaxed);
         Ok(())
     }
 
     async fn handle_pub(
         &self,
-        _client_id: u64,
+        client_id: u64,
         subject: &str,
         reply_to: Option<&str>,
         payload: Bytes,
-        _sender: &mpsc::Sender<ServerCommand>,
+        _sender: &Sender,
     ) -> ServerResult<()> {
-        let dispatches = self.get_or_build_dispatches(subject).await;
-
-        if dispatches.is_empty() {
-            return Ok(());
+        let plan = self.dispatches(subject);
+        let reply = reply_to.map(|s| Bytes::copy_from_slice(s.as_bytes()));
+        let mut pressured = false;
+        for dispatch in &plan.broadcast {
+            self.deliver(dispatch, client_id, &reply, &payload, &mut pressured)
+                .await;
         }
-
-        let payload_len = payload.len();
-        let reply_to = reply_to.map(|value| Bytes::copy_from_slice(value.as_bytes()));
-
-        for dispatch in dispatches.iter() {
-            let msg = ServerCommand::SendMessage {
-                header_prefix: dispatch.msg_header_prefix.clone(),
-                reply_to: reply_to.clone(),
-                payload_len,
-                payload: payload.clone(),
-            };
-
-            match dispatch.sender.try_send(msg) {
-                Ok(_) => {}
-                Err(mpsc::error::TrySendError::Closed(_cmd)) => {
-                    self.handle_disconnect(dispatch.client_id).await;
-                }
-                Err(mpsc::error::TrySendError::Full(cmd)) => {
-                    if dispatch.sender.send(cmd).await.is_err() {
-                        self.handle_disconnect(dispatch.client_id).await;
-                    }
+        for queue in &plan.queues {
+            let start = queue.next.fetch_add(1, Ordering::Relaxed) % queue.members.len();
+            // Skip unsubscribed/closed/no-echo members, delivering once per group.
+            for offset in 0..queue.members.len() {
+                if self
+                    .deliver(
+                        &queue.members[(start + offset) % queue.members.len()],
+                        client_id,
+                        &reply,
+                        &payload,
+                        &mut pressured,
+                    )
+                    .await
+                {
+                    break;
                 }
             }
         }
-
+        // All recipients receive admission before pausing. The allowance is
+        // per publisher, so 1000 slow subscribers cannot multiply the delay.
+        let pause = self.stall_budget.lock().unwrap().reserve_pause(pressured);
+        if pause {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
         Ok(())
     }
 
@@ -628,42 +440,51 @@ impl NatsServerHandler for ClientHandler {
         subject: &str,
         queue_group: Option<&str>,
         sid: &str,
-        sender: &mpsc::Sender<ServerCommand>,
+        sender: &Sender,
     ) -> ServerResult<()> {
-        println!(
-            "[Client {}] SUB Subject: '{}', QueueGroup: {:?}, SID: '{}'",
-            client_id, subject, queue_group, sid
-        );
-
-        self.clients.insert(client_id, sender.clone());
-
-        let prefix = Self::subject_prefix(subject);
-
-        if Self::is_wildcard_prefix(prefix) {
-            let mut shard = self.wildcard_subscriptions.write().await;
-            if !shard.subscribe(subject, &client_id) {
-                shard.register_client(&client_id);
-                shard.subscribe(subject, &client_id);
-            }
-            self.wildcard_has_subscribers.store(true, Ordering::Relaxed);
-        } else {
-            let idx = Self::shard_index(prefix);
-            let mut shard = self.subscriptions[idx].write().await;
-            if !shard.subscribe(subject, &client_id) {
-                shard.register_client(&client_id);
-                shard.subscribe(subject, &client_id);
-            }
+        if !valid_subscription(subject) {
+            return Err(ServerError::InvalidArgument {
+                command: "SUB".into(),
+                argument: subject.into(),
+            });
         }
-
-        let subject_map = self.sid_map.entry(client_id).or_insert_with(DashMap::new);
-        subject_map.insert(subject.to_string(), sid.to_string());
-
-        if protocol::subject_contains_wildcard(subject) {
-            self.upsert_wildcard_sid_index(client_id, subject, sid);
+        let mut routing = self.routing.write().unwrap();
+        // An existing SID is not a second subscription (matches NATS behavior).
+        if routing
+            .by_client
+            .get(&client_id)
+            .is_some_and(|sids| sids.contains_key(sid))
+        {
+            return Ok(());
         }
-
-        self.invalidate_dispatch_cache_for_subscription(subject);
-
+        let id = routing.next_id;
+        routing.next_id += 1;
+        let echo = routing
+            .echo
+            .entry(client_id)
+            .or_insert_with(|| Arc::new(AtomicBool::new(true)))
+            .clone();
+        let sub = Arc::new(Subscription {
+            id,
+            client_id,
+            sid: sid.into(),
+            subject: subject.into(),
+            queue: queue_group.map(str::to_owned),
+            sender: sender.clone(),
+            echo,
+            active: AtomicBool::new(true),
+            delivered: AtomicU64::new(0),
+            limit: AtomicU64::new(u64::MAX),
+        });
+        routing.index.register_client(&id);
+        routing.index.subscribe(subject, &id);
+        routing.subscriptions.insert(id, sub);
+        routing
+            .by_client
+            .entry(client_id)
+            .or_default()
+            .insert(sid.into(), id);
+        self.invalidate();
         Ok(())
     }
 
@@ -672,119 +493,209 @@ impl NatsServerHandler for ClientHandler {
         client_id: u64,
         sid: &str,
         max_msgs: Option<u64>,
-        _sender: &mpsc::Sender<ServerCommand>,
+        _sender: &Sender,
     ) -> ServerResult<()> {
-        println!(
-            "[Client {}] UNSUB SID: '{}', MaxMsgs: {:?}",
-            client_id, sid, max_msgs
-        );
-
-        if let Some(limit) = max_msgs {
-            if limit > 0 {
-                println!(
-                    "[Client {}] UNSUB with max_msgs={} is not implemented yet for SID '{}'",
-                    client_id, limit, sid
-                );
+        let mut routing = self.routing.write().unwrap();
+        let Some(id) = routing
+            .by_client
+            .get(&client_id)
+            .and_then(|s| s.get(sid))
+            .copied()
+        else {
+            return Ok(());
+        };
+        if let Some(limit) = max_msgs.filter(|n| *n > 0) {
+            let sub = &routing.subscriptions[&id];
+            sub.limit.store(limit, Ordering::Release);
+            if sub.delivered.load(Ordering::Acquire) < limit {
                 return Ok(());
             }
         }
-
-        let Some(subject) = self.find_subject_for_sid(client_id, sid) else {
-            return Ok(());
-        };
-
-        self.remove_subscription_from_shard(client_id, &subject)
-            .await;
-
-        if protocol::subject_contains_wildcard(&subject) {
-            self.remove_wildcard_sid_index(client_id, &subject, sid);
-        }
-
-        let mut remove_sid_entry = false;
-        if let Some(subject_map) = self.sid_map.get(&client_id) {
-            subject_map.remove(&subject);
-            remove_sid_entry = subject_map.is_empty();
-        }
-
-        if remove_sid_entry {
-            self.sid_map.remove(&client_id);
-            self.wildcard_sid_index.remove(&client_id);
-            self.unregister_client_from_all_shards(client_id).await;
-        }
-
-        self.invalidate_dispatch_cache_for_subscription(&subject);
-
+        routing.remove(id);
+        self.invalidate();
         Ok(())
     }
 
-    async fn handle_ping(
-        &self,
-        _client_id: u64,
-        _sender: &mpsc::Sender<ServerCommand>,
-    ) -> ServerResult<()> {
+    async fn handle_ping(&self, _client_id: u64, _sender: &Sender) -> ServerResult<()> {
         Ok(())
     }
-
-    async fn handle_pong(
-        &self,
-        client_id: u64,
-        _sender: &mpsc::Sender<ServerCommand>,
-    ) -> ServerResult<()> {
-        println!("[Client {}] PONG", client_id);
+    async fn handle_pong(&self, _client_id: u64, _sender: &Sender) -> ServerResult<()> {
         Ok(())
     }
 
     async fn handle_disconnect(&self, client_id: u64) {
-        let subjects = self.client_subjects(client_id);
-
-        self.clients.remove(&client_id);
-        self.sid_map.remove(&client_id);
-        self.wildcard_sid_index.remove(&client_id);
-        self.unregister_client_from_all_shards(client_id).await;
-
-        println!("[Client {}] Disconnected", client_id);
-
-        self.invalidate_dispatch_cache_for_subscriptions(&subjects);
+        let mut routing = self.routing.write().unwrap();
+        if let Some(sids) = routing.by_client.remove(&client_id) {
+            for id in sids.into_values() {
+                routing.remove(id);
+            }
+            self.invalidate();
+        }
+        routing.echo.remove(&client_id);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::WildcardSidIndex;
+    use super::*;
 
-    #[test]
-    fn wildcard_sid_index_matches_specific_before_multi_level() {
-        let mut index = WildcardSidIndex::default();
-        index.insert("orders.>", "sid_multi");
-        index.insert("orders.*", "sid_single");
-
-        let sid = index.resolve("orders.NSE").expect("sid should resolve");
-        assert_eq!(sid.as_ref(), "sid_single");
+    async fn publish(h: &ClientHandler, subject: &str, sender: &Sender) {
+        h.handle_pub(99, subject, None, Bytes::from_static(b"x"), sender)
+            .await
+            .unwrap();
     }
 
-    #[test]
-    fn wildcard_sid_index_matches_multi_level_fallback() {
-        let mut index = WildcardSidIndex::default();
-        index.insert("orders.>", "sid_multi");
-
-        let sid = index
-            .resolve("orders.NSE.RELIANCE")
-            .expect("sid should resolve");
-        assert_eq!(sid.as_ref(), "sid_multi");
+    fn drain(rx: &mut crate::outbound::Receiver) -> Vec<Bytes> {
+        let mut headers = Vec::new();
+        while let Ok(ServerCommand::SendMessage { header_prefix, .. }) = rx.try_recv() {
+            headers.push(header_prefix);
+        }
+        headers
     }
 
+    #[tokio::test]
+    async fn overlapping_and_duplicate_subjects_keep_independent_sids() {
+        let h = ClientHandler::new();
+        let (tx, mut rx) = crate::outbound::test_channel(32);
+        h.handle_sub(1, "a.b", None, "1", &tx).await.unwrap();
+        h.handle_sub(1, "a.*", None, "2", &tx).await.unwrap();
+        h.handle_sub(1, "a.b", None, "3", &tx).await.unwrap();
+        publish(&h, "a.b", &tx).await;
+        assert_eq!(drain(&mut rx).len(), 3);
+        h.handle_unsub(1, "1", None, &tx).await.unwrap();
+        publish(&h, "a.b", &tx).await;
+        let headers = drain(&mut rx);
+        assert_eq!(headers.len(), 2);
+        assert!(headers.contains(&Bytes::from_static(b"MSG a.b 2 ")));
+        assert!(headers.contains(&Bytes::from_static(b"MSG a.b 3 ")));
+    }
+
+    #[tokio::test]
+    async fn queue_groups_deliver_once_per_group_and_skip_removed_members() {
+        let h = ClientHandler::new();
+        let (a, mut ar) = crate::outbound::test_channel(32);
+        let (b, mut br) = crate::outbound::test_channel(32);
+        let (c, mut cr) = crate::outbound::test_channel(32);
+        h.handle_sub(1, "a.*", Some("workers"), "1", &a)
+            .await
+            .unwrap();
+        h.handle_sub(2, "a.b", Some("workers"), "1", &b)
+            .await
+            .unwrap();
+        h.handle_sub(3, "a.b", Some("other"), "1", &c)
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            publish(&h, "a.b", &a).await;
+        }
+        assert_eq!(drain(&mut ar).len(), 5);
+        assert_eq!(drain(&mut br).len(), 5);
+        assert_eq!(drain(&mut cr).len(), 10);
+        h.handle_disconnect(1).await;
+        publish(&h, "a.b", &b).await;
+        assert_eq!(drain(&mut ar).len(), 0);
+        assert_eq!(drain(&mut br).len(), 1);
+        assert_eq!(drain(&mut cr).len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unsubscribe_limit_counts_previous_messages_and_concurrent_publishers() {
+        let h = ClientHandler::new();
+        let (tx, mut rx) = crate::outbound::test_channel(64);
+        h.handle_sub(1, "a", None, "1", &tx).await.unwrap();
+        for _ in 0..3 {
+            publish(&h, "a", &tx).await;
+        }
+        h.handle_unsub(1, "1", Some(5), &tx).await.unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let h = h.clone();
+            let tx = tx.clone();
+            tasks.push(tokio::spawn(async move {
+                publish(&h, "a", &tx).await;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(drain(&mut rx).len(), 5);
+        assert!(h.routing.read().unwrap().subscriptions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wildcard_depth_and_cached_subscription_updates() {
+        let h = ClientHandler::new();
+        let (tx, mut rx) = crate::outbound::test_channel(32);
+        publish(&h, "a.b", &tx).await; // Cache an empty plan.
+        h.handle_sub(1, "a.*", None, "1", &tx).await.unwrap();
+        h.handle_sub(1, "a.>", None, "2", &tx).await.unwrap();
+        publish(&h, "a", &tx).await;
+        assert_eq!(drain(&mut rx).len(), 0);
+        publish(&h, "a.b", &tx).await;
+        assert_eq!(drain(&mut rx).len(), 2);
+        publish(&h, "a.b.c", &tx).await;
+        assert_eq!(drain(&mut rx).len(), 1);
+        h.handle_disconnect(1).await;
+        publish(&h, "a.b", &tx).await;
+        assert_eq!(drain(&mut rx).len(), 0);
+    }
+
+    #[tokio::test]
+    async fn no_echo_only_suppresses_self_publications() {
+        let h = ClientHandler::new();
+        let (tx, mut rx) = crate::outbound::test_channel(32);
+        h.handle_connect(
+            1,
+            &ConnectOptions {
+                echo: false,
+                ..Default::default()
+            },
+            &tx,
+        )
+        .await
+        .unwrap();
+        h.handle_sub(1, "a", None, "1", &tx).await.unwrap();
+        h.handle_pub(1, "a", None, Bytes::new(), &tx).await.unwrap();
+        assert_eq!(drain(&mut rx).len(), 0);
+        publish(&h, "a", &tx).await;
+        assert_eq!(drain(&mut rx).len(), 1);
+        assert!(protocol::parse_connect_args("{}").unwrap().echo);
+    }
     #[test]
-    fn wildcard_sid_index_remove_prunes_paths() {
-        let mut index = WildcardSidIndex::default();
-        index.insert("orders.*", "sid_single");
-        index.insert("orders.>", "sid_multi");
+    fn producer_pause_allowance_is_bounded_and_resets() {
+        let mut budget = StallBudget::default();
+        assert_eq!((0..1024).filter(|_| budget.reserve_pause(true)).count(), 5);
+        assert_eq!((0..1024).filter(|_| budget.reserve_pause(true)).count(), 5);
+        assert!(!budget.reserve_pause(false));
+    }
 
-        index.remove("orders.*", "sid_single");
-        let sid = index.resolve("orders.NSE").expect("sid should resolve");
-        assert_eq!(sid.as_ref(), "sid_multi");
-
-        index.remove("orders.>", "sid_multi");
-        assert!(index.resolve("orders.NSE").is_none());
-        assert!(index.is_empty());
+    #[tokio::test]
+    async fn full_queue_member_falls_back_and_broadcast_remains_independent() {
+        let h = ClientHandler::new();
+        let (slow, _slow_rx) = crate::outbound::test_channel(1);
+        let (fast, mut fast_rx) = crate::outbound::test_channel(32);
+        let (publisher, _publisher_rx) = crate::outbound::test_channel(32);
+        h.handle_sub(1, "a", Some("workers"), "slow", &slow)
+            .await
+            .unwrap();
+        h.handle_sub(1, "a", None, "slow-broadcast", &slow)
+            .await
+            .unwrap();
+        h.handle_sub(2, "a", Some("workers"), "fast", &fast)
+            .await
+            .unwrap();
+        h.handle_sub(2, "a", None, "fast-broadcast", &fast)
+            .await
+            .unwrap();
+        slow.try_send(ServerCommand::Send(Bytes::from_static(b"already queued")))
+            .unwrap();
+        publish(&h, "a", &publisher).await;
+        let headers = drain(&mut fast_rx);
+        assert_eq!(headers.len(), 2);
+        assert!(headers.contains(&Bytes::from_static(b"MSG a fast ")));
+        assert!(headers.contains(&Bytes::from_static(b"MSG a fast-broadcast ")));
+        h.handle_disconnect(1).await;
+        publish(&h, "a", &publisher).await;
+        assert_eq!(drain(&mut fast_rx).len(), 2);
     }
 }

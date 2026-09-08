@@ -1,1 +1,23 @@
 /target
+
+__pycache__/
+
+# Raw profiler captures and generated benchmark output.
+perf.data*
+*.profraw
+*.profdata
+/profiling/**/*.log
+/profiling/**/*.folded
+/profiling/bench/bench
+/profiling/local/
+/profiling/compare/????-??-??_*/
+
+# Intermediate optimization runs; retain reports and their final evidence.
+/profiling/compare/improvements/writer/
+/profiling/compare/improvements/shared-input/
+/profiling/compare/improvements/routing/
+/profiling/compare/improvements/candidate/
+/profiling/compare/improvements/cache-cliff/
+/profiling/compare/improvements/long/
+/profiling/compare/improvements/environment-before-shutdown-fix.json
+/profiling/compare/slow-consumer-policy/healthy/

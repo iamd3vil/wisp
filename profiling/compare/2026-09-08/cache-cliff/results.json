@@ -1,0 +1,38 @@
+[
+  {
+    "delivery_mps": 1555877.1789423397,
+    "errors": 0,
+    "input_mps": 1555877.1789423397,
+    "mode": "throughput",
+    "msgs": 110000,
+    "pub_flush_seconds": 0.070692158,
+    "pubs": 1,
+    "seconds": 0.070699668,
+    "size": 64,
+    "subs": 1,
+    "topics": 110000,
+    "server": "nats",
+    "case": "cache_cliff",
+    "repeat": 0,
+    "server_cpu_seconds": 0.09000000000000001,
+    "server_peak_rss_kib": 20624
+  },
+  {
+    "delivery_mps": 9599.065276393227,
+    "errors": 0,
+    "input_mps": 9599.065276393227,
+    "mode": "throughput",
+    "msgs": 110000,
+    "pub_flush_seconds": 11.457344539,
+    "pubs": 1,
+    "seconds": 11.459449106,
+    "size": 64,
+    "subs": 1,
+    "topics": 110000,
+    "server": "wisp",
+    "case": "cache_cliff",
+    "repeat": 0,
+    "server_cpu_seconds": 11.450000000000001,
+    "server_peak_rss_kib": 32644
+  }
+]

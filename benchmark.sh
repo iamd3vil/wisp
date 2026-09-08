@@ -91,7 +91,7 @@ server_port() {
     echo "${SERVER_URL}" | sed -E 's#^nats://[^:/]+:([0-9]+).*$#\1#'
 }
 
-if [[ "${BUILD_RELEASE}" == "1" && ! -x "${WISP_BIN}" ]]; then
+if [[ "${BUILD_RELEASE}" == "1" ]]; then
     echo -e "${GREEN}=== Building Wisp release binary ===${NC}"
     cargo build --release
 fi
@@ -106,7 +106,7 @@ if ! command -v nc >/dev/null 2>&1; then
     exit 1
 fi
 
-if [[ ! -x "${WISP_BIN}" ]]; then
+if [[ "${START_SERVER}" == "1" && ! -x "${WISP_BIN}" ]]; then
     echo -e "${RED}Missing Wisp binary at ${WISP_BIN}${NC}"
     exit 1
 fi
@@ -150,7 +150,7 @@ if [[ "${START_SERVER}" == "1" ]]; then
     fi
 
     echo -e "${GREEN}=== Starting Wisp Server ===${NC}"
-    "${WISP_BIN}" >"${SERVER_LOG}" 2>&1 &
+    WISP_PORT="$(server_port)" "${WISP_BIN}" >"${SERVER_LOG}" 2>&1 &
     WISP_PID=$!
 
     if ! wait_for_server; then

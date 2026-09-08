@@ -64,7 +64,7 @@ wait_for_server() {
 }
 
 summary_line() {
-    grep -E "NATS Core NATS (publisher|subscriber) stats:" | awk '!seen[$0]++'
+    grep -E "NATS Core NATS (publisher|subscriber) stats:|(publisher|subscriber) aggregated stats:" | awk '!seen[$0]++'
 }
 
 echo -e "${BLUE}========================================${NC}"

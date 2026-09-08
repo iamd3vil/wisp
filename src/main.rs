@@ -2,8 +2,10 @@
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 mod command;
+mod dispatch_cache;
 mod error;
 mod handler;
+mod outbound;
 mod protocol;
 mod server;
 
@@ -14,7 +16,7 @@ use crate::server::NatsServer;
 use tracing::Level;
 
 // Basic Server Configuration
-const SERVER_NAME: &str = "Tans";
+const SERVER_NAME: &str = "Wisp";
 const SERVER_VERSION: &str = "0.1.0";
 const DEFAULT_PORT: u16 = 4222;
 const MAX_PAYLOAD: usize = 1024 * 1024; // 1MB example
@@ -26,20 +28,24 @@ async fn main() -> ServerResult<()> {
         .with_max_level(Level::INFO) // Log DEBUG and above
         .init();
 
-    let listen_addr = format!("0.0.0.0:{}", DEFAULT_PORT);
+    let port = std::env::var("WISP_PORT")
+        .ok()
+        .map(|s| s.parse::<u16>().expect("WISP_PORT must be a valid port"))
+        .unwrap_or(DEFAULT_PORT);
+    let listen_addr = format!("0.0.0.0:{}", port);
 
     // Create the handler instance
     let handler = ClientHandler::new();
 
     // Define Server Info
     let server_info = ServerInfo {
-        server_id: format!("{}_{}", SERVER_NAME, uuid::Uuid::new_v4().to_string()), // Unique ID
+        server_id: format!("{}_{}", SERVER_NAME, uuid::Uuid::new_v4()), // Unique ID
         server_name: SERVER_NAME.to_string(),
         version: SERVER_VERSION.to_string(),
         go: "rustc".to_string(),     // Mimic Go client field name convention
         host: "0.0.0.0".to_string(), // Listen host
-        port: DEFAULT_PORT,
-        headers: true, // Assuming we'll support headers eventually
+        port,
+        headers: false, // HPUB/HMSG are not implemented.
         max_payload: MAX_PAYLOAD,
         proto: 1,            // Protocol level 1
         auth_required: None, // No auth for now

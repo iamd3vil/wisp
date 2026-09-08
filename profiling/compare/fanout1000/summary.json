@@ -1,0 +1,21 @@
+{
+  "medians": {
+    "wisp": {
+      "delivery_mps": 9023596.642325211,
+      "input_mps": 9023.596642325212,
+      "seconds": 11.082055633,
+      "server_cpu_seconds": 87.38,
+      "server_peak_rss_kib": 62660
+    },
+    "nats": {
+      "delivery_mps": 2066099.0249621598,
+      "input_mps": 2066.0990249621595,
+      "seconds": 48.400390684,
+      "server_cpu_seconds": 370.99,
+      "server_peak_rss_kib": 95008
+    }
+  },
+  "wisp_throughput_multiple": 4.3674560286337085,
+  "expected_deliveries_per_run": 100000000,
+  "successful_runs": 6
+}

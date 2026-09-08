@@ -2,14 +2,13 @@
 use crate::command::ServerCommand; // Import ServerCommand
 use crate::error::{ServerError, ServerResult};
 use crate::handler::NatsServerHandler;
+use crate::outbound::{self, CloseReason, Limits, Receiver, Sender};
 use crate::protocol::{self, ConnectOptions, ServerInfo}; // Add ServerCommand
 use bytes::{Bytes, BytesMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
-use tokio::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 lazy_static::lazy_static! {
@@ -28,27 +27,18 @@ fn env_usize(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(default)
-}
-
 /// Append a server command directly into the contiguous write buffer.
-/// Returns (should_shutdown, should_flush_now).
+/// Returns whether this command ends the current batch.
 #[inline]
-fn append_command_to_buf(buf: &mut Vec<u8>, cmd: ServerCommand) -> (bool, bool) {
+fn append_command_to_buf(buf: &mut Vec<u8>, cmd: ServerCommand) -> bool {
     match cmd {
-        ServerCommand::Shutdown => (true, false),
         ServerCommand::SendImmediate(bytes) => {
             buf.extend_from_slice(&bytes);
-            (false, true)
+            true
         }
         ServerCommand::Send(bytes) => {
             buf.extend_from_slice(&bytes);
-            (false, false)
+            false
         }
         ServerCommand::SendMessage {
             header_prefix,
@@ -66,9 +56,41 @@ fn append_command_to_buf(buf: &mut Vec<u8>, cmd: ServerCommand) -> (bool, bool) 
             buf.extend_from_slice(b"\r\n");
             buf.extend_from_slice(&payload);
             buf.extend_from_slice(b"\r\n");
-            (false, false)
+            false
         }
     }
+}
+
+/// Batch only work already queued, with a byte and command bound. Never wait on
+/// a timer for a partial batch: that adds milliseconds to idle request/reply.
+async fn write_commands<W: AsyncWriteExt + Unpin>(
+    mut writer: W,
+    rx: &mut Receiver,
+    threshold: usize,
+) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(threshold.min(1024 * 1024));
+    let mut commands = Vec::new();
+    while let Some(bytes) = rx.recv_batch(&mut commands, threshold).await {
+        let count = commands.len();
+        for command in commands.drain(..) {
+            append_command_to_buf(&mut buf, command);
+        }
+        // A deadline covers the entire batch, including partial writes. On
+        // timeout we close the connection; replaying a partial frame is unsafe.
+        match tokio::time::timeout(rx.write_deadline(), writer.write_all(&buf)).await {
+            Ok(result) => result?,
+            Err(_) => {
+                rx.close(CloseReason::WriteDeadline);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "slow consumer write deadline",
+                ));
+            }
+        }
+        rx.complete_batch(bytes, count);
+        buf.clear();
+    }
+    writer.shutdown().await
 }
 
 // Main server structure (remains mostly the same)
@@ -90,14 +112,14 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
     }
 
     pub async fn run(self) -> ServerResult<()> {
-        // Channel buffer size - adjust as needed
-        const CHANNEL_BUF_SIZE: usize = 10000;
+        let limits = Limits::from_env();
 
         loop {
             match self.listener.accept().await {
                 Ok((stream, addr)) => {
-                    info!("Accepted connection from: {}", addr);
-                    let handler_clone = Arc::clone(&self.handler);
+                    debug!("Accepted connection from: {}", addr);
+                    stream.set_nodelay(true)?;
+                    let handler_clone = Arc::new((*self.handler).clone());
                     let server_info_clone = Arc::clone(&self.server_info);
 
                     tokio::spawn(async move {
@@ -107,110 +129,35 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
 
                         // Spawn a dedicated writer task
                         let (write_task_tx, mut write_task_rx) =
-                            mpsc::channel::<ServerCommand>(CHANNEL_BUF_SIZE);
+                            outbound::channel(client_id, limits);
+                        let connection_control = write_task_tx.clone();
 
-                        tokio::spawn(async move {
-                            let flush_threshold_bytes =
+                        let mut writer_task = tokio::spawn(async move {
+                            let threshold =
                                 env_usize("WISP_WRITEV_FLUSH_THRESHOLD_BYTES", 64 * 1024);
-                            let flush_idle_us = env_u64("WISP_WRITEV_FLUSH_IDLE_US", 1_000);
-
-                            let mut writer = write_stream;
-                            // Contiguous write buffer — all message parts are copied here,
-                            // then flushed with a single write_all. This eliminates the
-                            // overhead of writev scatter-gather with many small IoSlices.
-                            let mut write_buf: Vec<u8> =
-                                Vec::with_capacity(flush_threshold_bytes + 4096);
-                            let mut flush_deadline: Option<Instant> = None;
-
-                            loop {
-                                let maybe_cmd = match flush_deadline {
-                                    Some(deadline) => {
-                                        tokio::select! {
-                                            received = write_task_rx.recv() => received,
-                                            _ = tokio::time::sleep_until(deadline) => {
-                                                if !write_buf.is_empty() {
-                                                    if let Err(e) = writer.write_all(&write_buf).await {
-                                                        error!("[Client {} Writer] Error flushing on timer: {}", client_id, e);
-                                                        break;
-                                                    }
-                                                    write_buf.clear();
-                                                }
-                                                flush_deadline = None;
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                    None => write_task_rx.recv().await,
-                                };
-
-                                let Some(cmd) = maybe_cmd else {
-                                    // Channel closed — final flush
-                                    if !write_buf.is_empty() {
-                                        let _ = writer.write_all(&write_buf).await;
-                                    }
-                                    break;
-                                };
-
-                                let (mut should_shutdown, mut should_flush_now) =
-                                    append_command_to_buf(&mut write_buf, cmd);
-
-                                // Drain all immediately-available commands
-                                while let Ok(additional_cmd) = write_task_rx.try_recv() {
-                                    let (shutdown, flush_now) =
-                                        append_command_to_buf(&mut write_buf, additional_cmd);
-                                    should_flush_now = should_flush_now || flush_now;
-                                    if shutdown {
-                                        should_shutdown = true;
-                                        break;
-                                    }
-                                }
-
-                                if write_buf.len() >= flush_threshold_bytes
-                                    || should_shutdown
-                                    || should_flush_now
-                                {
-                                    if let Err(e) = writer.write_all(&write_buf).await {
-                                        error!(
-                                            "[Client {} Writer] Error flushing pending writes: {}",
-                                            client_id, e
-                                        );
-                                        break;
-                                    }
-                                    write_buf.clear();
-                                    flush_deadline = None;
-                                } else if !write_buf.is_empty() {
-                                    flush_deadline =
-                                        Some(Instant::now() + Duration::from_micros(flush_idle_us));
-                                }
-
-                                if should_shutdown {
-                                    debug!(
-                                        "[Client {} Writer] Shutdown command received.",
-                                        client_id
-                                    );
-                                    break;
-                                }
+                            if let Err(e) =
+                                write_commands(write_stream, &mut write_task_rx, threshold).await
+                            {
+                                debug!("[Client {}] Writer stopped: {}", client_id, e);
                             }
-
-                            let _ = writer.flush().await;
-                            debug!("[Client {} Writer] Writer task finished.", client_id);
                         });
 
-                        // --- Reader task logic ---
-                        // 64KB buffer reduces syscall frequency for payload reads.
-                        // Default 8KB means 1KB payloads often trigger extra recvfrom.
-                        let reader = BufReader::with_capacity(64 * 1024, read_stream);
                         let mut connection_logic = ClientConnectionLogic {
                             id: client_id,
-                            reader,
-                            large_payload_buffer: BytesMut::with_capacity(8192),
+                            reader: read_stream,
+                            read_buffer: BytesMut::with_capacity(64 * 1024),
                             handler: handler_clone,
                             server_info: server_info_clone,
                             connect_options: None,
                             sender_to_writer: write_task_tx,
                         };
 
-                        if let Err(e) = connection_logic.process_incoming().await {
+                        let result = tokio::select! {
+                            result = connection_logic.process_incoming() => result,
+                            _ = &mut writer_task => Err(ServerError::ClientDisconnected),
+                            _ = connection_control.closed() => Err(ServerError::ClientDisconnected),
+                        };
+                        if let Err(e) = result {
                             match e {
                                 ServerError::Io(ref io_err)
                                     if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
@@ -232,15 +179,15 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                                 ),
                             }
                         }
-                        // Ensure disconnect handler is called (and tell writer task to shut down)
-                        let _ = connection_logic
-                            .sender_to_writer
-                            .send(ServerCommand::Shutdown)
-                            .await; // Ignore error if writer task already died
+                        connection_control.close(CloseReason::Disconnected);
+                        // Reader EOF (including a half-close) or writer failure
+                        // ends the connection. Never wait for a full output queue
+                        // to drain into a peer that has stopped reading.
                         connection_logic
                             .handler
                             .handle_disconnect(connection_logic.id)
                             .await;
+                        writer_task.abort();
                         debug!(
                             "[Client {} Reader] Reader task finished.",
                             connection_logic.id
@@ -258,23 +205,24 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
 // Extracted logic for processing incoming commands for clarity
 struct ClientConnectionLogic<H: NatsServerHandler> {
     id: u64,
-    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
-    /// Reusable buffer for large payload reads (>= 4KB).
-    /// For small payloads, a fresh BytesMut is cheaper (avoids split_to Arc promotion).
-    /// For large payloads, reusing the buffer avoids per-PUB malloc of large allocations.
-    large_payload_buffer: BytesMut,
+    reader: tokio::net::tcp::OwnedReadHalf,
+    // Complete payloads are shared slices of socket-read chunks, avoiding a
+    // separate allocation and copy for every published message.
+    read_buffer: BytesMut,
     handler: Arc<H>,
     server_info: Arc<ServerInfo>,
     connect_options: Option<ConnectOptions>,
-    sender_to_writer: mpsc::Sender<ServerCommand>,
+    sender_to_writer: Sender,
 }
+
+type ParsedPub<'a> = (&'a str, Option<&'a str>, usize);
 
 impl<H: NatsServerHandler> ClientConnectionLogic<H> {
     /// Fast-path inline PUB parser. Parses "PUB <subject> [reply-to] <size>"
     /// directly from bytes without going through the generic parse pipeline.
     /// Returns (subject, reply_to, size) or None if the line is not a PUB command.
     #[inline]
-    fn try_parse_pub_fast(line: &[u8]) -> Option<Result<(&str, Option<&str>, usize), ServerError>> {
+    fn try_parse_pub_fast(line: &[u8]) -> Option<ServerResult<ParsedPub<'_>>> {
         // Check for "PUB " or "pub " prefix (4 bytes)
         if line.len() < 5 {
             return None;
@@ -358,57 +306,50 @@ impl<H: NatsServerHandler> ClientConnectionLogic<H> {
         }
     }
 
-    /// Read payload + CRLF, validate, return payload as Bytes.
-    ///
-    /// Adaptive strategy based on payload size:
-    /// - **Small payloads (< 4KB):** Allocate a fresh BytesMut, read, freeze directly.
-    ///   `freeze()` on non-shared BytesMut is free (no Arc). Avoids the `split_to`
-    ///   Arc promotion that the reusable-buffer approach requires.
-    /// - **Large payloads (>= 4KB):** Reuse `self.large_payload_buffer` with
-    ///   `split_to().freeze()`. For large allocations, reusing the buffer (even with
-    ///   the Arc promotion cost) is cheaper than a fresh malloc of 4KB+ per PUB.
-    ///
-    /// Uses `unsafe set_len` instead of `resize(n, 0)` to skip memset zero-fill,
-    /// since `read_exact` overwrites every byte.
-    #[inline]
-    async fn read_pub_payload(&mut self, size: usize) -> ServerResult<Bytes> {
-        let payload_with_crlf = size + 2;
-
-        if size < 4096 {
-            // Small payload: fresh BytesMut, no split_to needed.
-            let mut buf = BytesMut::with_capacity(payload_with_crlf);
-            // SAFETY: with_capacity guarantees capacity >= payload_with_crlf.
-            // read_exact fills exactly payload_with_crlf bytes before returning Ok.
-            unsafe { buf.set_len(payload_with_crlf); }
-            self.reader.read_exact(&mut buf).await?;
-
-            if &buf[size..] != b"\r\n" {
-                return Err(ServerError::InvalidProtocol(
-                    "PUB payload not followed by CRLF".to_string(),
-                ));
-            }
-
-            buf.truncate(size);
-            Ok(buf.freeze())
-        } else {
-            // Large payload: reuse buffer to avoid per-PUB large malloc.
-            self.large_payload_buffer.clear();
-            self.large_payload_buffer.reserve(payload_with_crlf);
-            // SAFETY: reserve guarantees capacity >= payload_with_crlf.
-            // read_exact fills exactly payload_with_crlf bytes before returning Ok.
-            unsafe { self.large_payload_buffer.set_len(payload_with_crlf); }
-            self.reader.read_exact(&mut self.large_payload_buffer).await?;
-
-            if &self.large_payload_buffer[size..] != b"\r\n" {
-                return Err(ServerError::InvalidProtocol(
-                    "PUB payload not followed by CRLF".to_string(),
-                ));
-            }
-
-            let payload = self.large_payload_buffer.split_to(size).freeze();
-            self.large_payload_buffer.clear();
-            Ok(payload)
+    async fn fill_buffer(&mut self) -> ServerResult<()> {
+        // Reserve a chunk rather than promoting every individual payload into
+        // its own allocation. read_buf initializes only bytes read from TCP.
+        self.read_buffer.reserve(64 * 1024);
+        if self.reader.read_buf(&mut self.read_buffer).await? == 0 {
+            return Err(ServerError::ClientDisconnected);
         }
+        Ok(())
+    }
+
+    async fn read_line(&mut self) -> ServerResult<Bytes> {
+        const MAX_CONTROL_LINE: usize = 4096;
+        loop {
+            if let Some(end) = memchr::memchr(b'\n', &self.read_buffer) {
+                if end >= MAX_CONTROL_LINE {
+                    return Err(ServerError::InvalidProtocol("Control line too long".into()));
+                }
+                return Ok(self.read_buffer.split_to(end + 1).freeze());
+            }
+            if self.read_buffer.len() >= MAX_CONTROL_LINE {
+                return Err(ServerError::InvalidProtocol("Control line too long".into()));
+            }
+            self.fill_buffer().await?;
+        }
+    }
+
+    async fn read_pub_payload(&mut self, size: usize) -> ServerResult<Bytes> {
+        if size > self.server_info.max_payload {
+            return Err(ServerError::InvalidProtocol(
+                "Maximum payload exceeded".into(),
+            ));
+        }
+        let total = size + 2;
+        while self.read_buffer.len() < total {
+            self.fill_buffer().await?;
+        }
+        let mut payload = self.read_buffer.split_to(total).freeze();
+        if &payload[size..] != b"\r\n" {
+            return Err(ServerError::InvalidProtocol(
+                "PUB payload not followed by CRLF".into(),
+            ));
+        }
+        payload.truncate(size);
+        Ok(payload)
     }
 
     /// Processes incoming commands from the client's reader half.
@@ -426,20 +367,19 @@ impl<H: NatsServerHandler> ClientConnectionLogic<H> {
         }
         debug!("[Client {}] Queued INFO for sending", self.id);
 
-        let mut line_buffer = Vec::with_capacity(1024);
+        let mut processed = 0;
 
         // Main command processing loop
         loop {
-            line_buffer.clear();
-
-            let read_result = self.reader.read_until(b'\n', &mut line_buffer).await;
+            processed += 1;
+            if processed == 1024 {
+                tokio::task::yield_now().await;
+                processed = 0;
+            }
+            let read_result = self.read_line().await;
 
             match read_result {
-                Ok(0) => {
-                    info!("[Client {}] Read stream closed by peer.", self.id);
-                    return Err(ServerError::ClientDisconnected);
-                }
-                Ok(_) => {
+                Ok(line_buffer) => {
                     // Trim trailing \r\n or \n
                     let mut line_bytes = &line_buffer[..];
                     if line_bytes.ends_with(b"\r\n") {
@@ -553,7 +493,7 @@ impl<H: NatsServerHandler> ClientConnectionLogic<H> {
                 }
                 Err(e) => {
                     error!("[Client {}] Error reading from stream: {}", self.id, e);
-                    return Err(ServerError::Io(e));
+                    return Err(e);
                 }
             }
         }
@@ -600,27 +540,13 @@ impl<H: NatsServerHandler> ClientConnectionLogic<H> {
             self.handler
                 .handle_ping(self.id, &self.sender_to_writer)
                 .await?;
-            // Respond with PONG unless echo is disabled
-            let should_send_pong = self.connect_options.as_ref().map_or(true, |opts| opts.echo);
-            if should_send_pong {
-                let pong_bytes = Bytes::from_static(b"PONG\r\n");
-                // Queue PONG via sender
-                if self
-                    .sender_to_writer
-                    .send(ServerCommand::SendImmediate(pong_bytes))
-                    .await
-                    .is_err()
-                {
-                    warn!(
-                        "[Client {}] Failed to queue PONG response: channel closed.",
-                        self.id
-                    );
-                    return Err(ServerError::ClientDisconnected);
-                }
-                debug!("[Client {}] Queued PONG for sending", self.id);
-            } else {
-                debug!("[Client {}] Suppressing PONG due to echo: false", self.id);
-            }
+            // Echo controls self-published messages, never protocol keepalives.
+            self.sender_to_writer
+                .send(ServerCommand::SendImmediate(Bytes::from_static(
+                    b"PONG\r\n",
+                )))
+                .await
+                .map_err(|_| ServerError::ClientDisconnected)?;
         } else if protocol::command_matches(command_bytes, b"PONG") {
             if !args_str.is_empty() {
                 warn!(
@@ -643,5 +569,150 @@ impl<H: NatsServerHandler> ClientConnectionLogic<H> {
             ))); // Return error to send -ERR
         }
         Ok(()) // Command handled successfully (at least by the parser/dispatcher)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+
+    #[derive(Clone, Default)]
+    struct RecordingWriter(
+        Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        Arc<std::sync::Mutex<Vec<usize>>>,
+    );
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            // Short writes exercise write_all's progress handling as well.
+            self.1.lock().unwrap().push(buf.len());
+            let n = buf.len().min(7);
+            self.0.lock().unwrap().push(buf[..n].to_vec());
+            Poll::Ready(Ok(n))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_flushes_partial_batch_without_waiting_for_more_commands() {
+        let (tx, mut rx) = outbound::test_channel(8);
+        let (writer, mut reader) = tokio::io::duplex(128);
+        let task =
+            tokio::spawn(async move { write_commands(writer, &mut rx, 65536).await.unwrap() });
+        tx.send(ServerCommand::Send(Bytes::from_static(b"INFO {}\r\n")))
+            .await
+            .unwrap();
+        let mut bytes = [0; 9];
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            reader.read_exact(&mut bytes),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&bytes, b"INFO {}\r\n");
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn writer_preserves_frames_across_short_writes_and_shutdown() {
+        let (tx, mut rx) = outbound::test_channel(8);
+        let writer = RecordingWriter::default();
+        tx.send(ServerCommand::Send(Bytes::from_static(b"1234567890123456")))
+            .await
+            .unwrap();
+        tx.send(ServerCommand::SendImmediate(Bytes::from_static(
+            b"PONG\r\n",
+        )))
+        .await
+        .unwrap();
+        drop(tx);
+        write_commands(writer.clone(), &mut rx, 8).await.unwrap();
+        let bytes: Vec<_> = writer.0.lock().unwrap().iter().flatten().copied().collect();
+        assert_eq!(&bytes, b"1234567890123456PONG\r\n");
+        assert!(*writer.1.lock().unwrap().iter().max().unwrap() <= 16);
+    }
+    #[tokio::test]
+    async fn stalled_partial_write_times_out_and_closes_connection() {
+        let (tx, mut rx) = outbound::channel(
+            0,
+            Limits {
+                write_deadline: std::time::Duration::from_millis(20),
+                ..Limits::default()
+            },
+        );
+        let (writer, _reader) = tokio::io::duplex(4);
+        tx.try_send(ServerCommand::Send(Bytes::from_static(b"123456789")))
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            write_commands(writer, &mut rx, 65536),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            tx.try_send(ServerCommand::Send(Bytes::new())),
+            Err(CloseReason::WriteDeadline)
+        );
+    }
+
+    #[tokio::test]
+    async fn temporarily_paused_reader_resumes_without_loss() {
+        let (tx, mut rx) = outbound::channel(
+            0,
+            Limits {
+                write_deadline: std::time::Duration::from_secs(1),
+                ..Limits::default()
+            },
+        );
+        let (writer, mut reader) = tokio::io::duplex(4);
+        tx.try_send(ServerCommand::Send(Bytes::from_static(b"123456789")))
+            .unwrap();
+        let task = tokio::spawn(async move { write_commands(writer, &mut rx, 65536).await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let mut bytes = [0; 9];
+        reader.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"123456789");
+        tx.try_send(ServerCommand::SendImmediate(Bytes::from_static(
+            b"PONG\r\n",
+        )))
+        .unwrap();
+        let mut pong = [0; 6];
+        reader.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"PONG\r\n");
+        drop(tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn wire_budget_matches_encoded_frames() {
+        for size in [0, 1, 9, 10, 99, 100, 1024, 1048576] {
+            for reply_to in [None, Some(Bytes::from_static(b"reply.subject"))] {
+                let cmd = ServerCommand::SendMessage {
+                    header_prefix: Bytes::from_static(b"MSG subject 123 "),
+                    reply_to,
+                    payload_len: size,
+                    payload: Bytes::from(vec![b'x'; size]),
+                };
+                let expected = cmd.wire_len();
+                let mut encoded = Vec::new();
+                append_command_to_buf(&mut encoded, cmd);
+                assert_eq!(expected, encoded.len());
+            }
+        }
     }
 }

@@ -3,7 +3,7 @@ use crate::error::{ServerError, ServerResult};
 use bytes::{Bytes, BytesMut}; // Added BufMut
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ConnectOptions {
     #[serde(default)]
     pub verbose: bool,
@@ -18,7 +18,7 @@ pub struct ConnectOptions {
     pub lang: Option<String>,
     pub version: Option<String>,
     pub protocol: Option<i32>,
-    #[serde(default)]
+    #[serde(default = "default_echo")]
     pub echo: bool,
     #[serde(default)]
     pub sig: Option<String>,
@@ -30,6 +30,33 @@ pub struct ConnectOptions {
     pub headers: Option<bool>,
     #[serde(default)]
     pub nkey: Option<String>,
+}
+
+fn default_echo() -> bool {
+    true
+}
+
+impl Default for ConnectOptions {
+    fn default() -> Self {
+        Self {
+            verbose: false,
+            pedantic: false,
+            tls_required: false,
+            echo: true,
+            auth_token: None,
+            user: None,
+            pass: None,
+            name: None,
+            lang: None,
+            version: None,
+            protocol: None,
+            sig: None,
+            jwt: None,
+            no_responders: None,
+            headers: None,
+            nkey: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -131,14 +158,7 @@ pub fn parse_command_line_bytes(line: &[u8]) -> ServerResult<(&[u8], &[u8])> {
 
 /// Helper function to check if byte slice matches a command (case-insensitive ASCII)
 pub fn command_matches(command_bytes: &[u8], target: &[u8]) -> bool {
-    if command_bytes.len() != target.len() {
-        return false;
-    }
-
-    command_bytes
-        .iter()
-        .zip(target.iter())
-        .all(|(&a, &b)| a.to_ascii_uppercase() == b.to_ascii_uppercase())
+    command_bytes.eq_ignore_ascii_case(target)
 }
 
 /// Returns true if the subject contains wildcard tokens (`*` or `>`)
@@ -274,168 +294,7 @@ pub fn format_msg_header_prefix(subject: &str, sid: &str) -> Bytes {
     buf.freeze()
 }
 
-pub fn format_msg_header_no_reply(msg_header_prefix: &Bytes, payload_size_str: &str) -> Bytes {
-    let header_len = msg_header_prefix.len() + payload_size_str.len() + 2;
-    let mut buf = BytesMut::with_capacity(header_len);
-
-    buf.extend_from_slice(msg_header_prefix);
-    buf.extend_from_slice(payload_size_str.as_bytes());
-    buf.extend_from_slice(b"\r\n");
-
-    buf.freeze()
-}
-
-pub fn format_msg_header_with_reply(
-    msg_header_prefix: &Bytes,
-    reply_to: &str,
-    payload_size_str: &str,
-) -> Bytes {
-    let header_len = msg_header_prefix.len() + reply_to.len() + 1 + payload_size_str.len() + 2;
-    let mut buf = BytesMut::with_capacity(header_len);
-
-    buf.extend_from_slice(msg_header_prefix);
-    buf.extend_from_slice(reply_to.as_bytes());
-    buf.extend_from_slice(b" ");
-    buf.extend_from_slice(payload_size_str.as_bytes());
-    buf.extend_from_slice(b"\r\n");
-
-    buf.freeze()
-}
-
-pub fn format_msg_header(
-    subject: &str,
-    sid: &str,
-    reply_to: Option<&str>,
-    payload_len: usize,
-) -> Bytes {
-    let msg_header_prefix = format_msg_header_prefix(subject, sid);
-    let mut payload_size_buf = itoa::Buffer::new();
-    let payload_size_str = payload_size_buf.format(payload_len);
-
-    if let Some(reply_to) = reply_to {
-        return format_msg_header_with_reply(&msg_header_prefix, reply_to, payload_size_str);
-    }
-
-    format_msg_header_no_reply(&msg_header_prefix, payload_size_str)
-}
-
-pub fn format_msg(subject: &str, sid: &str, reply_to: Option<&str>, payload: &Bytes) -> Bytes {
-    let payload_len = payload.len();
-    let reply_len = reply_to.map_or(0, |rt| rt.len() + 1); // +1 for space
-
-    // More precise estimate, avoids excessive overallocation
-    // MSG + space + subject + space + sid + [space + reply] + space + size_digits + \r\n + payload + \r\n
-    let size_digits_estimate = 10; // Max for u64/usize usually safe enough
-    let initial_len_estimate = 4
-        + subject.len()
-        + 1
-        + sid.len()
-        + reply_len
-        + 1
-        + size_digits_estimate
-        + 2
-        + payload_len
-        + 2;
-
-    let mut buf = BytesMut::with_capacity(initial_len_estimate);
-
-    // Build the control line: MSG <subject> <sid> [reply-to] <size>\r\n
-    buf.extend_from_slice(b"MSG ");
-    buf.extend_from_slice(subject.as_bytes());
-    buf.extend_from_slice(b" ");
-    buf.extend_from_slice(sid.as_bytes());
-
-    if let Some(rt) = reply_to {
-        buf.extend_from_slice(b" ");
-        buf.extend_from_slice(rt.as_bytes());
-    }
-
-    buf.extend_from_slice(b" ");
-    // Use itoa for efficient integer writing
-    let mut itoa_buf = itoa::Buffer::new();
-    buf.extend_from_slice(itoa_buf.format(payload_len).as_bytes());
-
-    buf.extend_from_slice(b"\r\n");
-
-    // Append payload & final CRLF
-    // Using extend_from_slice is fine, but put() can sometimes be slightly faster
-    // if the compiler optimizes it well, especially for larger payloads.
-    // buf.put(payload.as_ref()); // Alternative
-    buf.extend_from_slice(payload);
-    buf.extend_from_slice(b"\r\n");
-
-    buf.freeze() // Convert BytesMut to immutable Bytes efficiently
-}
-
-// --- Optional: For Header Support ---
-
-/// Formats a message payload with headers for sending according to the NATS HMSG protocol.
-/// `HMSG <subject> <sid> [reply-to] <#header_bytes> <#total_bytes>\r\n<headers>\r\n<payload>\r\n`
-/// Note: Assumes headers are already pre-formatted according to NATS spec
-/// (e.g., "NATS/1.0\r\nKey1: Value1\r\n\r\n") including the *final* double CRLF.
-/// Optimized: Uses `itoa` for efficient integer formatting.
-// pub fn format_hmsg(
-//     subject: &str,
-//     sid: &str,
-//     reply_to: Option<&str>, // Changed to &str
-//     headers: &Bytes,        // Pre-formatted headers including final CRLF
-//     payload: &Bytes,
-// ) -> Bytes {
-//     let headers_len = headers.len();
-//     let payload_len = payload.len();
-//     let total_len = headers_len + payload_len;
-//     let reply_len = reply_to.map_or(0, |rt| rt.len() + 1); // +1 for space
-
-//     let size_digits_estimate = 10; // Max for usize
-//     // HMSG + space + subject + space + sid + [space + reply] + space + hdr_len + space + total_len + \r\n + headers + payload + \r\n
-//     let initial_len_estimate = 5
-//         + subject.len()
-//         + 1
-//         + sid.len()
-//         + reply_len
-//         + 1
-//         + size_digits_estimate
-//         + 1
-//         + size_digits_estimate
-//         + 2
-//         + headers_len // Assumes headers *includes* its trailing CRLF
-//         + payload_len
-//         + 2; // Final CRLF for HMSG
-
-//     let mut buf = BytesMut::with_capacity(initial_len_estimate);
-//     let mut itoa_buf = itoa::Buffer::new(); // Create one buffer for reuse
-
-//     // Build control line: HMSG <subject> <sid> [reply-to] <#hdr_bytes> <#total_bytes>\r\n
-//     buf.extend_from_slice(b"HMSG ");
-//     buf.extend_from_slice(subject.as_bytes());
-//     buf.extend_from_slice(b" ");
-//     buf.extend_from_slice(sid.as_bytes());
-
-//     if let Some(rt) = reply_to {
-//         buf.extend_from_slice(b" ");
-//         buf.extend_from_slice(rt.as_bytes());
-//     }
-
-//     buf.extend_from_slice(b" ");
-//     buf.extend_from_slice(itoa_buf.format(headers_len).as_bytes()); // Header size
-//     buf.extend_from_slice(b" ");
-//     buf.extend_from_slice(itoa_buf.format(total_len).as_bytes()); // Total size
-//     buf.extend_from_slice(b"\r\n");
-
-//     // Append headers (assuming they contain their own trailing \r\n or \r\n\r\n)
-//     buf.extend_from_slice(headers);
-
-//     // Append payload
-//     buf.extend_from_slice(payload);
-
-//     // Append final CRLF for the whole HMSG command
-//     buf.extend_from_slice(b"\r\n");
-
-//     buf.freeze()
-// }
-
-/// Formats an error message according to NATS protocol.
-/// Optimized: Avoids intermediate String allocation.
+/// Format a protocol error response.
 pub fn format_err(message: &str) -> Bytes {
     // Estimate length: -ERR ' + message + '\r\n
     let cap = 6 + message.len() + 3;

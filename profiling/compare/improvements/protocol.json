@@ -1,0 +1,20 @@
+{
+  "nats": {
+    "queue_deliveries_expected_10": [
+      3,
+      7
+    ],
+    "overlap_deliveries_expected_2": 2,
+    "auto_unsub_deliveries_expected_1": 1,
+    "echo_false_pong_expected_true": true
+  },
+  "wisp": {
+    "queue_deliveries_expected_10": [
+      5,
+      5
+    ],
+    "overlap_deliveries_expected_2": 2,
+    "auto_unsub_deliveries_expected_1": 1,
+    "echo_false_pong_expected_true": true
+  }
+}

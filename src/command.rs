@@ -1,5 +1,4 @@
-// Add near the top of src/protocol.rs (or in a new file)
-use bytes::Bytes; // Make sure Bytes is imported
+use bytes::Bytes;
 
 /// Commands sent internally from handler/server logic to the client connection task.
 #[derive(Debug)]
@@ -9,7 +8,7 @@ pub enum ServerCommand {
     /// Send these bytes and force an immediate writer flush.
     ///
     /// Used for latency-sensitive control-plane responses (e.g. PONG, -ERR)
-    /// to avoid idle-timer flush delays.
+    /// without extending the current batch.
     SendImmediate(Bytes),
     /// Send a message using pre-split protocol parts.
     ///
@@ -22,15 +21,31 @@ pub enum ServerCommand {
         payload_len: usize,
         payload: Bytes,
     },
-    /// Instruct the client connection task to shut down gracefully.
-    Shutdown,
 }
 
-// pub fn format_err(message: &str) -> Bytes {
-//     // Basic single quote escaping: replace ' with \' (though spec doesn't strictly define escaping)
-//     // A simpler approach is just to ensure the message doesn't contain single quotes or handle it carefully.
-//     // For now, let's just wrap. Ensure your error messages don't contain '.
-//     // TODO: Implement robust single-quote escaping if needed.
-//     let formatted_msg = format!("-ERR '{}'\r\n", message.replace('\'', "")); // Simple replace
-//     Bytes::from(formatted_msg)
-// }
+impl ServerCommand {
+    /// Account for the complete encoded frame, including headers and CRLFs.
+    pub fn wire_len(&self) -> usize {
+        match self {
+            Self::Send(bytes) | Self::SendImmediate(bytes) => bytes.len(),
+            Self::SendMessage {
+                header_prefix,
+                reply_to,
+                payload_len,
+                ..
+            } => {
+                let digits = if *payload_len == 0 {
+                    1
+                } else {
+                    payload_len.ilog10() as usize + 1
+                };
+                header_prefix.len()
+                    + reply_to.as_ref().map_or(0, |reply| reply.len() + 1)
+                    + digits
+                    + 2
+                    + payload_len
+                    + 2
+            }
+        }
+    }
+}

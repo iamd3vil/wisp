@@ -1,0 +1,19 @@
+{
+  "server_cpus": "0-3,8-11",
+  "client_cpus": "4-7,12-15",
+  "nats_version": "nats-server: v2.14.6",
+  "wisp_sha256": "94d1e34560ffd09bf6f1145f4cbe995c67925cc0af9bef0d13e39517b8077def",
+  "bench_sha256": "bc492e44fff0634f76545ddf5a24f505e6a55be3cf40c1d783aa25a1bb4fa3b7",
+  "source_sha256": {
+    "src/server.rs": "d02dab4c687c7765f14d8066f1f109e92c08a1b596b97fc1796ed97418bb9948",
+    "src/protocol.rs": "fb7478804d4e42d2e0dae3a987aadd3c1e92785ecc6b8533924443893a3cdcb8",
+    "src/handler.rs": "e8688abe9d7804f2b924d7c1c8c77cbd125942d309e5fc7dc17d22f9278e0f3b",
+    "src/error.rs": "f02ffd7cbd0d2fc2f485513f48ed5eec21a32fd7d281592aeac44e9e9defb850",
+    "src/dispatch_cache.rs": "eeeea3109c1638945fabb385fc2b89528aad4f9144503ec815ae61d19c5a291e",
+    "src/command.rs": "7dbdcc3c499873911b0cfde8e1c114aae8dc0fb42fae8faf95eb6e56651f0117",
+    "src/outbound.rs": "a57760d4b8c0cda5fb356bac565babd21aaf289dafdc61492134f9831b0c0d98",
+    "src/main.rs": "bba5bfc4634be6abd4ba418b82f00fe89e3989d42e62acfc17e3bf0d4da1e25e"
+  },
+  "overrides": {},
+  "msgs_multiplier": "1"
+}
