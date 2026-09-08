@@ -68,7 +68,14 @@ Enqueue counts are not subscriber receipt acknowledgements: subsequent disconnec
 can discard output. Successfully flushed bytes include control frames, count whole
 completed batches, and exclude TLS record overhead; a partial failed batch is not
 counted. Independent atomic samples are not a transactionally consistent snapshot.
-There are no subject, user, account, or client-ID labels and no credential exposure.
+Publication, publication-byte, and delivery counters are accumulated per publisher
+between socket reads, then added to the shared counters. They are flushed before
+input waits, protocol PONGs, cooperative yields, slow-consumer pauses, and connection
+cleanup, and at least every 1024 publications. Scrapes during an active input burst
+can lag by up to 1023 completed publications per publisher (and their deliveries).
+Input/output admission gauges and rejection counters are not batched; hard limits
+still apply immediately to every message. There are no subject, user, account, or
+client-ID labels and no credential exposure.
 
 HTTP requests are limited to 8 KiB of headers, two seconds total, and 64 concurrent
 connections. Excess monitor connections are closed. Each response closes its

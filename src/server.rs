@@ -512,6 +512,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
     }
 
     async fn fill_buffer(&mut self) -> ServerResult<()> {
+        self.handler.flush_metrics();
         // Reserve a chunk rather than promoting every individual payload into
         // its own allocation. read_buf initializes only bytes read from TCP.
         self.read_buffer.reserve(64 * 1024);
@@ -537,17 +538,19 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
         }
     }
 
-    async fn read_pub_payload(&mut self, size: usize) -> ServerResult<Bytes> {
-        if size > self.server_info.max_payload {
-            return Err(ServerError::InvalidProtocol(
-                "Maximum payload exceeded".into(),
-            ));
+    async fn read_pub_payload(
+        reader: &mut Reader,
+        buffer: &mut BytesMut,
+        size: usize,
+    ) -> ServerResult<Bytes> {
+        let total = size + 2; // The caller validates max_payload before reserving.
+        while buffer.len() < total {
+            buffer.reserve(64 * 1024);
+            if reader.read_buf(buffer).await? == 0 {
+                return Err(ServerError::ClientDisconnected);
+            }
         }
-        let total = size + 2;
-        while self.read_buffer.len() < total {
-            self.fill_buffer().await?;
-        }
-        let mut payload = self.read_buffer.split_to(total).freeze();
+        let mut payload = buffer.split_to(total).freeze();
         if &payload[size..] != b"\r\n" {
             return Err(ServerError::InvalidProtocol(
                 "PUB payload not followed by CRLF".into(),
@@ -614,6 +617,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
             }
             processed += 1;
             if processed == 1024 {
+                self.handler.flush_metrics();
                 tokio::task::yield_now().await;
                 processed = 0;
             }
@@ -632,14 +636,17 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                 "Maximum Payload Violation".into(),
             ));
         }
-        let _input_lease = self.resources.input.lease(size).ok_or_else(|| {
+        let _input_lease = self.resources.input.borrow_lease(size).ok_or_else(|| {
             self.resources
                 .metrics
                 .input_limit
                 .fetch_add(1, Ordering::Relaxed);
             ServerError::InvalidProtocol("Server Input Buffer Limit Exceeded".into())
         })?;
-        let body = self.read_pub_payload(size).await?;
+        if self.read_buffer.len() < size + 2 {
+            self.handler.flush_metrics();
+        }
+        let body = Self::read_pub_payload(&mut self.reader, &mut self.read_buffer, size).await?;
         if self
             .identity
             .as_ref()

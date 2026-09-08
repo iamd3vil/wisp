@@ -51,6 +51,12 @@ impl Budget {
     pub fn release(&self, amount: usize) {
         self.used.fetch_sub(amount, Ordering::AcqRel);
     }
+    pub fn borrow_lease(&self, amount: usize) -> Option<BorrowedLease<'_>> {
+        self.reserve(amount).then(|| BorrowedLease {
+            budget: self,
+            amount,
+        })
+    }
     pub fn lease(self: &Arc<Self>, amount: usize) -> Option<Lease> {
         self.reserve(amount).then(|| Lease {
             budget: self.clone(),
@@ -58,6 +64,18 @@ impl Budget {
         })
     }
 }
+/// Scoped reservations do not need to increment the budget's Arc refcount.
+/// Dropping the future still releases admission before its borrowed owner dies.
+pub struct BorrowedLease<'a> {
+    budget: &'a Budget,
+    amount: usize,
+}
+impl Drop for BorrowedLease<'_> {
+    fn drop(&mut self) {
+        self.budget.release(self.amount);
+    }
+}
+
 #[derive(Debug)]
 pub struct Lease {
     budget: Arc<Budget>,
@@ -104,6 +122,26 @@ impl Resources {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn borrowed_reservations_refund_on_cancellation_and_never_refund_failed_admission() {
+        let budget = Budget::new(10);
+        let task_budget = budget.clone();
+        let (reserved, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _lease = task_budget.borrow_lease(10).unwrap();
+            reserved.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        ready.await.unwrap();
+        assert!(budget.borrow_lease(1).is_none());
+        assert_eq!(budget.used.load(Ordering::Relaxed), 10);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+        assert!(budget.borrow_lease(usize::MAX).is_none());
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn concurrent_reservations_respect_limit_and_release() {
         let budget = Budget::new(10);

@@ -74,6 +74,7 @@ pub trait NatsServerHandler: Send + Sync + 'static {
 
     /// Called when a client connection is closed (normally or due to error).
     fn disconnect(&self, client_id: u64);
+    fn flush_metrics(&self);
 }
 
 #[derive(Debug)]
@@ -186,8 +187,28 @@ struct LastDispatch {
 struct StallBudget {
     publications: usize,
     pauses: usize,
+    metric_publications: u64,
+    metric_bytes: u64,
+    metric_deliveries: u64,
 }
 impl StallBudget {
+    fn flush_metrics(&mut self, metrics: &crate::metrics::Metrics) {
+        if self.metric_publications != 0 {
+            metrics
+                .publications
+                .fetch_add(self.metric_publications, Ordering::Relaxed);
+            metrics
+                .publication_bytes
+                .fetch_add(self.metric_bytes, Ordering::Relaxed);
+            metrics
+                .deliveries
+                .fetch_add(self.metric_deliveries, Ordering::Relaxed);
+            self.metric_publications = 0;
+            self.metric_bytes = 0;
+            self.metric_deliveries = 0;
+        }
+    }
+
     fn reserve_pause(&mut self, pressured: bool) -> bool {
         if self.publications == 1024 {
             self.publications = 0;
@@ -369,10 +390,6 @@ impl ClientHandler {
         // publisher waits on queue space or on that subscriber's socket.
         let sent = match sub.sender.try_send_with_pressure(msg) {
             Ok(pressure) => {
-                self.resources
-                    .metrics
-                    .deliveries
-                    .fetch_add(1, Ordering::Relaxed);
                 *pressured |= pressure;
                 true
             }
@@ -454,22 +471,15 @@ impl NatsServerHandler for ClientHandler {
         payload: Publication,
         _sender: &Sender,
     ) -> ServerResult<()> {
-        self.resources
-            .metrics
-            .publications
-            .fetch_add(1, Ordering::Relaxed);
-        self.resources
-            .metrics
-            .publication_bytes
-            .fetch_add(payload.body.len() as u64, Ordering::Relaxed);
         let plan = self.dispatches(subject);
         let reply = reply_to.map(|s| Bytes::copy_from_slice(s.as_bytes()));
         let mut pressured = false;
-        let mut delivered = false;
+        let mut delivered = 0u64;
         for dispatch in &plan.broadcast {
-            delivered |= self
-                .deliver(dispatch, client_id, &reply, &payload, &mut pressured)
-                .await;
+            delivered += u64::from(
+                self.deliver(dispatch, client_id, &reply, &payload, &mut pressured)
+                    .await,
+            );
         }
         for queue in &plan.queues {
             let start = queue.next.fetch_add(1, Ordering::Relaxed) % queue.members.len();
@@ -485,12 +495,12 @@ impl NatsServerHandler for ClientHandler {
                     )
                     .await
                 {
-                    delivered = true;
+                    delivered += 1;
                     break;
                 }
             }
         }
-        if !delivered
+        if delivered == 0
             && payload.no_responders
             && let Some(reply_to) = reply_to
         {
@@ -521,7 +531,20 @@ impl NatsServerHandler for ClientHandler {
         }
         // All recipients receive admission before pausing. The allowance is
         // per publisher, so 1000 slow subscribers cannot multiply the delay.
-        let pause = self.stall_budget.lock().unwrap().reserve_pause(pressured);
+        let pause = {
+            // Reuse the existing per-publisher lock; avoid shared atomic traffic
+            // counters on every publication/delivery. Flush before any I/O wait,
+            // protocol PONG, cancellation cleanup, or a 1024-publication bound.
+            let mut budget = self.stall_budget.lock().unwrap();
+            budget.metric_publications += 1;
+            budget.metric_bytes += payload.body.len() as u64;
+            budget.metric_deliveries += delivered;
+            let pause = budget.reserve_pause(pressured);
+            if pause || budget.metric_publications >= 1024 {
+                budget.flush_metrics(&self.resources.metrics);
+            }
+            pause
+        };
         if pause {
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
@@ -634,13 +657,22 @@ impl NatsServerHandler for ClientHandler {
     }
 
     async fn handle_ping(&self, _client_id: u64, _sender: &Sender) -> ServerResult<()> {
+        self.flush_metrics();
         Ok(())
     }
     async fn handle_pong(&self, _client_id: u64, _sender: &Sender) -> ServerResult<()> {
         Ok(())
     }
 
+    fn flush_metrics(&self) {
+        self.stall_budget
+            .lock()
+            .unwrap()
+            .flush_metrics(&self.resources.metrics);
+    }
+
     fn disconnect(&self, client_id: u64) {
+        self.flush_metrics();
         let mut routing = self.routing.write().unwrap();
         if let Some(sids) = routing.by_client.remove(&client_id) {
             for id in sids.into_values() {

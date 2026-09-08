@@ -71,6 +71,21 @@ class MonitoringTests(unittest.TestCase):
         p.close(); wait_sample(self.http,'wisp_input_reserved_bytes',0)
         a.close(); wait_sample(self.http,'wisp_subscriptions',0)
         wait_sample(self.http,'wisp_connections',0)
+    def test_traffic_counters_flush_on_idle_partial_input_and_disconnect(self):
+        # No PING from the publishers: a partial frame must not hide prior traffic.
+        sub=self.peer(); sub.send(b'SUB metrics.* 1\r\n'); sub.flush()
+        publishers=[self.peer(),self.peer()]
+        for i,p in enumerate(publishers):
+            p.send((f'PUB metrics.{i} 1\r\nx\r\n'.encode())*17 + b'PUB metrics.partial 100\r\nx')
+        wait_sample(self.http,'wisp_input_reserved_bytes',200)
+        wait_sample(self.http,'wisp_publications_total',34)
+        wait_sample(self.http,'wisp_publication_bytes_total',34)
+        wait_sample(self.http,'wisp_deliveries_enqueued_total',34)
+        self.assertEqual(len(sub.flush()),34)
+        for p in publishers: p.close()
+        wait_sample(self.http,'wisp_input_reserved_bytes',0)
+        self.assertEqual(samples(self.http)['wisp_publications_total'],34)
+
     def test_http_request_size_is_bounded(self):
         with socket.create_connection(('127.0.0.1',self.http),timeout=3) as s:
             s.sendall(b'GET /metrics HTTP/1.1\r\nX: '+b'x'*9000)
