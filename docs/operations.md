@@ -22,7 +22,12 @@ lock. Duplicate SIDs do not consume another slot. UNSUB, auto-unsubscribe, and
 connection cleanup release slots. Exceeding a subscription cap returns a nonfatal
 `Maximum Subscriptions Exceeded` error.
 
-The aggregate output budget is shared across accounts and includes writer batches.
+The aggregate output budget is shared across accounts. It includes commands whose
+admission is in progress, both output queues, and writer batches. Global capacity
+is reserved before acquiring a recipient's queue lock; rejected admissions refund
+the reservation. The writer swaps queued work into a private buffer in constant
+time and assembles batches after releasing the lock. Private queued commands still
+count toward every pending limit, and older work is written before newly queued work.
 At exhaustion, admission closes the receiving connection that cannot reserve space;
 it does not search for the largest slow consumer. This can affect a healthy peer
 when other connections exhaust the server budget. Input capacity is reserved before
@@ -32,7 +37,8 @@ existing per-connection output caps and write deadlines.
 
 These are protocol-work budgets, not strict RSS limits. Kernel/TLS buffers,
 allocator retention, control-line/read-buffer capacity, shared allocation backing,
-caches, and subscription metadata also use memory. Closing a connection releases
+caches, and subscription metadata also use memory. The two reusable output queues
+can retain more allocation capacity than a single queue after a burst. Closing a connection releases
 its accounted output while writer cancellation reclaims any remaining batch.
 Configure connection/subscription counts and cache capacity alongside byte limits.
 
@@ -154,3 +160,21 @@ Draining attempts to flush queued protocol output to the transport; it does not
 confirm application receipt. Partially read frames, work still in socket buffers,
 and output remaining at the deadline can be lost. Publishers should stop and flush
 before shutdown when delivery matters. There is no persistence or replay.
+
+## Producer pressure waits
+
+At 75% of either per-connection output limit, publications may wait briefly before
+recipient admission. The allowance is reset before admitting work in a fresh window. A selected pressured recipient signals waiting
+publishers when pending output falls below the high-water mark or the connection
+closes. Each wait has a maximum requested duration of 2 ms; actual elapsed waits
+consume a shared 10 ms allowance per publisher per 1024 publications. Early recovery
+therefore preserves allowance for later pressure events. Scheduling delays can
+overshoot a requested timeout. Recipient count does not multiply the allowance.
+
+`wisp_pressured_connections` exposes the count of connections currently at or above
+a high-water mark. A zero count lets the normal publish path skip recipient pressure
+scanning. This follows [NATS's recovery-notification and elapsed-time approach](https://github.com/nats-io/nats-server/blob/v2.14.6/server/client.go), but Wisp keeps
+its 1024-publication window and enforces both byte and message caps. NATS resets its
+allowance per read-loop invocation. Exhausting the allowance does not disable hard
+admission: a recipient that exceeds a cap is disconnected, and its queued output
+is discarded. Overload can still cause disconnections; there is no replay.

@@ -182,11 +182,11 @@ struct LastDispatch {
     plan: Option<Arc<DispatchPlan>>,
 }
 
-/// At most five 2 ms pauses per 1024 publications, across all recipients.
+/// At most 10 ms of measured pressure waits per 1024 publications, shared across recipients.
 #[derive(Debug, Default)]
 struct StallBudget {
     publications: usize,
-    pauses: usize,
+    stalled: std::time::Duration,
     metric_publications: u64,
     metric_bytes: u64,
     metric_deliveries: u64,
@@ -209,18 +209,21 @@ impl StallBudget {
         }
     }
 
-    fn reserve_pause(&mut self, pressured: bool) -> bool {
+    fn finish_publication(&mut self) {
+        self.publications += 1;
         if self.publications == 1024 {
             self.publications = 0;
-            self.pauses = 0;
+            self.stalled = std::time::Duration::ZERO;
         }
-        self.publications += 1;
-        if pressured && self.pauses < 5 {
-            self.pauses += 1;
-            true
-        } else {
-            false
-        }
+    }
+
+    fn pause_duration(&self) -> Option<std::time::Duration> {
+        let remaining = std::time::Duration::from_millis(10).saturating_sub(self.stalled);
+        (!remaining.is_zero()).then(|| remaining.min(std::time::Duration::from_millis(2)))
+    }
+
+    fn record_pause(&mut self, elapsed: std::time::Duration) {
+        self.stalled = self.stalled.saturating_add(elapsed);
     }
 }
 
@@ -365,7 +368,6 @@ impl ClientHandler {
         publisher: u64,
         reply: &Option<Bytes>,
         payload: &Publication,
-        pressured: &mut bool,
     ) -> bool {
         let sub = &dispatch.subscription;
         let Some(last) = sub.reserve(publisher) else {
@@ -387,14 +389,8 @@ impl ClientHandler {
             payload: body,
         };
         // Over-limit admission closes the entire subscriber connection. No
-        // publisher waits on queue space or on that subscriber's socket.
-        let sent = match sub.sender.try_send_with_pressure(msg) {
-            Ok(pressure) => {
-                *pressured |= pressure;
-                true
-            }
-            Err(_) => false,
-        };
+        // admission waits on queue space; bounded pressure waits happen beforehand.
+        let sent = sub.sender.try_send_with_pressure(msg).is_ok();
         if last || !sent {
             self.remove(sub.id);
         }
@@ -472,14 +468,41 @@ impl NatsServerHandler for ClientHandler {
         _sender: &Sender,
     ) -> ServerResult<()> {
         let plan = self.dispatches(subject);
+        if self.resources.metrics.pressured.load(Ordering::Acquire) != 0 {
+            let recipient = plan
+                .broadcast
+                .iter()
+                .chain(plan.queues.iter().flat_map(|q| q.members.iter()))
+                .find(|d| {
+                    d.subscription.active.load(Ordering::Acquire)
+                        && (d.subscription.client_id != client_id
+                            || d.subscription.echo.load(Ordering::Relaxed))
+                        && d.subscription.sender.is_pressured()
+                })
+                .map(|d| &d.subscription.sender);
+            if let Some(recipient) = recipient {
+                let timeout = {
+                    let mut budget = self.stall_budget.lock().unwrap();
+                    let timeout = budget.pause_duration();
+                    if timeout.is_some() {
+                        budget.flush_metrics(&self.resources.metrics);
+                    }
+                    timeout
+                };
+                if let Some(timeout) = timeout {
+                    let started = std::time::Instant::now();
+                    let _ = tokio::time::timeout(timeout, recipient.pressure_relieved()).await;
+                    self.stall_budget
+                        .lock()
+                        .unwrap()
+                        .record_pause(started.elapsed());
+                }
+            }
+        }
         let reply = reply_to.map(|s| Bytes::copy_from_slice(s.as_bytes()));
-        let mut pressured = false;
         let mut delivered = 0u64;
         for dispatch in &plan.broadcast {
-            delivered += u64::from(
-                self.deliver(dispatch, client_id, &reply, &payload, &mut pressured)
-                    .await,
-            );
+            delivered += u64::from(self.deliver(dispatch, client_id, &reply, &payload).await);
         }
         for queue in &plan.queues {
             let start = queue.next.fetch_add(1, Ordering::Relaxed) % queue.members.len();
@@ -491,7 +514,6 @@ impl NatsServerHandler for ClientHandler {
                         client_id,
                         &reply,
                         &payload,
-                        &mut pressured,
                     )
                     .await
                 {
@@ -529,24 +551,15 @@ impl NatsServerHandler for ClientHandler {
                 }
             }
         }
-        // All recipients receive admission before pausing. The allowance is
-        // per publisher, so 1000 slow subscribers cannot multiply the delay.
-        let pause = {
-            // Reuse the existing per-publisher lock; avoid shared atomic traffic
-            // counters on every publication/delivery. Flush before any I/O wait,
-            // protocol PONG, cancellation cleanup, or a 1024-publication bound.
+        {
             let mut budget = self.stall_budget.lock().unwrap();
             budget.metric_publications += 1;
             budget.metric_bytes += payload.body.len() as u64;
             budget.metric_deliveries += delivered;
-            let pause = budget.reserve_pause(pressured);
-            if pause || budget.metric_publications >= 1024 {
+            budget.finish_publication();
+            if budget.metric_publications >= 1024 {
                 budget.flush_metrics(&self.resources.metrics);
             }
-            pause
-        };
-        if pause {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         Ok(())
     }
@@ -705,6 +718,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fresh_pause_window_waits_before_admitting_to_a_full_recipient() {
+        let h = ClientHandler::new();
+        let (sender, mut receiver) = crate::outbound::instrumented_channel(
+            1,
+            crate::outbound::Limits {
+                max_messages: 4,
+                ..Default::default()
+            },
+            h.resources.pending.clone(),
+            h.resources.metrics.clone(),
+        );
+        h.handle_sub(1, "a", None, "1", &sender).await.unwrap();
+        // Fill without dispatch pauses, then begin a fresh publisher window.
+        for _ in 0..4 {
+            sender
+                .try_send(ServerCommand::Send(Bytes::from_static(b"x")))
+                .unwrap();
+        }
+        assert_eq!(h.resources.metrics.pressured.load(Ordering::Acquire), 1);
+        let draining = async {
+            tokio::task::yield_now().await;
+            let mut batch = Vec::new();
+            let bytes = receiver.recv_batch(&mut batch, 4096).await.unwrap();
+            assert_eq!(batch.len(), 4);
+            receiver.complete_batch(bytes, batch.len());
+        };
+        // An admission-before-pause implementation disconnects immediately here.
+        tokio::join!(publish(&h, "a", &sender), draining);
+        let mut batch = Vec::new();
+        assert!(receiver.recv_batch(&mut batch, 4096).await.is_some());
+        assert_eq!(batch.len(), 1);
+        assert!(matches!(&batch[0], ServerCommand::SendMessage { .. }));
+        assert_eq!(h.resources.metrics.slow[1].load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn overlapping_and_duplicate_subjects_keep_independent_sids() {
         let h = ClientHandler::new();
         let (tx, mut rx) = crate::outbound::test_channel(32);
@@ -817,9 +866,22 @@ mod tests {
     #[test]
     fn producer_pause_allowance_is_bounded_and_resets() {
         let mut budget = StallBudget::default();
-        assert_eq!((0..1024).filter(|_| budget.reserve_pause(true)).count(), 5);
-        assert_eq!((0..1024).filter(|_| budget.reserve_pause(true)).count(), 5);
-        assert!(!budget.reserve_pause(false));
+        for _ in 0..2 {
+            let mut pauses = 0;
+            for _ in 0..1024 {
+                if let Some(duration) = budget.pause_duration() {
+                    budget.record_pause(duration);
+                    pauses += 1;
+                }
+                budget.finish_publication();
+            }
+            assert_eq!(pauses, 5);
+        }
+        for _ in 0..100 {
+            assert!(budget.pause_duration().is_some());
+            budget.record_pause(std::time::Duration::from_micros(100));
+        }
+        assert!(budget.pause_duration().is_none());
     }
 
     #[tokio::test]

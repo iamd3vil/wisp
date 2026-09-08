@@ -53,16 +53,19 @@ Configuration:
 | `WISP_DISPATCH_CACHE_CAPACITY` | `100000` | Maximum cached subject plans per account |
 | `WISP_WRITEV_FLUSH_THRESHOLD_BYTES` | `65536` | Target batch byte limit; a single frame may exceed it |
 
-The writer batches messages already queued and flushes when the queue is empty
+The writer swaps queued messages into a private buffer, releases the queue lock,
+and assembles bounded batches. It flushes when the queue is empty
 or its batch limit is reached. It does not wait for an idle timer. Reader payloads
-share TCP input buffers. Pending output includes queued frames and the current
-writer batch. At 75% of either pending limit, publishers may briefly pause:
-at most five 2 ms sleeps per 1024 publications, shared across all recipients.
-These are requested timer durations; runtime scheduling can add delay.
+share TCP input buffers. Pending output includes both queues and the current
+writer batch. At 75% of either pending limit, publishers may briefly pause before
+recipient admission:
+each wait ends when a selected recipient recovers, closes, or a 2 ms timer expires.
+A 10 ms allowance per 1024 publications is shared across all recipients and charged
+for actual elapsed waiting. Runtime scheduling can make a timeout overshoot.
 
 If admitting another frame would exceed either limit, or a batch write times out,
 Wisp disconnects that subscriber's entire connection and discards its pending
-output. Publishers never await space in a subscriber queue. Healthy subscribers
+output. Publisher waits are limited by that shared allowance. Healthy subscribers
 continue receiving messages. There is no persistence or replay for lost messages.
 The byte budget counts protocol bytes, not kernel buffers or total process memory.
 Disconnect logs include the reason, pending counts, and a cumulative slow-consumer
@@ -89,6 +92,7 @@ python3 tests/nats_client_integration.py  # requires Go
 python3 tests/resource_integration.py
 python3 tests/monitoring_integration.py
 python3 tests/operations_integration.py
+python3 tests/multipublisher_integration.py
 ```
 
 The latest [publish-path profiling report](profiling/compare/path-regression/REPORT.md)

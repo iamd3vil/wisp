@@ -1,11 +1,12 @@
 //! Fixed-cardinality Prometheus text exposition. No subjects, users or secrets.
 use crate::resources::Resources;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug)]
 pub struct Metrics {
     pub ready: AtomicBool,
+    pub pressured: AtomicUsize,
     pub accepted: AtomicU64,
     pub server_limit: AtomicU64,
     pub account_limit: AtomicU64,
@@ -30,6 +31,7 @@ impl Default for Metrics {
     fn default() -> Self {
         Self {
             ready: AtomicBool::new(false),
+            pressured: AtomicUsize::new(0),
             accepted: AtomicU64::new(0),
             server_limit: AtomicU64::new(0),
             account_limit: AtomicU64::new(0),
@@ -91,6 +93,12 @@ impl Metrics {
             "gauge",
             "Whether the server accepts new client connections.",
             u8::from(self.ready.load(Ordering::Relaxed))
+        );
+        metric!(
+            "pressured_connections",
+            "gauge",
+            "Connections at or above an output high-water mark.",
+            self.pressured.load(Ordering::Acquire)
         );
         metric!(
             "uptime_seconds",

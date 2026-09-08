@@ -1,9 +1,9 @@
-//! Per-connection output with bounded admission. Publishers never await socket
-//! progress. Accounting includes the batch currently owned by the writer.
+//! Per-connection output with bounded admission and pressure notifications.
+//! Accounting includes both queues and the batch currently owned by the writer.
 use crate::command::ServerCommand;
 use crate::resources::Budget;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -60,15 +60,38 @@ struct Inner {
     ready: Notify,
     closed: Notify,
     drained: Notify,
+    relief: Notify,
+    pressured: AtomicBool,
     senders: AtomicUsize,
 }
 
+impl State {
+    fn pressured(&self, limits: Limits) -> bool {
+        self.pending_bytes >= limits.max_bytes - limits.max_bytes / 4
+            || self.pending_messages >= limits.max_messages - limits.max_messages / 4
+    }
+}
+
 impl Inner {
+    // Called under the queue lock; only transitions modify the global gauge.
+    fn set_pressure(&self, pressured: bool) {
+        if self.pressured.load(Ordering::Relaxed) == pressured {
+            return;
+        }
+        self.pressured.store(pressured, Ordering::Release);
+        if pressured {
+            self.metrics.pressured.fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.metrics.pressured.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     // The queue must be detached while holding the admission lock, so no send
     // can race an overflow and re-open or exceed the closed connection's budget.
     fn mark_closed(&self, state: &mut State, reason: CloseReason) -> VecDeque<Queued> {
         self.budget.release(state.pending_bytes);
         state.closed = Some(reason);
+        self.set_pressure(false);
         state.pending_bytes = 0;
         state.pending_messages = 0;
         std::mem::take(&mut state.queue)
@@ -78,6 +101,7 @@ impl Inner {
         self.ready.notify_one();
         self.closed.notify_waiters();
         self.drained.notify_waiters();
+        self.relief.notify_waiters();
         let index = match reason {
             CloseReason::PendingBytes => Some(0),
             CloseReason::PendingMessages => Some(1),
@@ -177,10 +201,8 @@ impl Sender {
         state.queue.push_back(Queued { command, bytes });
         // Transfer the reservation to State until complete_batch or close.
         std::mem::forget(reservation.unwrap());
-        let pressured = state.pending_bytes
-            >= self.0.limits.max_bytes - self.0.limits.max_bytes / 4
-            || state.pending_messages
-                >= self.0.limits.max_messages - self.0.limits.max_messages / 4;
+        let pressured = state.pressured(self.0.limits);
+        self.0.set_pressure(pressured);
         drop(state);
         if wake {
             self.0.ready.notify_one();
@@ -195,6 +217,26 @@ impl Sender {
 
     pub fn close(&self, reason: CloseReason) {
         self.0.close(reason);
+    }
+
+    pub fn is_pressured(&self) -> bool {
+        self.0.pressured.load(Ordering::Acquire)
+    }
+
+    /// The caller supplies the bounded timeout shared across all recipients.
+    pub async fn pressure_relieved(&self) {
+        loop {
+            let notified = self.0.relief.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.0.state.lock().unwrap();
+                if state.closed.is_some() || !state.pressured(self.0.limits) {
+                    return;
+                }
+            }
+            notified.await;
+        }
     }
 
     pub async fn drained(&self) {
@@ -223,10 +265,14 @@ impl Sender {
 }
 
 #[derive(Debug)]
-pub struct Receiver(Arc<Inner>, VecDeque<Queued>);
+pub struct Receiver {
+    inner: Arc<Inner>,
+    // These commands still count toward pending bytes/messages until written.
+    queue: VecDeque<Queued>,
+}
 impl Drop for Receiver {
     fn drop(&mut self) {
-        self.0.close(CloseReason::Disconnected);
+        self.inner.close(CloseReason::Disconnected);
     }
 }
 
@@ -239,24 +285,24 @@ impl Receiver {
         debug_assert!(commands.is_empty());
         loop {
             {
-                let mut state = self.0.state.lock().unwrap();
+                let mut state = self.inner.state.lock().unwrap();
                 if state.closed.is_some() {
                     drop(state);
-                    self.1.clear();
+                    self.queue.clear();
                     return None;
                 }
-                if self.1.is_empty() {
+                if self.queue.is_empty() {
                     // Move ownership in constant time. Encoding/draining a batch
                     // must not hold the queue lock against concurrent publishers.
-                    std::mem::swap(&mut self.1, &mut state.queue);
+                    std::mem::swap(&mut self.queue, &mut state.queue);
                 }
-                if self.1.is_empty() && self.0.senders.load(Ordering::Acquire) == 0 {
+                if self.queue.is_empty() && self.inner.senders.load(Ordering::Acquire) == 0 {
                     return None;
                 }
             }
-            if !self.1.is_empty() {
+            if !self.queue.is_empty() {
                 let mut bytes = 0;
-                while let Some(queued) = self.1.pop_front() {
+                while let Some(queued) = self.queue.pop_front() {
                     let immediate = matches!(queued.command, ServerCommand::SendImmediate(_));
                     bytes += queued.bytes;
                     commands.push(queued.command);
@@ -267,47 +313,61 @@ impl Receiver {
                 return Some(bytes);
             }
             // Single receiver, notify_one retains a permit across this gap.
-            self.0.ready.notified().await;
+            self.inner.ready.notified().await;
         }
     }
 
     pub fn complete_batch(&self, bytes: usize, messages: usize) {
-        self.0
+        self.inner
             .metrics
             .output_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
-        let mut state = self.0.state.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap();
         if state.closed.is_none() {
-            self.0.budget.release(bytes);
+            let pressured = state.pressured(self.inner.limits);
+            self.inner.budget.release(bytes);
             state.pending_bytes -= bytes;
             state.pending_messages -= messages;
-            if state.pending_messages == 0 {
-                self.0.drained.notify_waiters();
+            let drained = state.pending_messages == 0;
+            let now_pressured = state.pressured(self.inner.limits);
+            let relieved = pressured && !now_pressured;
+            self.inner.set_pressure(now_pressured);
+            drop(state);
+            if drained {
+                self.inner.drained.notify_waiters();
+            }
+            if relieved {
+                self.inner.relief.notify_waiters();
             }
         }
     }
 
     pub fn close(&self, reason: CloseReason) {
-        self.0.close(reason);
+        self.inner.close(reason);
     }
     pub fn write_deadline(&self) -> Duration {
-        self.0.limits.write_deadline
+        self.inner.limits.write_deadline
     }
 
     #[cfg(test)]
     pub fn try_recv(&mut self) -> Result<ServerCommand, ()> {
-        let mut state = self.0.state.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap();
         if state.closed.is_some() {
             return Err(());
         }
         let queued = self
-            .1
+            .queue
             .pop_front()
             .or_else(|| state.queue.pop_front())
             .ok_or(())?;
-        self.0.budget.release(queued.bytes);
+        self.inner.budget.release(queued.bytes);
         state.pending_bytes -= queued.bytes;
         state.pending_messages -= 1;
+        let pressured = state.pressured(self.inner.limits);
+        self.inner.set_pressure(pressured);
+        if !pressured {
+            self.inner.relief.notify_waiters();
+        }
         Ok(queued.command)
     }
 }
@@ -341,9 +401,17 @@ pub fn instrumented_channel(
         ready: Notify::new(),
         closed: Notify::new(),
         drained: Notify::new(),
+        relief: Notify::new(),
+        pressured: AtomicBool::new(false),
         senders: AtomicUsize::new(1),
     });
-    (Sender(inner.clone()), Receiver(inner, VecDeque::new()))
+    (
+        Sender(inner.clone()),
+        Receiver {
+            inner,
+            queue: VecDeque::new(),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -367,6 +435,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pressure_relief_wakes_all_waiters_before_full_drain_and_on_close() {
+        let (tx, mut rx) = test_channel(4);
+        for _ in 0..3 {
+            tx.try_send(message(1)).unwrap();
+        }
+        let other = tx.clone();
+        let waiters = async {
+            tokio::join!(tx.pressure_relieved(), other.pressure_relieved());
+        };
+        tokio::pin!(waiters);
+        tokio::select! {
+            _ = &mut waiters => panic!("pressure relieved before any progress"),
+            _ = tokio::task::yield_now() => {},
+        }
+        let mut batch = Vec::new();
+        assert_eq!(rx.recv_batch(&mut batch, 1).await, Some(1));
+        rx.complete_batch(1, 1);
+        // Two commands remain pending: relief does not require an empty queue.
+        tokio::time::timeout(Duration::from_millis(100), &mut waiters)
+            .await
+            .unwrap();
+        tx.pressure_relieved().await; // Recovery before registration is observed.
+        tx.try_send(message(1)).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(2), tx.pressure_relieved())
+                .await
+                .is_err()
+        );
+        tx.close(CloseReason::Disconnected);
+        tokio::time::timeout(Duration::from_millis(100), tx.pressure_relieved())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn swapped_queue_preserves_order_and_counts_until_completed() {
         let budget = Budget::new(12);
         let (tx, mut rx) = shared_channel(
@@ -383,7 +486,7 @@ mod tests {
         }
         let mut batch = Vec::new();
         assert_eq!(rx.recv_batch(&mut batch, 4).await, Some(4));
-        assert_eq!(rx.1.len(), 2);
+        assert_eq!(rx.queue.len(), 2);
         assert_eq!(budget.used.load(Ordering::Relaxed), 12);
         assert!(matches!(&batch[0], ServerCommand::Send(b) if b.as_ref() == b"aaaa"));
         rx.complete_batch(4, 1);
@@ -418,13 +521,13 @@ mod tests {
         }
         let mut batch = Vec::new();
         assert_eq!(rx.recv_batch(&mut batch, 1).await, Some(1));
-        assert_eq!(rx.1.len(), 2);
+        assert_eq!(rx.queue.len(), 2);
         assert_eq!(tx.try_send(message(1)), Err(CloseReason::PendingMessages));
         assert_eq!(budget.used.load(Ordering::Relaxed), 0);
         rx.complete_batch(1, 1);
         batch.clear();
         assert_eq!(rx.recv_batch(&mut batch, 1).await, None);
-        assert!(rx.1.is_empty());
+        assert!(rx.queue.is_empty());
         assert_eq!(tx.try_send(message(1)), Err(CloseReason::PendingMessages));
         assert_eq!(budget.used.load(Ordering::Relaxed), 0);
     }
@@ -469,7 +572,7 @@ mod tests {
         }
         tx.try_send(message(1)).unwrap();
         assert_eq!(tx.try_send(message(1)), Err(CloseReason::PendingMessages));
-        assert!(rx.0.state.lock().unwrap().queue.is_empty());
+        assert!(rx.inner.state.lock().unwrap().queue.is_empty());
     }
 
     #[test]
