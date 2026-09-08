@@ -374,6 +374,8 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                                 _ => {}
                             }
                             if !matches!(e, ServerError::ClientDisconnected | ServerError::Io(_)) {
+                                // Deliveries accepted before the fatal command precede the error.
+                                connection_logic.handler.flush();
                                 let _ = connection_control.try_send(ServerCommand::SendImmediate(
                                     protocol::format_err(e.wire_message()),
                                 ));

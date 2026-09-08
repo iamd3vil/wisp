@@ -53,10 +53,13 @@ Configuration:
 | `WISP_DISPATCH_CACHE_CAPACITY` | `100000` | Maximum cached subject plans per account |
 | `WISP_WRITEV_FLUSH_THRESHOLD_BYTES` | `65536` | Target batch byte limit; a single frame may exceed it |
 
-Publishers batch deliveries to a subject's single subscriber and admit up to 1024
-commands or 64 KiB with one queue operation, flushing before they block on input,
-before any non-publish command, and before any output to themselves. Fan-out and
-queue groups admit directly. The writer swaps queued messages into a private buffer, releases the queue lock,
+Publishers batch deliveries to a subject's single subscriber and admit them with
+one queue operation once 1024 commands or the 64 KiB threshold is reached (one frame
+may exceed it), and earlier whenever the connection would block on input, wait for
+a pressured recipient, process a non-publish command, or emit anything to itself,
+including errors. Fan-out, queue groups, and no-responders replies admit directly
+after held deliveries. Held deliveries are bounded per connection but are not yet
+counted against the recipient's or the aggregate pending limits. The writer swaps queued messages into a private buffer, releases the queue lock,
 and assembles bounded batches. It flushes when the queue is empty
 or its batch limit is reached. It does not wait for an idle timer. Reader payloads
 share TCP input buffers. Pending output includes both queues and the current

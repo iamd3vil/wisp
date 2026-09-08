@@ -559,6 +559,8 @@ impl NatsServerHandler for ClientHandler {
                     timeout
                 };
                 if let Some(timeout) = timeout {
+                    // Held deliveries must not wait behind this publication.
+                    self.flush_deliveries();
                     let started = std::time::Instant::now();
                     let _ = tokio::time::timeout(timeout, recipient.pressure_relieved()).await;
                     self.stall_budget
@@ -571,8 +573,9 @@ impl NatsServerHandler for ClientHandler {
         let reply = reply_to.map(|s| Bytes::copy_from_slice(s.as_bytes()));
         let mut delivered = 0u64;
         let batch = plan.broadcast.len() == 1 && plan.queues.is_empty();
-        if !batch && (!plan.broadcast.is_empty() || !plan.queues.is_empty()) {
-            // Direct admissions must not overtake this publisher's held deliveries.
+        if !batch {
+            // Direct admissions, including a no-responders reply to the
+            // publisher itself, must not overtake this publisher's held deliveries.
             self.flush_deliveries();
         }
         for dispatch in &plan.broadcast {
@@ -863,6 +866,68 @@ mod tests {
         );
         assert_eq!(h.resources.metrics.slow[1].load(Ordering::Relaxed), 1);
         publish(&h, "a", &publisher).await; // No recipients remain; still fine.
+    }
+
+    #[tokio::test]
+    async fn no_responders_reply_follows_the_publishers_held_deliveries() {
+        let h = ClientHandler::new();
+        let (tx, mut rx) = crate::outbound::test_channel(32);
+        h.handle_sub(1, "prior", None, "1", &tx).await.unwrap();
+        h.handle_sub(1, "inbox", None, "2", &tx).await.unwrap();
+        h.handle_pub(1, "prior", None, Bytes::from_static(b"a").into(), &tx)
+            .await
+            .unwrap();
+        assert!(drain(&mut rx).is_empty()); // Held: single subscriber.
+        let request = Publication {
+            body: Bytes::new(),
+            header_len: None,
+            no_responders: true,
+        };
+        h.handle_pub(1, "missing", Some("inbox"), request, &tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            drain(&mut rx),
+            [
+                Bytes::from_static(b"MSG prior 1 "),
+                Bytes::from_static(b"MSG inbox 2 ")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pressure_wait_admits_held_deliveries_before_waiting() {
+        let h = ClientHandler::new();
+        let (sender, mut receiver) = crate::outbound::instrumented_channel(
+            1,
+            crate::outbound::Limits {
+                max_messages: 8,
+                ..Default::default()
+            },
+            h.resources.pending.clone(),
+            h.resources.metrics.clone(),
+        );
+        h.handle_sub(1, "a", None, "1", &sender).await.unwrap();
+        h.handle_pub(99, "a", None, Bytes::from_static(b"x").into(), &sender)
+            .await
+            .unwrap();
+        for _ in 0..6 {
+            sender
+                .try_send(ServerCommand::Send(Bytes::from_static(b"x")))
+                .unwrap();
+        }
+        assert!(sender.is_pressured());
+        // The wait times out (nothing drains), but the earlier delivery must
+        // already be queued behind the six raw commands, ahead of the new one.
+        h.handle_pub(99, "a", None, Bytes::from_static(b"y").into(), &sender)
+            .await
+            .unwrap();
+        for _ in 0..6 {
+            assert!(matches!(receiver.try_recv(), Ok(ServerCommand::Send(_))));
+        }
+        assert_eq!(drain(&mut receiver).len(), 1);
+        h.flush();
+        assert_eq!(drain(&mut receiver).len(), 1);
     }
 
     #[tokio::test]

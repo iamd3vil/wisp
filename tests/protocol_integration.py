@@ -215,6 +215,16 @@ class ProtocolTests(unittest.TestCase):
         line = p.stream.readline()
         self.assertTrue(line == b'' or line.startswith(b'-ERR'), line)
 
+    def test_fatal_error_follows_deliveries_accepted_before_it(self):
+        p = self.connect()
+        p.sub(self.subject)
+        p.pub(self.subject, b'a')  # Held for this single subscriber: itself.
+        p.send(f'PUB {self.subject} {p.info["max_payload"] + 1}\r\n'.encode())
+        line = p.stream.readline()
+        self.assertEqual(line.split(), [b'MSG', self.subject.encode(), b'1', b'1'], line)
+        self.assertEqual(p.stream.read(3), b'a\r\n')
+        self.assertTrue(p.stream.readline().startswith(b'-ERR'))
+
     def test_unterminated_control_line_is_bounded(self):
         p = self.connect()
         p.send(b'SUB ' + b'x' * 8192)
