@@ -27,28 +27,6 @@ impl Default for Limits {
     }
 }
 
-impl Limits {
-    pub fn from_env() -> Self {
-        fn positive(name: &str, default: usize) -> usize {
-            match std::env::var(name) {
-                Ok(value) => value
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|v| *v > 0)
-                    .unwrap_or_else(|| panic!("{name} must be a positive integer")),
-                Err(std::env::VarError::NotPresent) => default,
-                Err(_) => panic!("{name} must contain valid text"),
-            }
-        }
-        let defaults = Self::default();
-        Self {
-            max_bytes: positive("WISP_MAX_PENDING_BYTES", defaults.max_bytes),
-            max_messages: positive("WISP_MAX_PENDING_MESSAGES", defaults.max_messages),
-            write_deadline: Duration::from_millis(positive("WISP_WRITE_DEADLINE_MS", 10_000) as u64),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseReason {
     Disconnected,

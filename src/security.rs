@@ -107,13 +107,8 @@ fn failure() -> ServerError {
     ServerError::InvalidProtocol("Authorization Violation".into())
 }
 impl Security {
-    pub fn from_env() -> ServerResult<Self> {
-        let Some(path) = std::env::var_os("WISP_SECURITY_CONFIG") else {
-            return Ok(Self::default());
-        };
-        // Do not echo configuration contents or parser errors containing secrets.
-        let bytes = std::fs::read(path)?;
-        let config: FileConfig = serde_json::from_slice(&bytes)
+    pub fn from_json(bytes: &[u8]) -> ServerResult<Self> {
+        let config: FileConfig = serde_json::from_slice(bytes)
             .map_err(|_| ServerError::InvalidProtocol("Invalid security configuration".into()))?;
         Self::from_config(config)
     }

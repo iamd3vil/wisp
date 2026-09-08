@@ -2,12 +2,12 @@
 use crate::command::{Publication, ServerCommand}; // Import ServerCommand
 use crate::error::{ServerError, ServerResult};
 use crate::handler::NatsServerHandler;
-use crate::heartbeat::{Heartbeat, Settings as HeartbeatSettings};
-use crate::outbound::{self, CloseReason, Limits, Receiver, Sender};
+use crate::heartbeat::Heartbeat;
+use crate::outbound::{self, CloseReason, Receiver, Sender};
 use crate::protocol::{self, ConnectOptions, ServerInfo}; // Add ServerCommand
 use crate::resources::{Lease, Resources};
 use crate::security::{Identity, Security};
-use crate::transport::{Reader, TlsSettings, Writer};
+use crate::transport::{Reader, Writer};
 use bytes::{Bytes, BytesMut};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,14 +22,6 @@ lazy_static::lazy_static! {
 
 fn generate_client_id() -> u64 {
     NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(default)
 }
 
 /// Append a server command directly into the contiguous write buffer.
@@ -118,28 +110,28 @@ pub struct NatsServer<H: NatsServerHandler> {
     server_info: Arc<ServerInfo>,
     security: Arc<Security>,
     accounts: Arc<HashMap<String, Arc<H>>>,
-    tls: Option<TlsSettings>,
+    runtime: Arc<crate::config::Runtime>,
     resources: Arc<Resources>,
 }
 
 impl<H: NatsServerHandler + Clone> NatsServer<H> {
     pub async fn new(
-        addr: &str,
         handler: H,
-        server_info: ServerInfo,
-        security: Arc<Security>,
-        tls: Option<TlsSettings>,
+        mut server_info: ServerInfo,
+        runtime: Arc<crate::config::Runtime>,
         resources: Arc<Resources>,
     ) -> ServerResult<Self> {
-        let listener = TcpListener::bind(addr).await?;
-        info!("NATS server listening on {}", addr);
+        let listener = TcpListener::bind(runtime.config.listen_addr()).await?;
+        server_info.port = listener.local_addr()?.port();
+        info!(address=%listener.local_addr()?, "NATS server listening");
+        let security = runtime.security.clone();
         let accounts = security
             .accounts()
             .map(|name| (name.to_owned(), Arc::new(handler.isolated())))
             .collect();
         Ok(NatsServer {
             resources,
-            tls,
+            runtime,
             security,
             accounts: Arc::new(accounts),
             listener,
@@ -148,12 +140,74 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         })
     }
 
-    pub async fn run(self) -> ServerResult<()> {
-        let limits = Limits::from_env();
-        let heartbeat_settings = HeartbeatSettings::from_env();
+    async fn reload(&mut self) -> ServerResult<bool> {
+        let replacement = tokio::task::spawn_blocking(|| {
+            crate::config::Runtime::load(crate::config::Config::load()?)
+        })
+        .await
+        .map_err(|_| ServerError::InvalidProtocol("Configuration loader failed".into()))??;
+        replacement.config.check_reload(&self.runtime.config)?;
+        let revoke = replacement.security_hash != self.runtime.security_hash
+            || replacement.tls.is_some() != self.runtime.tls.is_some()
+            || replacement.tls.as_ref().and_then(|t| t.client_ca_hash)
+                != self.runtime.tls.as_ref().and_then(|t| t.client_ca_hash);
+        let accounts = replacement
+            .security
+            .accounts()
+            .map(|name| {
+                (
+                    name.to_owned(),
+                    self.accounts
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| Arc::new(self.handler.isolated())),
+                )
+            })
+            .collect();
+        let mut info = (*self.server_info).clone();
+        info.auth_required = Some(replacement.security.enabled());
+        info.tls_required = replacement.tls.as_ref().map(|_| true);
+        info.tls_verify = replacement.tls.as_ref().map(|t| t.verify);
+        self.server_info = Arc::new(info);
+        self.security = replacement.security.clone();
+        self.accounts = Arc::new(accounts);
+        self.runtime = Arc::new(replacement);
+        Ok(revoke)
+    }
+
+    pub async fn run(mut self) -> ServerResult<()> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (revoke, revoke_rx) = tokio::sync::watch::channel(0u64);
+        let mut connections = tokio::task::JoinSet::new();
+        self.resources.metrics.ready.store(true, Ordering::Release);
 
         loop {
-            match self.listener.accept().await {
+            let accepted = tokio::select! {
+                biased;
+                _ = terminate.recv() => break,
+                _ = interrupt.recv() => break,
+                _ = hangup.recv() => {
+                    match self.reload().await {
+                        Ok(revoke_existing) => {
+                            if revoke_existing { revoke.send_modify(|generation| *generation = generation.wrapping_add(1)); }
+                            self.resources.metrics.reload_success.fetch_add(1, Ordering::Relaxed);
+                            info!("Configuration reloaded");
+                        }
+                        Err(e) => {
+                            self.resources.metrics.reload_failure.fetch_add(1, Ordering::Relaxed);
+                            warn!(error=%e, "Configuration reload rejected; keeping previous configuration");
+                        }
+                    }
+                    continue;
+                }
+                _ = connections.join_next(), if !connections.is_empty() => continue,
+                result = self.listener.accept() => result,
+            };
+            match accepted {
                 Ok((mut stream, addr)) => {
                     let Some(connection_lease) = self.resources.connections.lease(1) else {
                         self.resources
@@ -176,11 +230,18 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                     stream.set_nodelay(true)?;
                     let handler_clone = Arc::new((*self.handler).clone());
                     let server_info_clone = Arc::clone(&self.server_info);
-                    let tls = self.tls.clone();
+                    let tls = self.runtime.tls.clone();
+                    let config = self.runtime.config.clone();
                     let security = self.security.clone();
                     let accounts = self.accounts.clone();
 
-                    tokio::spawn(async move {
+                    let limits = config.outbound();
+                    let heartbeat_settings = config.heartbeat();
+                    let mut shutdown_rx = shutdown_rx.clone();
+                    let mut revoke_rx = revoke_rx.clone();
+                    // New connections start at the current security generation.
+                    revoke_rx.borrow_and_update();
+                    connections.spawn(async move {
                         let _connection_lease = connection_lease;
                         let client_id = generate_client_id();
 
@@ -197,7 +258,13 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                                 let stream = tls.acceptor.accept(stream).await?;
                                 Ok::<_, ServerError>(tokio::io::split(stream))
                             };
-                            match tokio::time::timeout(tls.timeout, handshake).await {
+                            let handshake_result = tokio::select! {
+                                biased;
+                                _ = shutdown_rx.changed() => return,
+                                _ = revoke_rx.changed() => return,
+                                result = tokio::time::timeout(tls.timeout, handshake) => result,
+                            };
+                            match handshake_result {
                                 Ok(Ok((r, w))) => {
                                     (Reader::Tls(Box::new(r)), Writer::Tls(Box::new(w)))
                                 }
@@ -222,8 +289,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                         let connection_control = write_task_tx.clone();
 
                         let mut writer_task = tokio::spawn(async move {
-                            let threshold =
-                                env_usize("WISP_WRITEV_FLUSH_THRESHOLD_BYTES", 64 * 1024);
+                            let threshold = config.write_batch_bytes;
                             if let Err(e) =
                                 write_commands(write_stream, &mut write_task_rx, threshold).await
                             {
@@ -231,6 +297,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             }
                         });
 
+                        let _writer_guard = AbortOnDrop(writer_task.abort_handle());
                         let heartbeat = Arc::new(Heartbeat::default());
                         let authenticated = Arc::new(tokio::sync::Notify::new());
                         let require_auth = security.enabled();
@@ -273,13 +340,17 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             sender_to_writer: write_task_tx,
                         };
 
+                        let mut draining = false;
                         let result = tokio::select! {
+                            biased;
+                            _ = shutdown_rx.changed() => { draining = true; Ok(()) },
+                            _ = revoke_rx.changed() => Err(ServerError::ClientDisconnected),
                             result = connection_logic.process_incoming() => result,
                             _ = &mut writer_task => Err(ServerError::ClientDisconnected),
                             _ = connection_control.closed() => Err(ServerError::ClientDisconnected),
                             result = heartbeat.run(heartbeat_settings, &connection_control) => result,
                             _ = async {
-                                if tokio::time::timeout(std::time::Duration::from_millis(env_usize("WISP_AUTH_TIMEOUT_MS", 1000) as u64), authenticated.notified()).await.is_ok() {
+                                if tokio::time::timeout(std::time::Duration::from_millis(config.auth_timeout_ms), authenticated.notified()).await.is_ok() {
                                     std::future::pending::<()>().await;
                                 }
                             }, if require_auth => Err(ServerError::InvalidProtocol("Authentication Timeout".into())),
@@ -333,14 +404,24 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                                 ),
                             }
                         }
+                        connection_logic.handler.disconnect(connection_logic.id);
+                        if draining {
+                            if connection_logic.connect_options.as_ref().is_some_and(|c| c.protocol == Some(1)) {
+                                let mut info = (*connection_logic.server_info).clone();
+                                info.ldm = Some(true);
+                                if let Ok(wire) = info.to_wire_string() {
+                                    let _ = connection_control.try_send(ServerCommand::SendImmediate(Bytes::from(wire)));
+                                }
+                            }
+                            connection_control.drained().await;
+                            connection_control.close(CloseReason::Disconnected);
+                            if !writer_task.is_finished() { let _ = (&mut writer_task).await; }
+                        }
                         connection_control.close(CloseReason::Disconnected);
                         // Reader EOF (including a half-close) or writer failure
                         // ends the connection. Never wait for a full output queue
                         // to drain into a peer that has stopped reading.
-                        connection_logic
-                            .handler
-                            .handle_disconnect(connection_logic.id)
-                            .await;
+
                         writer_task.abort();
                         debug!(
                             "[Client {} Reader] Reader task finished.",
@@ -353,6 +434,31 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                 }
             }
         }
+        self.resources.metrics.ready.store(false, Ordering::Release);
+        drop(self.listener);
+        shutdown.send_replace(true);
+        info!(
+            grace_ms = self.runtime.config.shutdown_grace_ms,
+            "Draining connections"
+        );
+        let drain = async { while connections.join_next().await.is_some() {} };
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(self.runtime.config.shutdown_grace_ms)) => {},
+            _ = terminate.recv() => {},
+            _ = interrupt.recv() => {},
+            _ = drain => {},
+        }
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+        info!("Server stopped");
+        Ok(())
+    }
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -375,6 +481,13 @@ struct ClientConnectionLogic<H: NatsServerHandler> {
     identity: Option<Arc<Identity>>,
     authenticated: Arc<tokio::sync::Notify>,
     sender_to_writer: Sender,
+}
+
+impl<H: NatsServerHandler> Drop for ClientConnectionLogic<H> {
+    fn drop(&mut self) {
+        self.handler.disconnect(self.id);
+        self.sender_to_writer.close(CloseReason::Disconnected);
+    }
 }
 
 type ParsedPub<'a> = (&'a str, Option<&'a str>, usize);
@@ -691,6 +804,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outbound::Limits;
     use std::io;
     use std::pin::Pin;
     use std::task::{Context, Poll};

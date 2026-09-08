@@ -26,6 +26,10 @@ replacement. Clustering is not implemented. JetStream and
 persistence are out of scope. Clustering is deferred until the single-server
 protocol, connection health, and security work is complete.
 
+Configuration also supports a JSON file, validated SIGHUP reloads, certificate
+rotation, and bounded SIGTERM/SIGINT draining on Unix. See the
+[operations guide](docs/operations.md) for reload scope and shutdown semantics.
+
 Configuration:
 
 | Variable | Default | Purpose |
@@ -39,6 +43,9 @@ Configuration:
 | `WISP_TLS_CLIENT_CA` | unset | PEM client CA bundle; enables mandatory client-certificate verification |
 | `WISP_TLS_TIMEOUT_MS` | `1000` | TLS handshake deadline |
 | `WISP_MONITOR_ADDR` | unset | HTTP listener for `/metrics`, `/healthz`, and `/readyz` |
+| `WISP_CONFIG` | unset | JSON configuration file; environment overrides file settings |
+| `WISP_HOST` | `0.0.0.0` | Client TCP bind IP |
+| `WISP_SHUTDOWN_GRACE_MS` | `5000` | Maximum graceful shutdown drain time |
 | `WISP_PORT` | `4222` | TCP listen port |
 | `WISP_MAX_PENDING_BYTES` | `67108864` | Per-connection pending output byte limit (64 MiB) |
 | `WISP_MAX_PENDING_MESSAGES` | `65536` | Per-connection pending output command limit |
@@ -81,6 +88,7 @@ python3 tests/tls_integration.py  # requires openssl
 python3 tests/nats_client_integration.py  # requires Go
 python3 tests/resource_integration.py
 python3 tests/monitoring_integration.py
+python3 tests/operations_integration.py
 ```
 
 The latest [Core/security regression results](profiling/compare/core-security/REPORT.md)

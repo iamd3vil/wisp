@@ -103,6 +103,47 @@ class TlsTests(unittest.TestCase):
                 with server(**env):
                     self.fail('invalid TLS configuration started')
 
+    def test_certificate_reload_is_atomic_and_preserves_established_sessions(self):
+        from operations_integration import configured, reload
+        from monitoring_integration import wait_sample
+        process, path, config, port, http = self.stack.enter_context(configured({
+            'tls_cert': str(self.root/'server.pem'), 'tls_key': str(self.root/'server.key')}))
+        old = self.peer(port, tls_context=self.context()); old.flush()
+        original = old.socket.getpeercert(binary_form=True)
+        # A newly issued certificate using the same trusted CA and private key.
+        rotated = path.parent/'rotated.pem'
+        subprocess.run(['openssl', 'x509', '-req', '-in', str(self.root/'server.csr'),
+                        '-CA', str(self.root/'ca.pem'), '-CAkey', str(self.root/'ca.key'),
+                        '-set_serial', '123456', '-days', '1', '-extfile', str(self.root/'server.ext'),
+                        '-out', str(rotated)], check=True, capture_output=True)
+        config['tls_cert'] = str(rotated); reload(process, path, config)
+        wait_sample(http, 'wisp_reload_success_total', 1)
+        new = self.peer(port, tls_context=self.context()); new.flush()
+        self.assertNotEqual(new.socket.getpeercert(binary_form=True), original)
+        self.assertEqual(old.flush(), [])
+        config['tls_key'] = str(self.root/'client.key'); reload(process, path, config)
+        wait_sample(http, 'wisp_reload_failure_total', 1)
+        self.assertEqual(old.flush(), [])
+        latest = self.peer(port, tls_context=self.context()); latest.flush()
+        self.assertEqual(latest.socket.getpeercert(binary_form=True), new.socket.getpeercert(binary_form=True))
+
+    def test_client_ca_reload_revokes_sessions_and_shutdown_bounds_tls_handshake(self):
+        from operations_integration import configured, reload
+        from monitoring_integration import wait_sample
+        process, path, config, port, http = self.stack.enter_context(configured({
+            'tls_cert': str(self.root/'server.pem'), 'tls_key': str(self.root/'server.key'),
+            'tls_client_ca': str(self.root/'ca.pem'), 'tls_timeout_ms': 60000}))
+        old = self.peer(port, tls_context=self.context('client')); old.flush()
+        config['tls_client_ca'] = str(self.root/'rogue.pem'); reload(process, path, config)
+        wait_sample(http, 'wisp_reload_success_total', 1)
+        self.assertEqual(old.read(), b'')
+        with self.assertRaises((ssl.SSLError, OSError, AssertionError)):
+            rejected = self.peer(port, tls_context=self.context('client')); rejected.flush()
+        with socket.create_connection(('127.0.0.1', port), timeout=2) as incomplete:
+            self.assertTrue(incomplete.recv(4096).startswith(b'INFO '))
+            process.terminate()
+            self.assertEqual(process.wait(timeout=2), 0)
+
     def test_nats_go_client_tls_upgrade(self):
         binary = os.environ.get('BENCH_BIN', '/tmp/wisp-bench-tools/bench')
         if not pathlib.Path(binary).exists():

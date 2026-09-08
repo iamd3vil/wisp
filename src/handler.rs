@@ -73,7 +73,7 @@ pub trait NatsServerHandler: Send + Sync + 'static {
     ) -> impl Future<Output = ServerResult<()>> + Send;
 
     /// Called when a client connection is closed (normally or due to error).
-    fn handle_disconnect(&self, client_id: u64) -> impl Future<Output = ()> + Send;
+    fn disconnect(&self, client_id: u64);
 }
 
 #[derive(Debug)]
@@ -212,6 +212,7 @@ pub struct ClientHandler {
     // subjects avoid shared hash-table locks; changing subjects reuse storage.
     last_dispatch: Mutex<Option<LastDispatch>>,
     stall_budget: Mutex<StallBudget>,
+    cache_capacity: usize,
     resources: Arc<Resources>,
 }
 
@@ -224,6 +225,7 @@ impl Clone for ClientHandler {
             last_dispatch: Mutex::new(None),
             stall_budget: Mutex::new(StallBudget::default()),
             resources: self.resources.clone(),
+            cache_capacity: self.cache_capacity,
         }
     }
 }
@@ -231,15 +233,13 @@ impl Clone for ClientHandler {
 impl ClientHandler {
     #[cfg(test)]
     pub fn new() -> Self {
-        Self::with_resources(Resources::new(crate::resources::Settings::default()))
+        Self::with_resources(
+            Resources::new(crate::resources::Settings::default()),
+            100_000,
+        )
     }
 
-    pub fn with_resources(resources: Arc<Resources>) -> Self {
-        let capacity = std::env::var("WISP_DISPATCH_CACHE_CAPACITY")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(100_000);
+    pub fn with_resources(resources: Arc<Resources>, capacity: usize) -> Self {
         Self {
             routing: Arc::new(RwLock::new(RoutingTable::new(resources.clone()))),
             generation: Arc::new(AtomicU64::new(0)),
@@ -247,6 +247,7 @@ impl ClientHandler {
             last_dispatch: Mutex::new(None),
             stall_budget: Mutex::new(StallBudget::default()),
             resources,
+            cache_capacity: capacity,
         }
     }
 
@@ -416,7 +417,7 @@ fn valid_subscription(subject: &str) -> bool {
 
 impl NatsServerHandler for ClientHandler {
     fn isolated(&self) -> Self {
-        Self::with_resources(self.resources.clone())
+        Self::with_resources(self.resources.clone(), self.cache_capacity)
     }
     fn set_subscribe_permission(&self, client_id: u64, permission: Arc<Permission>) {
         self.routing
@@ -639,7 +640,7 @@ impl NatsServerHandler for ClientHandler {
         Ok(())
     }
 
-    async fn handle_disconnect(&self, client_id: u64) {
+    fn disconnect(&self, client_id: u64) {
         let mut routing = self.routing.write().unwrap();
         if let Some(sids) = routing.by_client.remove(&client_id) {
             for id in sids.into_values() {
@@ -709,7 +710,7 @@ mod tests {
         assert_eq!(drain(&mut ar).len(), 5);
         assert_eq!(drain(&mut br).len(), 5);
         assert_eq!(drain(&mut cr).len(), 10);
-        h.handle_disconnect(1).await;
+        h.disconnect(1);
         publish(&h, "a.b", &b).await;
         assert_eq!(drain(&mut ar).len(), 0);
         assert_eq!(drain(&mut br).len(), 1);
@@ -753,7 +754,7 @@ mod tests {
         assert_eq!(drain(&mut rx).len(), 2);
         publish(&h, "a.b.c", &tx).await;
         assert_eq!(drain(&mut rx).len(), 1);
-        h.handle_disconnect(1).await;
+        h.disconnect(1);
         publish(&h, "a.b", &tx).await;
         assert_eq!(drain(&mut rx).len(), 0);
     }
@@ -814,7 +815,7 @@ mod tests {
         assert_eq!(headers.len(), 2);
         assert!(headers.contains(&Bytes::from_static(b"MSG a fast ")));
         assert!(headers.contains(&Bytes::from_static(b"MSG a fast-broadcast ")));
-        h.handle_disconnect(1).await;
+        h.disconnect(1);
         publish(&h, "a", &publisher).await;
         assert_eq!(drain(&mut fast_rx).len(), 2);
     }

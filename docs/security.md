@@ -66,8 +66,10 @@ INFO advertising `tls_required`, then performs the TLS handshake before reading
 CONNECT. This is the standard NATS upgrade sequence, not TLS-handshake-first mode.
 TLS 1.2 and 1.3 are enabled. Configure the client's trusted CA and connect using
 `tls://hostname:4222`; the certificate must cover that hostname. Certificates,
-private keys, and security settings are loaded at startup; reload is not yet
-supported. Plaintext listeners reject CONNECT options that require TLS.
+private keys, and security settings are loaded at startup and can be reloaded
+with SIGHUP. See [reload behavior](operations.md#configuration-and-reload-unix):
+security/client-CA changes disconnect existing clients; server certificate rotation
+alone preserves established sessions. Plaintext listeners reject CONNECT options that require TLS.
 
 Set `WISP_TLS_CLIENT_CA` to a PEM CA bundle to require a client certificate signed
 by a trusted CA. Missing or untrusted certificates fail the handshake. Certificate

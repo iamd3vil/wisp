@@ -62,7 +62,7 @@ enqueued subscriber deliveries, successfully flushed protocol bytes, no-responde
 responses, permission/authentication errors, TLS failures, and stale clients.
 `wisp_output_limit_disconnects_total{reason="..."}` uses four fixed reasons:
 `pending_bytes`, `pending_messages`, `write_deadline`, and `global_pending_bytes`.
-Reload success/failure counters are reserved for the operational reload path.
+Reload outcomes increment `wisp_reload_success_total` or `wisp_reload_failure_total`.
 
 Enqueue counts are not subscriber receipt acknowledgements: subsequent disconnects
 can discard output. Successfully flushed bytes include control frames, count whole
@@ -74,3 +74,76 @@ HTTP requests are limited to 8 KiB of headers, two seconds total, and 64 concurr
 connections. Excess monitor connections are closed. Each response closes its
 connection; keep-alive, arbitrary HTTP bodies, and administrative mutation APIs
 are not supported. Monitoring is separate from the client connection quota.
+
+## Configuration and reload (Unix)
+
+Configuration precedence is defaults, then the JSON file selected by `WISP_CONFIG`,
+then environment overrides. Unknown JSON fields, invalid addresses, zero limits,
+and malformed security/TLS settings fail startup. `WISP_HOST` selects the client
+bind IP (default `0.0.0.0`); `WISP_PORT` selects its port (default `4222`). IPv6
+addresses are supported. Port zero requests an OS-assigned port, reported in INFO.
+
+Example `wisp.json`:
+
+```json
+{
+  "host": "127.0.0.1",
+  "port": 4222,
+  "monitor_addr": "127.0.0.1:8222",
+  "shutdown_grace_ms": 5000,
+  "security_config": "security.json",
+  "tls_cert": "certs/server.pem",
+  "tls_key": "certs/server.key",
+  "resources": {
+    "max_connections": 10000,
+    "max_subscriptions": 1000,
+    "max_total_pending_bytes": 536870912
+  }
+}
+```
+
+Start with `WISP_CONFIG=./wisp.json ./target/release/wisp`. Omit security and TLS
+fields if not used. File paths inside JSON resolve relative to the configuration
+file; environment-provided paths resolve relative to the working directory.
+JSON keys otherwise match the environment variable suffix in lowercase, without
+`WISP_`. Resource-limit keys live under `resources`; the writer batch setting is
+`write_batch_bytes` (environment: `WISP_WRITEV_FLUSH_THRESHOLD_BYTES`).
+
+Send `kill -HUP <pid>` after atomically replacing configuration/security/certificate
+files. Wisp validates a complete replacement before applying any of it. A rejected
+reload preserves the previous runtime, logs an error, and increments the failure
+counter. Environment overrides continue to win on every reload; a running process
+cannot pick up environment changes made in another shell.
+
+- Client/monitor bind addresses, port, all `resources` limits, and dispatch-cache
+  capacity require a restart. Changing one rejects the whole reload.
+- Output limits, writer batching/deadlines, heartbeat, and authentication/TLS
+  timeouts apply to newly accepted connections. Existing connections retain their
+  snapshots. The shutdown grace period applies to the next shutdown.
+- Any security-file content change, TLS enable/disable, or client-CA content change
+  disconnects all existing clients, including pending handshakes.
+  Clients must reconnect and authenticate under the new policy. Even formatting-only
+  security/CA changes trigger this conservative revocation. Pending output can be lost.
+- Server certificate/key rotation alone preserves established TLS connections;
+  new connections use the replacement certificate. Invalid certificates or a
+  mismatched private key reject the whole reload.
+
+## Graceful shutdown
+
+SIGTERM or SIGINT stops accepting connections and marks `/readyz` unavailable.
+The monitoring listener remains alive during draining, with `/healthz` returning
+200. Clients stop reading new commands and unregister subscriptions, then flush
+already queued output. Protocol-1 clients receive an INFO update with `ldm: true`
+when output admission permits it. This is a shutdown notification, not NATS's
+staggered rolling-upgrade migration scheduler.
+
+`WISP_SHUTDOWN_GRACE_MS` (JSON `shutdown_grace_ms`, default 5000) bounds the entire
+drain, including incomplete TLS handshakes and stalled writers. After that deadline,
+remaining tasks are cancelled and sockets closed. A second SIGTERM/SIGINT forces
+cancellation immediately. Normal signal shutdown exits successfully (status 0).
+Connection/subscription reservations are also released on forced cancellation.
+
+Draining attempts to flush queued protocol output to the transport; it does not
+confirm application receipt. Partially read frames, work still in socket buffers,
+and output remaining at the deadline can be lost. Publishers should stop and flush
+before shutdown when delivery matters. There is no persistence or replay.

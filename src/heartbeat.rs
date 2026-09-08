@@ -11,23 +11,6 @@ pub struct Settings {
     pub interval: Duration,
     pub max_outstanding: usize,
 }
-impl Settings {
-    pub fn from_env() -> Self {
-        fn positive(name: &str, default: usize) -> usize {
-            std::env::var(name).map_or(default, |s| {
-                s.parse()
-                    .ok()
-                    .filter(|n| *n > 0)
-                    .unwrap_or_else(|| panic!("{name} must be a positive integer"))
-            })
-        }
-        Self {
-            interval: Duration::from_millis(positive("WISP_PING_INTERVAL_MS", 120_000) as u64),
-            max_outstanding: positive("WISP_PING_MAX", 2),
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct Heartbeat {
     outstanding: AtomicUsize,

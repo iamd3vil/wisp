@@ -2,6 +2,7 @@
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 mod command;
+mod config;
 mod dispatch_cache;
 mod error;
 mod handler;
@@ -21,10 +22,8 @@ use crate::protocol::ServerInfo;
 use crate::server::NatsServer;
 use tracing::Level;
 
-// Basic Server Configuration
 const SERVER_NAME: &str = "Wisp";
 const SERVER_VERSION: &str = "0.1.0";
-const DEFAULT_PORT: u16 = 4222;
 
 #[tokio::main]
 async fn main() -> ServerResult<()> {
@@ -33,37 +32,29 @@ async fn main() -> ServerResult<()> {
         .with_max_level(Level::INFO) // Log DEBUG and above
         .init();
 
-    let resources = resources::Resources::new(resources::Settings::from_env());
-    let tls = transport::TlsSettings::from_env()?;
-    let security = std::sync::Arc::new(security::Security::from_env()?);
-    let port = std::env::var("WISP_PORT")
-        .ok()
-        .map(|s| s.parse::<u16>().expect("WISP_PORT must be a valid port"))
-        .unwrap_or(DEFAULT_PORT);
-    let listen_addr = format!("0.0.0.0:{}", port);
-
-    // Create the handler instance
-    let handler = ClientHandler::with_resources(resources.clone());
-
+    let runtime = std::sync::Arc::new(config::Runtime::load(config::Config::load()?)?);
+    let resources = resources::Resources::new(runtime.config.resources);
+    let handler =
+        ClientHandler::with_resources(resources.clone(), runtime.config.dispatch_cache_capacity);
     // Define Server Info
     let server_info = ServerInfo {
         server_id: format!("{}_{}", SERVER_NAME, uuid::Uuid::new_v4()), // Unique ID
         server_name: SERVER_NAME.to_string(),
         version: SERVER_VERSION.to_string(),
-        go: "rustc".to_string(),     // Mimic Go client field name convention
-        host: "0.0.0.0".to_string(), // Listen host
-        port,
+        go: "rustc".to_string(), // Mimic Go client field name convention
+        host: runtime.config.host.clone(), // Listen host
+        port: runtime.config.port,
         headers: true,
         max_payload: resources.settings.max_payload,
         proto: 1, // Protocol level 1
-        auth_required: Some(security.enabled()),
-        tls_required: tls.as_ref().map(|_| true),
-        tls_verify: tls.as_ref().map(|t| t.verify),
+        auth_required: Some(runtime.security.enabled()),
+        tls_required: runtime.tls.as_ref().map(|_| true),
+        tls_verify: runtime.tls.as_ref().map(|t| t.verify),
         connect_urls: None, // Add cluster discovery URLs if needed
         ws_connect_urls: None,
         ldm: None,
         git_commit: None,
-        jetstream: None, // No JetStream support yet
+        jetstream: None, // Persistence is out of scope
         // These can be filled per-client if needed, but are often part of the general INFO
         client_id: None,
         ip: None,
@@ -74,21 +65,10 @@ async fn main() -> ServerResult<()> {
     };
 
     // Create and run the server
-    let nats_server = NatsServer::new(
-        &listen_addr,
-        handler,
-        server_info,
-        security,
-        tls,
-        resources.clone(),
-    )
-    .await?;
-    resources
-        .metrics
-        .ready
-        .store(true, std::sync::atomic::Ordering::Release);
-    let monitor = if let Ok(addr) = std::env::var("WISP_MONITOR_ADDR") {
-        Some(monitoring::start(&addr, resources.clone()).await?)
+    let nats_server =
+        NatsServer::new(handler, server_info, runtime.clone(), resources.clone()).await?;
+    let monitor = if let Some(addr) = &runtime.config.monitor_addr {
+        Some(monitoring::start(addr, resources.clone()).await?)
     } else {
         None
     };
@@ -102,5 +82,5 @@ async fn main() -> ServerResult<()> {
     }
     result?;
 
-    Ok(()) // Although run() is an infinite loop typically
+    Ok(())
 }

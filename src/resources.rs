@@ -3,17 +3,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub fn positive(name: &str, default: usize) -> usize {
-    match std::env::var(name) {
-        Ok(s) => s
-            .parse()
-            .ok()
-            .filter(|n| *n > 0)
-            .unwrap_or_else(|| panic!("{name} must be a positive integer")),
-        Err(std::env::VarError::NotPresent) => default,
-        Err(_) => panic!("{name} must contain valid text"),
-    }
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -38,27 +27,6 @@ impl Default for Settings {
             max_payload: 1024 * 1024,
             max_control_line: 4096,
         }
-    }
-}
-impl Settings {
-    pub fn from_env() -> Self {
-        Self::default().with_env()
-    }
-    pub fn with_env(mut self) -> Self {
-        macro_rules! env {
-            ($field:ident, $name:literal) => {
-                self.$field = positive($name, self.$field);
-            };
-        }
-        env!(max_connections, "WISP_MAX_CONNECTIONS");
-        env!(max_account_connections, "WISP_MAX_ACCOUNT_CONNECTIONS");
-        env!(max_subscriptions, "WISP_MAX_SUBSCRIPTIONS");
-        env!(max_account_subscriptions, "WISP_MAX_ACCOUNT_SUBSCRIPTIONS");
-        env!(max_total_pending_bytes, "WISP_MAX_TOTAL_PENDING_BYTES");
-        env!(max_total_input_bytes, "WISP_MAX_TOTAL_INPUT_BYTES");
-        env!(max_payload, "WISP_MAX_PAYLOAD");
-        env!(max_control_line, "WISP_MAX_CONTROL_LINE");
-        self
     }
 }
 #[derive(Debug)]

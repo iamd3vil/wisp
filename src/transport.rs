@@ -16,12 +16,15 @@ pub struct TlsSettings {
     pub acceptor: TlsAcceptor,
     pub verify: bool,
     pub timeout: Duration,
+    pub client_ca_hash: Option<[u8; 32]>,
 }
 impl TlsSettings {
-    pub fn from_env() -> io::Result<Option<Self>> {
-        let cert = std::env::var_os("WISP_TLS_CERT");
-        let key = std::env::var_os("WISP_TLS_KEY");
-        let ca = std::env::var_os("WISP_TLS_CLIENT_CA");
+    pub fn load(
+        cert: Option<&std::path::Path>,
+        key: Option<&std::path::Path>,
+        ca: Option<&std::path::Path>,
+        timeout: u64,
+    ) -> io::Result<Option<Self>> {
         if cert.is_none() && key.is_none() && ca.is_none() {
             return Ok(None);
         }
@@ -37,8 +40,12 @@ impl TlsSettings {
         let key = rustls_pemfile::private_key(&mut key_reader)?.ok_or_else(invalid)?;
         let builder = rustls::ServerConfig::builder();
         let verify = ca.is_some();
+        let mut client_ca_hash = None;
         let builder = if let Some(ca) = ca {
-            let mut reader = BufReader::new(std::fs::File::open(ca)?);
+            use sha2::{Digest, Sha256};
+            let bytes = std::fs::read(ca)?;
+            client_ca_hash = Some(Sha256::digest(&bytes).into());
+            let mut reader = BufReader::new(bytes.as_slice());
             let mut roots = rustls::RootCertStore::empty();
             for cert in rustls_pemfile::certs(&mut reader) {
                 roots
@@ -55,18 +62,10 @@ impl TlsSettings {
         let config = builder
             .with_single_cert(certs, key)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let timeout = match std::env::var("WISP_TLS_TIMEOUT_MS") {
-            Ok(s) => s
-                .parse::<u64>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or_else(invalid)?,
-            Err(std::env::VarError::NotPresent) => 1000,
-            Err(_) => return Err(invalid()),
-        };
         Ok(Some(Self {
             acceptor: TlsAcceptor::from(Arc::new(config)),
             verify,
+            client_ca_hash,
             timeout: Duration::from_millis(timeout),
         }))
     }
