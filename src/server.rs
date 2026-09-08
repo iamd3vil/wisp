@@ -156,6 +156,10 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             match self.listener.accept().await {
                 Ok((mut stream, addr)) => {
                     let Some(connection_lease) = self.resources.connections.lease(1) else {
+                        self.resources
+                            .metrics
+                            .server_limit
+                            .fetch_add(1, Ordering::Relaxed);
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_millis(10),
                             stream.write_all(b"-ERR 'Maximum Connections Exceeded'\r\n"),
@@ -163,6 +167,10 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                         .await;
                         continue;
                     };
+                    self.resources
+                        .metrics
+                        .accepted
+                        .fetch_add(1, Ordering::Relaxed);
                     let resources = self.resources.clone();
                     debug!("Accepted connection from: {}", addr);
                     stream.set_nodelay(true)?;
@@ -182,6 +190,10 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                                 let mut stream = stream;
                                 let info = server_info_clone.to_wire_string()?;
                                 stream.write_all(info.as_bytes()).await?;
+                                resources
+                                    .metrics
+                                    .output_bytes
+                                    .fetch_add(info.len() as u64, Ordering::Relaxed);
                                 let stream = tls.acceptor.accept(stream).await?;
                                 Ok::<_, ServerError>(tokio::io::split(stream))
                             };
@@ -191,6 +203,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                                 }
                                 _ => {
                                     debug!(client_id, "TLS handshake failed or timed out");
+                                    resources.metrics.tls_errors.fetch_add(1, Ordering::Relaxed);
                                     return;
                                 }
                             }
@@ -200,8 +213,12 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                         };
 
                         // Spawn a dedicated writer task
-                        let (write_task_tx, mut write_task_rx) =
-                            outbound::shared_channel(client_id, limits, resources.pending.clone());
+                        let (write_task_tx, mut write_task_rx) = outbound::instrumented_channel(
+                            client_id,
+                            limits,
+                            resources.pending.clone(),
+                            resources.metrics.clone(),
+                        );
                         let connection_control = write_task_tx.clone();
 
                         let mut writer_task = tokio::spawn(async move {
@@ -223,6 +240,10 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             None
                         };
                         if !security.enabled() && account_lease.is_none() {
+                            resources
+                                .metrics
+                                .account_limit
+                                .fetch_add(1, Ordering::Relaxed);
                             let _ = connection_control.try_send(ServerCommand::SendImmediate(
                                 protocol::format_err("Maximum Account Active Connections Exceeded"),
                             ));
@@ -264,6 +285,23 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             }, if require_auth => Err(ServerError::InvalidProtocol("Authentication Timeout".into())),
                         };
                         if let Err(e) = result {
+                            match e.wire_message() {
+                                "Authorization Violation" | "Authentication Timeout" => {
+                                    connection_logic
+                                        .resources
+                                        .metrics
+                                        .auth_errors
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                "Stale Connection" => {
+                                    connection_logic
+                                        .resources
+                                        .metrics
+                                        .stale
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                _ => {}
+                            }
                             if !matches!(e, ServerError::ClientDisconnected | ServerError::Io(_)) {
                                 let _ = connection_control.try_send(ServerCommand::SendImmediate(
                                     protocol::format_err(e.wire_message()),
@@ -449,6 +487,12 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                     }
                 }
                 Err(ServerError::InvalidArgument { argument, .. }) => {
+                    if argument.starts_with("Permissions Violation") {
+                        self.resources
+                            .metrics
+                            .permission_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     let _ = self.sender_to_writer.try_send(ServerCommand::SendImmediate(
                         protocol::format_err(&argument),
                     ));
@@ -476,6 +520,10 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
             ));
         }
         let _input_lease = self.resources.input.lease(size).ok_or_else(|| {
+            self.resources
+                .metrics
+                .input_limit
+                .fetch_add(1, Ordering::Relaxed);
             ServerError::InvalidProtocol("Server Input Buffer Limit Exceeded".into())
         })?;
         let body = self.read_pub_payload(size).await?;
@@ -543,9 +591,13 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                     self.resources
                         .account(identity.as_ref().map_or("$G", |i| i.account.as_str()))
                         .ok_or_else(|| {
-                            ServerError::InvalidProtocol(
-                                "Maximum Account Active Connections Exceeded".into(),
-                            )
+                            ServerError::InvalidProtocol({
+                                self.resources
+                                    .metrics
+                                    .account_limit
+                                    .fetch_add(1, Ordering::Relaxed);
+                                "Maximum Account Active Connections Exceeded".into()
+                            })
                         })?,
                 );
             }

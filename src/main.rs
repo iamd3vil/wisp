@@ -6,6 +6,8 @@ mod dispatch_cache;
 mod error;
 mod handler;
 mod heartbeat;
+mod metrics;
+mod monitoring;
 mod outbound;
 mod protocol;
 mod resources;
@@ -72,9 +74,33 @@ async fn main() -> ServerResult<()> {
     };
 
     // Create and run the server
-    let nats_server =
-        NatsServer::new(&listen_addr, handler, server_info, security, tls, resources).await?;
-    nats_server.run().await?;
+    let nats_server = NatsServer::new(
+        &listen_addr,
+        handler,
+        server_info,
+        security,
+        tls,
+        resources.clone(),
+    )
+    .await?;
+    resources
+        .metrics
+        .ready
+        .store(true, std::sync::atomic::Ordering::Release);
+    let monitor = if let Ok(addr) = std::env::var("WISP_MONITOR_ADDR") {
+        Some(monitoring::start(&addr, resources.clone()).await?)
+    } else {
+        None
+    };
+    let result = nats_server.run().await;
+    resources
+        .metrics
+        .ready
+        .store(false, std::sync::atomic::Ordering::Release);
+    if let Some(monitor) = monitor {
+        monitor.abort();
+    }
+    result?;
 
     Ok(()) // Although run() is an infinite loop typically
 }

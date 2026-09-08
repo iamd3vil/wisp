@@ -77,6 +77,7 @@ struct Inner {
     client_id: u64,
     limits: Limits,
     budget: Arc<Budget>,
+    metrics: Arc<crate::metrics::Metrics>,
     state: Mutex<State>,
     ready: Notify,
     closed: Notify,
@@ -99,6 +100,16 @@ impl Inner {
         self.ready.notify_one();
         self.closed.notify_waiters();
         self.drained.notify_waiters();
+        let index = match reason {
+            CloseReason::PendingBytes => Some(0),
+            CloseReason::PendingMessages => Some(1),
+            CloseReason::WriteDeadline => Some(2),
+            CloseReason::GlobalPendingBytes => Some(3),
+            CloseReason::Disconnected => None,
+        };
+        if let Some(index) = index {
+            self.metrics.slow[index].fetch_add(1, Ordering::Relaxed);
+        }
         if reason != CloseReason::Disconnected {
             let total = SLOW_CONSUMERS.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::warn!(
@@ -271,6 +282,10 @@ impl Receiver {
     }
 
     pub fn complete_batch(&self, bytes: usize, messages: usize) {
+        self.0
+            .metrics
+            .output_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
         let mut state = self.0.state.lock().unwrap();
         if state.closed.is_none() {
             self.0.budget.release(bytes);
@@ -304,12 +319,27 @@ impl Receiver {
 pub fn channel(client_id: u64, limits: Limits) -> (Sender, Receiver) {
     shared_channel(client_id, limits, Budget::new(usize::MAX))
 }
+#[cfg(test)]
 pub fn shared_channel(client_id: u64, limits: Limits, budget: Arc<Budget>) -> (Sender, Receiver) {
+    instrumented_channel(
+        client_id,
+        limits,
+        budget,
+        Arc::new(crate::metrics::Metrics::default()),
+    )
+}
+pub fn instrumented_channel(
+    client_id: u64,
+    limits: Limits,
+    budget: Arc<Budget>,
+    metrics: Arc<crate::metrics::Metrics>,
+) -> (Sender, Receiver) {
     assert!(limits.max_bytes > 0 && limits.max_messages > 0 && !limits.write_deadline.is_zero());
     let inner = Arc::new(Inner {
         client_id,
         limits,
         budget,
+        metrics,
         state: Mutex::new(State::default()),
         ready: Notify::new(),
         closed: Notify::new(),

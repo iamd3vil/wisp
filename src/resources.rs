@@ -104,6 +104,7 @@ impl Drop for Lease {
 #[derive(Debug)]
 pub struct Resources {
     pub settings: Settings,
+    pub metrics: Arc<crate::metrics::Metrics>,
     pub connections: Arc<Budget>,
     pub pending: Arc<Budget>,
     pub input: Arc<Budget>,
@@ -114,6 +115,7 @@ impl Resources {
     pub fn new(settings: Settings) -> Arc<Self> {
         Arc::new(Self {
             settings,
+            metrics: Arc::new(crate::metrics::Metrics::default()),
             connections: Budget::new(settings.max_connections),
             pending: Budget::new(settings.max_total_pending_bytes),
             input: Budget::new(settings.max_total_input_bytes),

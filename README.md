@@ -38,6 +38,7 @@ Configuration:
 | `WISP_TLS_KEY` | unset | PEM server private key |
 | `WISP_TLS_CLIENT_CA` | unset | PEM client CA bundle; enables mandatory client-certificate verification |
 | `WISP_TLS_TIMEOUT_MS` | `1000` | TLS handshake deadline |
+| `WISP_MONITOR_ADDR` | unset | HTTP listener for `/metrics`, `/healthz`, and `/readyz` |
 | `WISP_PORT` | `4222` | TCP listen port |
 | `WISP_MAX_PENDING_BYTES` | `67108864` | Per-connection pending output byte limit (64 MiB) |
 | `WISP_MAX_PENDING_MESSAGES` | `65536` | Per-connection pending output command limit |
@@ -79,6 +80,7 @@ python3 tests/security_integration.py
 python3 tests/tls_integration.py  # requires openssl
 python3 tests/nats_client_integration.py  # requires Go
 python3 tests/resource_integration.py
+python3 tests/monitoring_integration.py
 ```
 
 The latest [Core/security regression results](profiling/compare/core-security/REPORT.md)

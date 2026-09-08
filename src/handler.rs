@@ -368,6 +368,10 @@ impl ClientHandler {
         // publisher waits on queue space or on that subscriber's socket.
         let sent = match sub.sender.try_send_with_pressure(msg) {
             Ok(pressure) => {
+                self.resources
+                    .metrics
+                    .deliveries
+                    .fetch_add(1, Ordering::Relaxed);
                 *pressured |= pressure;
                 true
             }
@@ -449,6 +453,14 @@ impl NatsServerHandler for ClientHandler {
         payload: Publication,
         _sender: &Sender,
     ) -> ServerResult<()> {
+        self.resources
+            .metrics
+            .publications
+            .fetch_add(1, Ordering::Relaxed);
+        self.resources
+            .metrics
+            .publication_bytes
+            .fetch_add(payload.body.len() as u64, Ordering::Relaxed);
         let plan = self.dispatches(subject);
         let reply = reply_to.map(|s| Bytes::copy_from_slice(s.as_bytes()));
         let mut pressured = false;
@@ -488,7 +500,7 @@ impl NatsServerHandler for ClientHandler {
             }) {
                 let headers =
                     Bytes::from(format!("NATS/1.0 503\r\nNats-Subject: {subject}\r\n\r\n"));
-                let _ = target
+                let sent = target
                     .subscription
                     .sender
                     .try_send(ServerCommand::SendMessage {
@@ -498,6 +510,12 @@ impl NatsServerHandler for ClientHandler {
                         payload_len: headers.len(),
                         payload: headers,
                     });
+                if sent.is_ok() {
+                    self.resources
+                        .metrics
+                        .no_responders
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         // All recipients receive admission before pausing. The allowance is
@@ -538,7 +556,13 @@ impl NatsServerHandler for ClientHandler {
         {
             return Err(ServerError::InvalidArgument {
                 command: "SUB".into(),
-                argument: "Maximum Subscriptions Exceeded".into(),
+                argument: {
+                    self.resources
+                        .metrics
+                        .subscription_limit
+                        .fetch_add(1, Ordering::Relaxed);
+                    "Maximum Subscriptions Exceeded".into()
+                },
             });
         }
         let id = routing.next_id;
