@@ -145,6 +145,9 @@ impl Sender {
     /// Return whether admission reached the soft high-water mark.
     pub fn try_send_with_pressure(&self, command: ServerCommand) -> Result<bool, CloseReason> {
         let bytes = command.wire_len();
+        // Reserve shared capacity before taking the recipient lock. The lease
+        // refunds every rejected/closed admission; accepted State owns it below.
+        let reservation = self.0.budget.borrow_lease(bytes);
         let mut state = self.0.state.lock().unwrap();
         if let Some(reason) = state.closed {
             return Err(reason);
@@ -153,7 +156,7 @@ impl Sender {
             Some(CloseReason::PendingBytes)
         } else if state.pending_messages >= self.0.limits.max_messages {
             Some(CloseReason::PendingMessages)
-        } else if !self.0.budget.reserve(bytes) {
+        } else if reservation.is_none() {
             Some(CloseReason::GlobalPendingBytes)
         } else {
             None
@@ -172,6 +175,8 @@ impl Sender {
         state.pending_bytes += bytes;
         state.pending_messages += 1;
         state.queue.push_back(Queued { command, bytes });
+        // Transfer the reservation to State until complete_batch or close.
+        std::mem::forget(reservation.unwrap());
         let pressured = state.pending_bytes
             >= self.0.limits.max_bytes - self.0.limits.max_bytes / 4
             || state.pending_messages
@@ -218,7 +223,7 @@ impl Sender {
 }
 
 #[derive(Debug)]
-pub struct Receiver(Arc<Inner>);
+pub struct Receiver(Arc<Inner>, VecDeque<Queued>);
 impl Drop for Receiver {
     fn drop(&mut self) {
         self.0.close(CloseReason::Disconnected);
@@ -236,23 +241,30 @@ impl Receiver {
             {
                 let mut state = self.0.state.lock().unwrap();
                 if state.closed.is_some() {
+                    drop(state);
+                    self.1.clear();
                     return None;
                 }
-                if !state.queue.is_empty() {
-                    let mut bytes = 0;
-                    while let Some(queued) = state.queue.pop_front() {
-                        let immediate = matches!(queued.command, ServerCommand::SendImmediate(_));
-                        bytes += queued.bytes;
-                        commands.push(queued.command);
-                        if bytes >= threshold || commands.len() >= 1024 || immediate {
-                            break;
-                        }
+                if self.1.is_empty() {
+                    // Move ownership in constant time. Encoding/draining a batch
+                    // must not hold the queue lock against concurrent publishers.
+                    std::mem::swap(&mut self.1, &mut state.queue);
+                }
+                if self.1.is_empty() && self.0.senders.load(Ordering::Acquire) == 0 {
+                    return None;
+                }
+            }
+            if !self.1.is_empty() {
+                let mut bytes = 0;
+                while let Some(queued) = self.1.pop_front() {
+                    let immediate = matches!(queued.command, ServerCommand::SendImmediate(_));
+                    bytes += queued.bytes;
+                    commands.push(queued.command);
+                    if bytes >= threshold || commands.len() >= 1024 || immediate {
+                        break;
                     }
-                    return Some(bytes);
                 }
-                if self.0.senders.load(Ordering::Acquire) == 0 {
-                    return None;
-                }
+                return Some(bytes);
             }
             // Single receiver, notify_one retains a permit across this gap.
             self.0.ready.notified().await;
@@ -285,7 +297,14 @@ impl Receiver {
     #[cfg(test)]
     pub fn try_recv(&mut self) -> Result<ServerCommand, ()> {
         let mut state = self.0.state.lock().unwrap();
-        let queued = state.queue.pop_front().ok_or(())?;
+        if state.closed.is_some() {
+            return Err(());
+        }
+        let queued = self
+            .1
+            .pop_front()
+            .or_else(|| state.queue.pop_front())
+            .ok_or(())?;
         self.0.budget.release(queued.bytes);
         state.pending_bytes -= queued.bytes;
         state.pending_messages -= 1;
@@ -324,7 +343,7 @@ pub fn instrumented_channel(
         drained: Notify::new(),
         senders: AtomicUsize::new(1),
     });
-    (Sender(inner.clone()), Receiver(inner))
+    (Sender(inner.clone()), Receiver(inner, VecDeque::new()))
 }
 
 #[cfg(test)]
@@ -345,6 +364,69 @@ mod tests {
 
     fn message(n: usize) -> ServerCommand {
         ServerCommand::Send(Bytes::from(vec![b'x'; n]))
+    }
+
+    #[tokio::test]
+    async fn swapped_queue_preserves_order_and_counts_until_completed() {
+        let budget = Budget::new(12);
+        let (tx, mut rx) = shared_channel(
+            1,
+            Limits {
+                max_messages: 3,
+                ..Limits::default()
+            },
+            budget.clone(),
+        );
+        for text in [b"aaaa", b"bbbb", b"cccc"] {
+            tx.try_send(ServerCommand::Send(Bytes::copy_from_slice(text)))
+                .unwrap();
+        }
+        let mut batch = Vec::new();
+        assert_eq!(rx.recv_batch(&mut batch, 4).await, Some(4));
+        assert_eq!(rx.1.len(), 2);
+        assert_eq!(budget.used.load(Ordering::Relaxed), 12);
+        assert!(matches!(&batch[0], ServerCommand::Send(b) if b.as_ref() == b"aaaa"));
+        rx.complete_batch(4, 1);
+        batch.clear();
+        tx.try_send(ServerCommand::Send(Bytes::from_static(b"dddd")))
+            .unwrap();
+        for expected in [b"bbbb", b"cccc", b"dddd"] {
+            assert_eq!(rx.recv_batch(&mut batch, 4).await, Some(4));
+            assert!(matches!(&batch[0], ServerCommand::Send(b) if b.as_ref() == expected));
+            rx.complete_batch(4, 1);
+            batch.clear();
+        }
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+        tx.drained().await;
+    }
+
+    #[tokio::test]
+    async fn closing_refunds_shared_writer_local_and_inflight_commands_once() {
+        // The global reservation succeeds before the connection's message cap
+        // rejects admission. Both the reservation and existing output refund.
+        let budget = Budget::new(10);
+        let (tx, mut rx) = shared_channel(
+            1,
+            Limits {
+                max_messages: 3,
+                ..Limits::default()
+            },
+            budget.clone(),
+        );
+        for _ in 0..3 {
+            tx.try_send(message(1)).unwrap();
+        }
+        let mut batch = Vec::new();
+        assert_eq!(rx.recv_batch(&mut batch, 1).await, Some(1));
+        assert_eq!(rx.1.len(), 2);
+        assert_eq!(tx.try_send(message(1)), Err(CloseReason::PendingMessages));
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+        rx.complete_batch(1, 1);
+        batch.clear();
+        assert_eq!(rx.recv_batch(&mut batch, 1).await, None);
+        assert!(rx.1.is_empty());
+        assert_eq!(tx.try_send(message(1)), Err(CloseReason::PendingMessages));
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
