@@ -3,6 +3,7 @@ use crate::dispatch_cache::DispatchCache;
 use crate::error::{ServerError, ServerResult};
 use crate::outbound::Sender;
 use crate::protocol::{self, ConnectOptions};
+use crate::resources::Resources;
 use crate::security::Permission;
 use ahash::AHashMap;
 use bytes::Bytes;
@@ -136,11 +137,13 @@ struct RoutingTable {
     echo: AHashMap<u64, Arc<AtomicBool>>,
     headers: AHashMap<u64, Arc<AtomicBool>>,
     permissions: AHashMap<u64, Arc<Permission>>,
+    resources: Arc<Resources>,
 }
 
 impl RoutingTable {
-    fn new() -> Self {
+    fn new(resources: Arc<Resources>) -> Self {
         Self {
+            resources,
             next_id: 1,
             index: submap::SubMap::new()
                 .separator('.')
@@ -158,6 +161,7 @@ impl RoutingTable {
         let Some(sub) = self.subscriptions.remove(&id) else {
             return false;
         };
+        self.resources.subscriptions.fetch_sub(1, Ordering::Relaxed);
         sub.active.store(false, Ordering::Release);
         self.index.unregister_client(&id);
         if let Some(sids) = self.by_client.get_mut(&sub.client_id) {
@@ -208,6 +212,7 @@ pub struct ClientHandler {
     // subjects avoid shared hash-table locks; changing subjects reuse storage.
     last_dispatch: Mutex<Option<LastDispatch>>,
     stall_budget: Mutex<StallBudget>,
+    resources: Arc<Resources>,
 }
 
 impl Clone for ClientHandler {
@@ -218,23 +223,30 @@ impl Clone for ClientHandler {
             cache: self.cache.clone(),
             last_dispatch: Mutex::new(None),
             stall_budget: Mutex::new(StallBudget::default()),
+            resources: self.resources.clone(),
         }
     }
 }
 
 impl ClientHandler {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_resources(Resources::new(crate::resources::Settings::default()))
+    }
+
+    pub fn with_resources(resources: Arc<Resources>) -> Self {
         let capacity = std::env::var("WISP_DISPATCH_CACHE_CAPACITY")
             .ok()
             .and_then(|s| s.parse().ok())
             .filter(|n| *n > 0)
             .unwrap_or(100_000);
         Self {
-            routing: Arc::new(RwLock::new(RoutingTable::new())),
+            routing: Arc::new(RwLock::new(RoutingTable::new(resources.clone()))),
             generation: Arc::new(AtomicU64::new(0)),
             cache: Arc::new(DispatchCache::new(capacity)),
             last_dispatch: Mutex::new(None),
             stall_budget: Mutex::new(StallBudget::default()),
+            resources,
         }
     }
 
@@ -400,7 +412,7 @@ fn valid_subscription(subject: &str) -> bool {
 
 impl NatsServerHandler for ClientHandler {
     fn isolated(&self) -> Self {
-        Self::new()
+        Self::with_resources(self.resources.clone())
     }
     fn set_subscribe_permission(&self, client_id: u64, permission: Arc<Permission>) {
         self.routing
@@ -520,6 +532,15 @@ impl NatsServerHandler for ClientHandler {
         {
             return Ok(());
         }
+        if routing.by_client.get(&client_id).map_or(0, |s| s.len())
+            >= self.resources.settings.max_subscriptions
+            || routing.subscriptions.len() >= self.resources.settings.max_account_subscriptions
+        {
+            return Err(ServerError::InvalidArgument {
+                command: "SUB".into(),
+                argument: "Maximum Subscriptions Exceeded".into(),
+            });
+        }
         let id = routing.next_id;
         routing.next_id += 1;
         let echo = routing
@@ -549,6 +570,7 @@ impl NatsServerHandler for ClientHandler {
         routing.index.register_client(&id);
         routing.index.subscribe(subject, &id);
         routing.subscriptions.insert(id, sub);
+        self.resources.subscriptions.fetch_add(1, Ordering::Relaxed);
         routing
             .by_client
             .entry(client_id)

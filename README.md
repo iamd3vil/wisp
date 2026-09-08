@@ -9,7 +9,8 @@ cargo run --release
 ```
 
 The server listens on `0.0.0.0:4222` by default. Messages have a maximum payload
-of 1 MiB, and control lines are limited to 4096 bytes.
+of 1 MiB by default, and control lines default to a 4096-byte limit. Both are
+configurable. See [operations and resource limits](docs/operations.md).
 
 Wisp supports exact subjects, `*` and `>` subscriptions, queue groups, multiple
 subscriptions per connection, unsubscribe limits, reply subjects, and no-echo
@@ -77,6 +78,7 @@ python3 tests/heartbeat_integration.py
 python3 tests/security_integration.py
 python3 tests/tls_integration.py  # requires openssl
 python3 tests/nats_client_integration.py  # requires Go
+python3 tests/resource_integration.py
 ```
 
 The latest [Core/security regression results](profiling/compare/core-security/REPORT.md)

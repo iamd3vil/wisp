@@ -5,6 +5,7 @@ use crate::handler::NatsServerHandler;
 use crate::heartbeat::{Heartbeat, Settings as HeartbeatSettings};
 use crate::outbound::{self, CloseReason, Limits, Receiver, Sender};
 use crate::protocol::{self, ConnectOptions, ServerInfo}; // Add ServerCommand
+use crate::resources::{Lease, Resources};
 use crate::security::{Identity, Security};
 use crate::transport::{Reader, TlsSettings, Writer};
 use bytes::{Bytes, BytesMut};
@@ -118,6 +119,7 @@ pub struct NatsServer<H: NatsServerHandler> {
     security: Arc<Security>,
     accounts: Arc<HashMap<String, Arc<H>>>,
     tls: Option<TlsSettings>,
+    resources: Arc<Resources>,
 }
 
 impl<H: NatsServerHandler + Clone> NatsServer<H> {
@@ -127,6 +129,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         server_info: ServerInfo,
         security: Arc<Security>,
         tls: Option<TlsSettings>,
+        resources: Arc<Resources>,
     ) -> ServerResult<Self> {
         let listener = TcpListener::bind(addr).await?;
         info!("NATS server listening on {}", addr);
@@ -135,6 +138,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             .map(|name| (name.to_owned(), Arc::new(handler.isolated())))
             .collect();
         Ok(NatsServer {
+            resources,
             tls,
             security,
             accounts: Arc::new(accounts),
@@ -150,7 +154,16 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
 
         loop {
             match self.listener.accept().await {
-                Ok((stream, addr)) => {
+                Ok((mut stream, addr)) => {
+                    let Some(connection_lease) = self.resources.connections.lease(1) else {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(10),
+                            stream.write_all(b"-ERR 'Maximum Connections Exceeded'\r\n"),
+                        )
+                        .await;
+                        continue;
+                    };
+                    let resources = self.resources.clone();
                     debug!("Accepted connection from: {}", addr);
                     stream.set_nodelay(true)?;
                     let handler_clone = Arc::new((*self.handler).clone());
@@ -160,6 +173,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                     let accounts = self.accounts.clone();
 
                     tokio::spawn(async move {
+                        let _connection_lease = connection_lease;
                         let client_id = generate_client_id();
 
                         let encrypted = tls.is_some();
@@ -187,7 +201,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
 
                         // Spawn a dedicated writer task
                         let (write_task_tx, mut write_task_rx) =
-                            outbound::channel(client_id, limits);
+                            outbound::shared_channel(client_id, limits, resources.pending.clone());
                         let connection_control = write_task_tx.clone();
 
                         let mut writer_task = tokio::spawn(async move {
@@ -203,7 +217,26 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                         let heartbeat = Arc::new(Heartbeat::default());
                         let authenticated = Arc::new(tokio::sync::Notify::new());
                         let require_auth = security.enabled();
+                        let account_lease = if !security.enabled() {
+                            resources.account("$G")
+                        } else {
+                            None
+                        };
+                        if !security.enabled() && account_lease.is_none() {
+                            let _ = connection_control.try_send(ServerCommand::SendImmediate(
+                                protocol::format_err("Maximum Account Active Connections Exceeded"),
+                            ));
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(100),
+                                connection_control.drained(),
+                            )
+                            .await;
+                            writer_task.abort();
+                            return;
+                        }
                         let mut connection_logic = ClientConnectionLogic {
+                            resources,
+                            account_lease,
                             encrypted,
                             security,
                             accounts,
@@ -288,6 +321,8 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
 // Extracted logic for processing incoming commands for clarity
 struct ClientConnectionLogic<H: NatsServerHandler> {
     id: u64,
+    resources: Arc<Resources>,
+    account_lease: Option<Lease>,
     reader: Reader,
     encrypted: bool,
     // Complete payloads are shared slices of socket-read chunks, avoiding a
@@ -336,15 +371,15 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
     }
 
     async fn read_line(&mut self) -> ServerResult<Bytes> {
-        const MAX_CONTROL_LINE: usize = 4096;
+        let max_control_line = self.resources.settings.max_control_line;
         loop {
             if let Some(end) = memchr::memchr(b'\n', &self.read_buffer) {
-                if end >= MAX_CONTROL_LINE {
+                if end >= max_control_line {
                     return Err(ServerError::InvalidProtocol("Control line too long".into()));
                 }
                 return Ok(self.read_buffer.split_to(end + 1).freeze());
             }
-            if self.read_buffer.len() >= MAX_CONTROL_LINE {
+            if self.read_buffer.len() >= max_control_line {
                 return Err(ServerError::InvalidProtocol("Control line too long".into()));
             }
             self.fill_buffer().await?;
@@ -435,6 +470,14 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
         header_len: Option<usize>,
         size: usize,
     ) -> ServerResult<()> {
+        if size > self.server_info.max_payload {
+            return Err(ServerError::InvalidProtocol(
+                "Maximum Payload Violation".into(),
+            ));
+        }
+        let _input_lease = self.resources.input.lease(size).ok_or_else(|| {
+            ServerError::InvalidProtocol("Server Input Buffer Limit Exceeded".into())
+        })?;
         let body = self.read_pub_payload(size).await?;
         if self
             .identity
@@ -495,6 +538,17 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                 ));
             }
             let identity = self.security.authenticate(&options)?;
+            if self.account_lease.is_none() {
+                self.account_lease = Some(
+                    self.resources
+                        .account(identity.as_ref().map_or("$G", |i| i.account.as_str()))
+                        .ok_or_else(|| {
+                            ServerError::InvalidProtocol(
+                                "Maximum Account Active Connections Exceeded".into(),
+                            )
+                        })?,
+                );
+            }
             if let Some(identity) = &identity {
                 let handler = self
                     .accounts

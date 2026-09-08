@@ -8,6 +8,7 @@ mod handler;
 mod heartbeat;
 mod outbound;
 mod protocol;
+mod resources;
 mod security;
 mod server;
 mod transport;
@@ -22,7 +23,6 @@ use tracing::Level;
 const SERVER_NAME: &str = "Wisp";
 const SERVER_VERSION: &str = "0.1.0";
 const DEFAULT_PORT: u16 = 4222;
-const MAX_PAYLOAD: usize = 1024 * 1024; // 1MB example
 
 #[tokio::main]
 async fn main() -> ServerResult<()> {
@@ -31,6 +31,7 @@ async fn main() -> ServerResult<()> {
         .with_max_level(Level::INFO) // Log DEBUG and above
         .init();
 
+    let resources = resources::Resources::new(resources::Settings::from_env());
     let tls = transport::TlsSettings::from_env()?;
     let security = std::sync::Arc::new(security::Security::from_env()?);
     let port = std::env::var("WISP_PORT")
@@ -40,7 +41,7 @@ async fn main() -> ServerResult<()> {
     let listen_addr = format!("0.0.0.0:{}", port);
 
     // Create the handler instance
-    let handler = ClientHandler::new();
+    let handler = ClientHandler::with_resources(resources.clone());
 
     // Define Server Info
     let server_info = ServerInfo {
@@ -51,7 +52,7 @@ async fn main() -> ServerResult<()> {
         host: "0.0.0.0".to_string(), // Listen host
         port,
         headers: true,
-        max_payload: MAX_PAYLOAD,
+        max_payload: resources.settings.max_payload,
         proto: 1, // Protocol level 1
         auth_required: Some(security.enabled()),
         tls_required: tls.as_ref().map(|_| true),
@@ -71,7 +72,8 @@ async fn main() -> ServerResult<()> {
     };
 
     // Create and run the server
-    let nats_server = NatsServer::new(&listen_addr, handler, server_info, security, tls).await?;
+    let nats_server =
+        NatsServer::new(&listen_addr, handler, server_info, security, tls, resources).await?;
     nats_server.run().await?;
 
     Ok(()) // Although run() is an infinite loop typically
