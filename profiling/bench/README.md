@@ -51,3 +51,8 @@ Use `BENCH_OUT=profiling/local/<run-name>` for new experiments. That directory a
 the runner's default timestamped directories are ignored. Promote reviewed final
 results and their environment metadata into a named report directory when ready
 for version control; leave generated server logs local.
+
+Run `python3 tests/nats_client_integration.py` from the repository root to test
+header round trips and typed authorization, permission, and no-responder errors
+with the pinned Go client. The test starts its own authenticated Wisp server and
+checks that permission errors leave the connection usable.

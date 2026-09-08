@@ -76,6 +76,7 @@ python3 tests/compatibility_integration.py
 python3 tests/heartbeat_integration.py
 python3 tests/security_integration.py
 python3 tests/tls_integration.py  # requires openssl
+python3 tests/nats_client_integration.py  # requires Go
 ```
 
 The latest [NATS comparison and slow-consumer results](profiling/compare/slow-consumer-policy/REPORT.md)

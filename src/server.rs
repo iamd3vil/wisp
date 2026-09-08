@@ -233,7 +233,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                         if let Err(e) = result {
                             if !matches!(e, ServerError::ClientDisconnected | ServerError::Io(_)) {
                                 let _ = connection_control.try_send(ServerCommand::SendImmediate(
-                                    protocol::format_err(&e.to_string()),
+                                    protocol::format_err(e.wire_message()),
                                 ));
                                 let _ = tokio::time::timeout(
                                     std::time::Duration::from_millis(100),
@@ -413,9 +413,9 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                             .map_err(|_| ServerError::ClientDisconnected)?;
                     }
                 }
-                Err(ServerError::InvalidArgument { command, argument }) => {
+                Err(ServerError::InvalidArgument { argument, .. }) => {
                     let _ = self.sender_to_writer.try_send(ServerCommand::SendImmediate(
-                        protocol::format_err(&format!("{command}: {argument}")),
+                        protocol::format_err(&argument),
                     ));
                 }
                 Err(e) => return Err(e),

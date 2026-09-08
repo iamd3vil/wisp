@@ -31,3 +31,17 @@ pub enum ServerError {
 }
 
 pub type ServerResult<T> = Result<T, ServerError>;
+
+impl ServerError {
+    /// NATS clients classify errors by these wire strings. Diagnostic prefixes
+    /// belong in logs, not in protocol error names.
+    pub fn wire_message(&self) -> &str {
+        match self {
+            Self::InvalidProtocol(message)
+            | Self::InvalidCommand(message)
+            | Self::MissingArgument(message) => message,
+            Self::InvalidArgument { argument, .. } => argument,
+            _ => "Protocol Error",
+        }
+    }
+}
