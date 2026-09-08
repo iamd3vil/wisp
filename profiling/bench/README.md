@@ -85,3 +85,22 @@ the workload. CPU and benchmark-binary overrides match the NATS runner. Both scr
 require an unused port 4222. Failed runs invalidate that run's throughput; retain
 and report them alongside successful samples. The [publish-path report](../compare/path-regression/REPORT.md)
 contains commit attribution, sampled CPU profiles and a paired optimization check.
+
+## Subscriber stall tolerance
+
+`stall_tolerance.py` starts one server on port 4333 (server CPUs `0-3,8-11`),
+connects one raw subscriber and eight raw publishers that stream 64-byte
+publications as fast as the socket accepts, reads for 0.5 s, stops reading for
+the requested pause, then resumes and reports whether the server disconnected
+the subscriber. A binary whose name contains `nats` is started with `-p 4333`;
+extra `KEY=VALUE` arguments become server environment variables:
+
+```bash
+python3 profiling/bench/stall_tolerance.py target/release/wisp 400
+python3 profiling/bench/stall_tolerance.py target/release/wisp 400 WISP_MAX_PENDING_MESSAGES=65536
+python3 profiling/bench/stall_tolerance.py /tmp/wisp-bench-tools/nats-server 400
+```
+
+Survival depends on the headroom between the pressure mark and the cap and on
+how fast publishers admit once their stall allowance is exhausted, so results
+are host-specific. It is a policy experiment, not a throughput measurement.

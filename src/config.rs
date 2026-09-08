@@ -42,7 +42,9 @@ impl Default for Config {
             ping_interval_ms: 120_000,
             ping_max: 2,
             max_pending_bytes: 64 * 1024 * 1024,
-            max_pending_messages: 65_536,
+            // Batched deliveries queue as frames, so a backlog costs protocol
+            // bytes; the command cap mainly bounds per-message fan-out entries.
+            max_pending_messages: 524_288,
             write_deadline_ms: 10_000,
             write_batch_bytes: 65_536,
             dispatch_cache_capacity: 100_000,

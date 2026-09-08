@@ -48,14 +48,14 @@ Configuration:
 | `WISP_SHUTDOWN_GRACE_MS` | `5000` | Maximum graceful shutdown drain time |
 | `WISP_PORT` | `4222` | TCP listen port |
 | `WISP_MAX_PENDING_BYTES` | `67108864` | Per-connection pending output byte limit (64 MiB) |
-| `WISP_MAX_PENDING_MESSAGES` | `65536` | Per-connection pending output command limit |
+| `WISP_MAX_PENDING_MESSAGES` | `524288` | Per-connection pending output message limit |
 | `WISP_WRITE_DEADLINE_MS` | `10000` | Maximum time to write one output batch |
 | `WISP_DISPATCH_CACHE_CAPACITY` | `100000` | Maximum cached subject plans per account |
 | `WISP_WRITEV_FLUSH_THRESHOLD_BYTES` | `65536` | Target batch byte limit; a single frame may exceed it |
 
-Publishers batch deliveries to a subject's single subscriber and admit them with
-one queue operation once 1024 commands or the 64 KiB threshold is reached (one frame
-may exceed it), and earlier whenever the connection would block on input, wait for
+Publishers batch deliveries to a subject's single subscriber into one pre-encoded
+frame and admit it with one queue operation once 1024 messages or the 64 KiB
+threshold is reached (one frame may exceed it), and earlier whenever the connection would block on input, wait for
 a pressured recipient, process a non-publish command, or emit anything to itself,
 including errors. Fan-out, queue groups, and no-responders replies admit directly
 after held deliveries. Held deliveries are bounded per connection but are not yet
@@ -63,7 +63,7 @@ counted against the recipient's or the aggregate pending limits. The writer swap
 and assembles bounded batches. It flushes when the queue is empty
 or its batch limit is reached. It does not wait for an idle timer. Reader payloads
 share TCP input buffers. Pending output includes both queues and the current
-writer batch. At 75% of either pending limit, publishers may briefly pause before
+writer batch. At half of either pending limit, as in NATS, publishers may briefly pause before
 recipient admission:
 each wait ends when a selected recipient recovers, closes, or a 2 ms timer expires.
 A 10 ms allowance per 1024 publications is shared across all recipients and charged

@@ -453,7 +453,7 @@ impl ClientHandler {
             pending.recipient = Some(sub.clone());
         }
         pending.batch.push(msg);
-        if pending.batch.len() < BATCH_MESSAGES && pending.batch.bytes() < BATCH_BYTES {
+        if pending.batch.messages() < BATCH_MESSAGES && pending.batch.bytes() < BATCH_BYTES {
             return true;
         }
         pending.flush().is_none()
@@ -787,12 +787,29 @@ mod tests {
         h.flush();
     }
 
+    /// Header prefixes (`MSG <subject> <sid> `) of every queued message, whether
+    /// it was admitted alone or inside a producer-encoded frame.
     fn drain(rx: &mut crate::outbound::Receiver) -> Vec<Bytes> {
         let mut headers = Vec::new();
-        while let Ok(ServerCommand::SendMessage { header_prefix, .. }) = rx.try_recv() {
-            headers.push(header_prefix);
+        loop {
+            match rx.try_recv() {
+                Ok(ServerCommand::SendMessage { header_prefix, .. }) => headers.push(header_prefix),
+                Ok(ServerCommand::Frame { bytes: frame, .. }) => {
+                    let mut rest = &frame[..];
+                    while !rest.is_empty() {
+                        let end = rest.windows(2).position(|w| w == b"\r\n").unwrap();
+                        let line = std::str::from_utf8(&rest[..end]).unwrap();
+                        let parts: Vec<&str> = line.split(' ').collect();
+                        assert!(parts[0] == "MSG" || parts[0] == "HMSG", "{line}");
+                        headers.push(Bytes::from(format!("MSG {} {} ", parts[1], parts[2])));
+                        let payload: usize = parts.last().unwrap().parse().unwrap();
+                        rest = &rest[end + 2 + payload + 2..];
+                    }
+                }
+                Ok(ServerCommand::Send(_) | ServerCommand::SendImmediate(_)) => {}
+                Err(()) => return headers,
+            }
         }
-        headers
     }
 
     #[tokio::test]
@@ -953,16 +970,20 @@ mod tests {
         let draining = async {
             tokio::task::yield_now().await;
             let mut batch = Vec::new();
-            let bytes = receiver.recv_batch(&mut batch, 4096).await.unwrap();
-            assert_eq!(batch.len(), 4);
-            receiver.complete_batch(bytes, batch.len());
+            let (bytes, messages) = receiver.recv_batch(&mut batch, 4096).await.unwrap();
+            assert_eq!(messages, 4);
+            receiver.complete_batch(bytes, messages);
         };
         // An admission-before-pause implementation disconnects immediately here.
         tokio::join!(publish(&h, "a", &sender), draining);
         let mut batch = Vec::new();
-        assert!(receiver.recv_batch(&mut batch, 4096).await.is_some());
-        assert_eq!(batch.len(), 1);
-        assert!(matches!(&batch[0], ServerCommand::SendMessage { .. }));
+        assert_eq!(
+            receiver.recv_batch(&mut batch, 4096).await.map(|(_, m)| m),
+            Some(1)
+        );
+        assert!(
+            matches!(&batch[0], ServerCommand::Frame { bytes, messages: 1 } if bytes.starts_with(b"MSG a 1 1\r\n"))
+        );
         assert_eq!(h.resources.metrics.slow[1].load(Ordering::Relaxed), 0);
     }
 

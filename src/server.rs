@@ -24,48 +24,6 @@ fn generate_client_id() -> u64 {
     NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Append a server command directly into the contiguous write buffer.
-/// Returns whether this command ends the current batch.
-#[inline]
-fn append_command_to_buf(buf: &mut Vec<u8>, cmd: ServerCommand) -> bool {
-    match cmd {
-        ServerCommand::SendImmediate(bytes) => {
-            buf.extend_from_slice(&bytes);
-            true
-        }
-        ServerCommand::Send(bytes) => {
-            buf.extend_from_slice(&bytes);
-            false
-        }
-        ServerCommand::SendMessage {
-            header_prefix,
-            reply_to,
-            header_len,
-            payload_len,
-            payload,
-        } => {
-            if header_len.is_some() {
-                buf.push(b'H');
-            }
-            buf.extend_from_slice(&header_prefix);
-            if let Some(ref reply) = reply_to {
-                buf.extend_from_slice(reply);
-                buf.push(b' ');
-            }
-            let mut size_buf = itoa::Buffer::new();
-            if let Some(n) = header_len {
-                buf.extend_from_slice(size_buf.format(n).as_bytes());
-                buf.push(b' ');
-            }
-            buf.extend_from_slice(size_buf.format(payload_len).as_bytes());
-            buf.extend_from_slice(b"\r\n");
-            buf.extend_from_slice(&payload);
-            buf.extend_from_slice(b"\r\n");
-            false
-        }
-    }
-}
-
 /// Batch only work already queued, with a byte and command bound. Never wait on
 /// a timer for a partial batch: that adds milliseconds to idle request/reply.
 async fn write_commands<W: AsyncWriteExt + Unpin>(
@@ -75,10 +33,9 @@ async fn write_commands<W: AsyncWriteExt + Unpin>(
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(threshold.min(1024 * 1024));
     let mut commands = Vec::new();
-    while let Some(bytes) = rx.recv_batch(&mut commands, threshold).await {
-        let count = commands.len();
+    while let Some((bytes, messages)) = rx.recv_batch(&mut commands, threshold).await {
         for command in commands.drain(..) {
-            append_command_to_buf(&mut buf, command);
+            command.encode(&mut buf);
         }
         // A deadline covers the entire batch, including partial writes. On
         // timeout we close the connection; replaying a partial frame is unsafe.
@@ -97,7 +54,7 @@ async fn write_commands<W: AsyncWriteExt + Unpin>(
                 ));
             }
         }
-        rx.complete_batch(bytes, count);
+        rx.complete_batch(bytes, messages);
         buf.clear();
     }
     writer.shutdown().await
@@ -956,7 +913,7 @@ mod tests {
                 };
                 let expected = cmd.wire_len();
                 let mut encoded = Vec::new();
-                append_command_to_buf(&mut encoded, cmd);
+                cmd.encode(&mut encoded);
                 assert_eq!(expected, encoded.len());
             }
         }
@@ -972,7 +929,7 @@ mod tests {
         };
         let n = cmd.wire_len();
         let mut encoded = Vec::new();
-        append_command_to_buf(&mut encoded, cmd);
+        cmd.encode(&mut encoded);
         assert_eq!(encoded, b"HMSG a 1 12 13\r\nNATS/1.0\r\n\r\nx\r\n");
         assert_eq!(encoded.len(), n);
     }

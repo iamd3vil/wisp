@@ -28,13 +28,24 @@ is reserved before acquiring a recipient's queue lock; rejected admissions refun
 the reservation. The writer swaps queued work into a private buffer in constant
 time and assembles batches after releasing the lock. Private queued commands still
 count toward every pending limit, and older work is written before newly queued work.
-A publisher whose subject has exactly one plain subscriber holds its deliveries
-locally and admits them together: at most 1024 commands or 64 KiB, before the
-connection blocks on input, before any non-publish command, and before output to
-the publisher itself. Fan-out and queue-group deliveries admit directly, after any
-held deliveries, so each publisher's wire order is preserved. Held deliveries are
-not yet counted against the recipient's pending limits; one batch admission checks
-the whole batch against the caps and closes the recipient if it does not fit.
+A publisher whose subject has exactly one plain subscriber encodes its deliveries
+into one wire frame and admits the frame as a single queue entry once it holds
+1024 messages or 64 KiB, and earlier before the connection blocks on input, waits
+for a pressured recipient, processes a non-publish command, or emits anything to
+itself. Fan-out, queue-group, and no-responders deliveries admit directly, after
+any held deliveries, so each publisher's wire order is preserved. Held deliveries
+are not yet counted against the recipient's or the aggregate pending limits; one
+batch admission checks the whole frame against both caps, counting every message
+it carries, and closes the recipient if it does not fit.
+
+Because a frame costs the recipient only its protocol bytes, a deep backlog no
+longer needs a queue entry per message. The default pending-message limit is
+therefore 524,288 per connection, and pressure starts at half of either limit as
+in NATS: for 64-byte payloads that gives about 262,000 messages of headroom above
+the pressure mark, sixteen times the earlier default, while the 64 MiB byte limit
+still bounds memory. Fan-out and
+queue-group deliveries still queue one entry (about 128 bytes) per message, so
+the message limit remains the memory bound for those paths.
 At exhaustion, admission closes the receiving connection that cannot reserve space;
 it does not search for the largest slow consumer. This can affect a healthy peer
 when other connections exhaust the server budget. Input capacity is reserved before
@@ -170,7 +181,7 @@ before shutdown when delivery matters. There is no persistence or replay.
 
 ## Producer pressure waits
 
-At 75% of either per-connection output limit, publications may wait briefly before
+At half of either per-connection output limit, publications may wait briefly before
 recipient admission. The allowance is reset before admitting work in a fresh window. A selected pressured recipient signals waiting
 publishers when pending output falls below the high-water mark or the connection
 closes. Each wait has a maximum requested duration of 2 ms; actual elapsed waits

@@ -21,7 +21,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_bytes: 64 * 1024 * 1024,
-            max_messages: 65_536,
+            max_messages: 524_288,
             write_deadline: Duration::from_secs(10),
         }
     }
@@ -42,33 +42,30 @@ struct Queued {
     bytes: usize,
 }
 
-/// Commands a producer has accepted locally but not yet handed to a recipient.
-/// One admission then moves the whole batch, so many publications share a
-/// single reservation, critical section, and writer wake-up.
+/// Deliveries a producer has accepted locally but not yet handed to a
+/// recipient, already encoded as one contiguous wire frame. One admission then
+/// moves the whole frame, so many publications share a single reservation,
+/// critical section, queue entry, and writer wake-up, and a backlog costs the
+/// recipient its protocol bytes rather than a queue entry per message.
 #[derive(Debug, Default)]
 pub struct Batch {
-    queue: VecDeque<Queued>,
-    bytes: usize,
+    frame: bytes::BytesMut,
+    messages: usize,
 }
 
 impl Batch {
     pub fn push(&mut self, command: ServerCommand) {
-        let bytes = command.wire_len();
-        self.bytes += bytes;
-        self.queue.push_back(Queued { command, bytes });
+        command.encode(&mut self.frame);
+        self.messages += 1;
     }
-    pub fn len(&self) -> usize {
-        self.queue.len()
+    pub fn messages(&self) -> usize {
+        self.messages
     }
     pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.messages == 0
     }
     pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-    fn clear(&mut self) {
-        self.queue.clear();
-        self.bytes = 0;
+        self.frame.len()
     }
 }
 
@@ -97,8 +94,10 @@ struct Inner {
 
 impl State {
     fn pressured(&self, limits: Limits) -> bool {
-        self.pending_bytes >= limits.max_bytes - limits.max_bytes / 4
-            || self.pending_messages >= limits.max_messages - limits.max_messages / 4
+        // Half of either limit, as in NATS: the other half is burst headroom for
+        // a consumer that pauses while producers spend their stall allowance.
+        self.pending_bytes >= limits.max_bytes.div_ceil(2)
+            || self.pending_messages >= limits.max_messages.div_ceil(2)
     }
 }
 
@@ -202,26 +201,23 @@ impl Sender {
         self.admit(bytes, 1, |queue| queue.push_back(Queued { command, bytes }))
     }
 
-    /// Admit every command in `batch` in FIFO order with one reservation and one
-    /// critical section. Admission is all or nothing: a batch that would exceed
-    /// a cap closes the connection exactly as its first over-limit command would.
-    /// The batch is always left empty.
+    /// Admit every delivery in `batch` as one frame with one reservation and
+    /// one critical section. Admission is all or nothing: a batch that would
+    /// exceed a cap closes the connection exactly as its first over-limit
+    /// message would. The batch is always left empty.
     pub fn try_send_batch(&self, batch: &mut Batch) -> Result<bool, CloseReason> {
-        if batch.queue.is_empty() {
+        if batch.is_empty() {
             return Ok(self.is_pressured());
         }
-        let result = self.admit(batch.bytes, batch.queue.len(), |queue| {
-            // Hand over the storage in constant time, unless the shared queue
-            // grew large under pressure: producers must not each retain a
-            // backlog-sized allocation after the backlog drains.
-            if queue.is_empty() && queue.capacity() <= 2 * batch.queue.capacity() {
-                std::mem::swap(queue, &mut batch.queue);
-            } else {
-                queue.append(&mut batch.queue);
-            }
-        });
-        batch.clear();
-        result
+        let bytes = batch.frame.len();
+        let messages = std::mem::take(&mut batch.messages);
+        let command = ServerCommand::Frame {
+            bytes: batch.frame.split().freeze(),
+            messages,
+        };
+        self.admit(bytes, messages, |queue| {
+            queue.push_back(Queued { command, bytes })
+        })
     }
 
     fn admit(
@@ -344,11 +340,12 @@ impl Drop for Receiver {
 }
 
 impl Receiver {
+    /// Return the protocol bytes and messages moved into `commands`.
     pub async fn recv_batch(
         &mut self,
         commands: &mut Vec<ServerCommand>,
         threshold: usize,
-    ) -> Option<usize> {
+    ) -> Option<(usize, usize)> {
         debug_assert!(commands.is_empty());
         loop {
             {
@@ -368,16 +365,17 @@ impl Receiver {
                 }
             }
             if !self.queue.is_empty() {
-                let mut bytes = 0;
+                let (mut bytes, mut messages) = (0, 0);
                 while let Some(queued) = self.queue.pop_front() {
                     let immediate = matches!(queued.command, ServerCommand::SendImmediate(_));
                     bytes += queued.bytes;
+                    messages += queued.command.messages();
                     commands.push(queued.command);
-                    if bytes >= threshold || commands.len() >= 1024 || immediate {
+                    if bytes >= threshold || messages >= 1024 || immediate {
                         break;
                     }
                 }
-                return Some(bytes);
+                return Some((bytes, messages));
             }
             // Single receiver, notify_one retains a permit across this gap.
             self.inner.ready.notified().await;
@@ -429,7 +427,7 @@ impl Receiver {
             .ok_or(())?;
         self.inner.budget.release(queued.bytes);
         state.pending_bytes -= queued.bytes;
-        state.pending_messages -= 1;
+        state.pending_messages -= queued.command.messages();
         let pressured = state.pressured(self.inner.limits);
         self.inner.set_pressure(pressured);
         if !pressured {
@@ -503,7 +501,7 @@ mod tests {
 
     #[tokio::test]
     async fn pressure_relief_wakes_all_waiters_before_full_drain_and_on_close() {
-        let (tx, mut rx) = test_channel(4);
+        let (tx, mut rx) = test_channel(5);
         for _ in 0..3 {
             tx.try_send(message(1)).unwrap();
         }
@@ -517,7 +515,7 @@ mod tests {
             _ = tokio::task::yield_now() => {},
         }
         let mut batch = Vec::new();
-        assert_eq!(rx.recv_batch(&mut batch, 1).await, Some(1));
+        assert_eq!(rx.recv_batch(&mut batch, 1).await, Some((1, 1)));
         rx.complete_batch(1, 1);
         // Two commands remain pending: relief does not require an empty queue.
         tokio::time::timeout(Duration::from_millis(100), &mut waiters)
@@ -553,24 +551,25 @@ mod tests {
         tx.try_send(text(b"a")).unwrap();
         batch.push(text(b"b"));
         batch.push(text(b"c"));
-        assert_eq!((batch.len(), batch.bytes()), (2, 2));
-        // Appending behind queued work keeps the publisher's order and reports
-        // the resulting pressure (three of four is the high-water mark).
+        assert_eq!((batch.messages(), batch.bytes()), (2, 2));
+        // The frame queues behind earlier work, counts every message it
+        // carries, and reports the resulting pressure (two of four is the
+        // high-water mark).
         assert_eq!(tx.try_send_batch(&mut batch), Ok(true));
         assert!(batch.is_empty());
         let mut out = Vec::new();
-        assert_eq!(rx.recv_batch(&mut out, 64).await, Some(3));
-        let order: Vec<&[u8]> = out
+        assert_eq!(rx.recv_batch(&mut out, 64).await, Some((3, 3)));
+        let order: Vec<(&[u8], usize)> = out
             .iter()
             .map(|c| match c {
-                ServerCommand::Send(b) => b.as_ref(),
+                ServerCommand::Send(b) => (b.as_ref(), 1),
+                ServerCommand::Frame { bytes, messages } => (bytes.as_ref(), *messages),
                 _ => unreachable!(),
             })
             .collect();
-        assert_eq!(order, [b"a", b"b", b"c"]);
+        assert_eq!(order, [(b"a".as_slice(), 1), (b"bc".as_slice(), 2)]);
         rx.complete_batch(3, 3);
         out.clear();
-        // An empty shared queue takes the batch storage in constant time.
         for t in [b"d", b"e", b"f"] {
             batch.push(text(t));
         }
@@ -610,7 +609,7 @@ mod tests {
                 .unwrap();
         }
         let mut batch = Vec::new();
-        assert_eq!(rx.recv_batch(&mut batch, 4).await, Some(4));
+        assert_eq!(rx.recv_batch(&mut batch, 4).await, Some((4, 1)));
         assert_eq!(rx.queue.len(), 2);
         assert_eq!(budget.used.load(Ordering::Relaxed), 12);
         assert!(matches!(&batch[0], ServerCommand::Send(b) if b.as_ref() == b"aaaa"));
@@ -619,7 +618,7 @@ mod tests {
         tx.try_send(ServerCommand::Send(Bytes::from_static(b"dddd")))
             .unwrap();
         for expected in [b"bbbb", b"cccc", b"dddd"] {
-            assert_eq!(rx.recv_batch(&mut batch, 4).await, Some(4));
+            assert_eq!(rx.recv_batch(&mut batch, 4).await, Some((4, 1)));
             assert!(matches!(&batch[0], ServerCommand::Send(b) if b.as_ref() == expected));
             rx.complete_batch(4, 1);
             batch.clear();
@@ -645,7 +644,7 @@ mod tests {
             tx.try_send(message(1)).unwrap();
         }
         let mut batch = Vec::new();
-        assert_eq!(rx.recv_batch(&mut batch, 1).await, Some(1));
+        assert_eq!(rx.recv_batch(&mut batch, 1).await, Some((1, 1)));
         assert_eq!(rx.queue.len(), 2);
         assert_eq!(tx.try_send(message(1)), Err(CloseReason::PendingMessages));
         assert_eq!(budget.used.load(Ordering::Relaxed), 0);
@@ -669,7 +668,7 @@ mod tests {
         let other = tx.clone();
         tx.try_send(message(10)).unwrap(); // Equality is allowed.
         let mut batch = Vec::new();
-        assert_eq!(rx.recv_batch(&mut batch, 64).await, Some(10));
+        assert_eq!(rx.recv_batch(&mut batch, 64).await, Some((10, 1)));
         assert_eq!(other.try_send(message(1)), Err(CloseReason::PendingBytes));
         tx.closed().await; // Also observes closure before registration.
         assert_eq!(tx.try_send(message(1)), Err(CloseReason::PendingBytes));
@@ -691,8 +690,8 @@ mod tests {
         let mut batch = Vec::new();
         for _ in 0..100 {
             tx.try_send(message(10)).unwrap();
-            assert_eq!(rx.recv_batch(&mut batch, 64).await, Some(10));
-            rx.complete_batch(10, batch.len());
+            assert_eq!(rx.recv_batch(&mut batch, 64).await, Some((10, 1)));
+            rx.complete_batch(10, 1);
             batch.clear();
         }
         tx.try_send(message(1)).unwrap();
@@ -746,7 +745,7 @@ mod tests {
         let (b, _br) = shared_channel(2, Limits::default(), budget.clone());
         a.try_send(message(6)).unwrap();
         let mut batch = Vec::new();
-        assert_eq!(ar.recv_batch(&mut batch, 64).await, Some(6));
+        assert_eq!(ar.recv_batch(&mut batch, 64).await, Some((6, 1)));
         assert_eq!(b.try_send(message(5)), Err(CloseReason::GlobalPendingBytes));
         assert_eq!(budget.used.load(Ordering::Relaxed), 6);
         ar.complete_batch(6, 1);

@@ -22,13 +22,67 @@ pub enum ServerCommand {
         payload_len: usize,
         payload: Bytes,
     },
+    /// Several complete message frames already encoded by a producer.
+    Frame { bytes: Bytes, messages: usize },
 }
 
 impl ServerCommand {
+    /// Append the complete wire frame. Returns whether the command must end
+    /// the current writer batch.
+    #[inline]
+    pub fn encode(self, buf: &mut impl bytes::BufMut) -> bool {
+        match self {
+            Self::SendImmediate(bytes) => {
+                buf.put_slice(&bytes);
+                true
+            }
+            Self::Send(bytes) | Self::Frame { bytes, .. } => {
+                buf.put_slice(&bytes);
+                false
+            }
+            Self::SendMessage {
+                header_prefix,
+                reply_to,
+                header_len,
+                payload_len,
+                payload,
+            } => {
+                if header_len.is_some() {
+                    buf.put_u8(b'H');
+                }
+                buf.put_slice(&header_prefix);
+                if let Some(ref reply) = reply_to {
+                    buf.put_slice(reply);
+                    buf.put_u8(b' ');
+                }
+                let mut size_buf = itoa::Buffer::new();
+                if let Some(n) = header_len {
+                    buf.put_slice(size_buf.format(n).as_bytes());
+                    buf.put_u8(b' ');
+                }
+                buf.put_slice(size_buf.format(payload_len).as_bytes());
+                buf.put_slice(b"\r\n");
+                buf.put_slice(&payload);
+                buf.put_slice(b"\r\n");
+                false
+            }
+        }
+    }
+
+    /// Protocol messages this command carries.
+    pub fn messages(&self) -> usize {
+        match self {
+            Self::Frame { messages, .. } => *messages,
+            _ => 1,
+        }
+    }
+
     /// Account for the complete encoded frame, including headers and CRLFs.
     pub fn wire_len(&self) -> usize {
         match self {
-            Self::Send(bytes) | Self::SendImmediate(bytes) => bytes.len(),
+            Self::Send(bytes) | Self::SendImmediate(bytes) | Self::Frame { bytes, .. } => {
+                bytes.len()
+            }
             Self::SendMessage {
                 header_prefix,
                 reply_to,
