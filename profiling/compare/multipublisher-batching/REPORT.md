@@ -125,6 +125,92 @@ half their time in pressure waits, so the system is now paced by the consumer
 rather than by server CPU. This is the expected behaviour for an unpaced burst
 that exceeds a single consumer's capacity.
 
+## Frame-encoded batches and headroom
+
+The remaining gap after batching was burst tolerance: 16,384 commands of
+headroom above the pressure mark, about 20 ms of eight-producer exhausted-
+allowance admission, versus roughly 25 times that in NATS's byte-only cap.
+Raising the message cap alone had cost 210 MiB of peak RSS because every queued
+message held a 128-byte entry plus a pinned input chunk.
+
+The follow-up commit encodes each producer batch into one contiguous wire frame
+at admission time. The queue then holds one entry per frame with the message
+count it carries, so a backlog costs the recipient its protocol bytes, the
+writer no longer encodes per message, and payload slices no longer pin input
+chunks. With that in place the default pending-message limit rises to 524,288 and the
+pressure mark moves from 75% to 50% of either limit, as in NATS. At 64-byte
+payloads that is about 262,000 messages of headroom above the pressure mark,
+sixteen times before, while the 64 MiB byte limit still bounds memory. Fan-out and queue groups still
+queue one entry per message, so the message limit remains their memory bound.
+
+| Workload (100M × 64B, 8 pubs / 1 sub) | Completed | M deliveries/s | Server CPU-s | Peak RSS MiB |
+|---|---:|---:|---:|---:|
+| frames, cap 524,288 (default) | 5/5 | 8.033 | 49.5 | 91.9 |
+| frames, cap 65,536 | 5/5 | 7.996 | 49.4 | 30.1 |
+| NATS 2.14.6, same sequence | 3/5 | 5.867 | 36.1 | 74.7 |
+| earlier: per-message entries, cap 524,288 | 5/5 | 7.941 | 48.6 | 209.8 |
+
+NATS's peak RSS in this sequence also reflects a deep backlog: its consumer
+stalled long enough to disconnect in two runs. Regression checks for the frame
+build: single publisher 6.27M/s at 3.23 CPU-s (previous 5.92M/s, 3.43),
+rtt64 p50/p99 16.98/20.6 µs (previous 17.2/25.8; NATS alongside 19.5/24.8),
+topics5000 5.14M/s (unchanged). The first frame build queued the
+message count in every entry, growing it from 128 to 136 bytes; 1000-subscriber
+fan-out, which queues one entry per delivery, dropped from 8.9M to 7.2M
+deliveries/s over five runs each. Carrying the count in a dedicated `Frame`
+command variant restored the entry size and the fan-out result (8.92M versus
+8.89M deliveries/s, equal CPU). See the `frames-fanout-regression-first` and
+`frames-variant-fanout` rows.
+
+### Subscriber stall tolerance
+
+`profiling/bench/stall_tolerance.py` streams 64-byte publications from eight
+raw publishers into one raw subscriber, stops reading for a fixed pause, then
+resumes. Whether the server disconnects the subscriber is the measurement
+([rows](stall-tolerance.json)):
+
+| Pause | Wisp, cap 65,536, pressure 75% | Wisp, cap 524,288, pressure 75% | Wisp, cap 524,288, pressure 50% (committed) | NATS 2.14.6 |
+|---:|---|---|---|---|
+| 50 ms | disconnected | survived | survived | survived |
+| 150 ms | disconnected | survived | survived | survived |
+| 400 ms | disconnected | disconnected | survived | survived |
+| 550 ms | | | disconnected | |
+| 700 ms | | | | disconnected (2/2) |
+| 1000 ms | disconnected | disconnected | disconnected | disconnected |
+
+The previous defaults lost the subscriber at a 50 ms pause; the committed
+defaults survive 400 ms and lose it between 400 and 550 ms, against NATS's
+400 to 700 ms. Wisp accepts about 2.6 times as many publications per second
+from these raw publishers, so its backlog also fills faster once the stall
+allowance is exhausted. These are single runs per cell on one host.
+
+### Final measurements for the committed build
+
+| Workload | Version | Completed | M deliveries/s | Server CPU-s | Peak RSS MiB |
+|---|---|---:|---:|---:|---:|
+| 8 pubs / 1 sub, 100M × 64B | committed (frames, cap 524,288, 50%) | 5/5 | 7.969 | 50.4 | 72.8 |
+| 8 pubs / 1 sub, 100M × 64B | NATS 2.14.6 | 5/5 | 5.676 | 37.3 | 21.4 |
+| 1 pub / 1 sub, 20M × 64B | previous batched build | 3/3 | 5.919 | 3.41 | 20.3 |
+| 1 pub / 1 sub, 20M × 64B | committed | 3/3 | 6.155 | 3.30 | 9.5 |
+| 1 pub / 1000 subs, 100k × 128B | previous batched build | 5/5 | 8.946 | 88.4 | 74.9 |
+| 1 pub / 1000 subs, 100k × 128B | committed | 5/5 | 8.452 | 92.9 | 77.0 |
+| rtt64 p50 / p99 µs | committed | | 16.86 / 21.43 | | |
+| rtt64 p50 / p99 µs | NATS alongside | | 20.26 / 26.11 | | |
+| topics5000 | committed | 3/3 | 5.102 | 0.60 | |
+
+The fan-out rows overlap in range (8.18 to 8.98 versus 7.87 to 9.21); the
+earlier five-run pair of the same code measured 8.92 against 8.89. Peak RSS
+in the stress case is higher than before (72.8 versus 46 MiB) because the
+backlog may now legitimately grow to 262,000 messages before producers pause;
+that is the cost of the headroom, and it is a third of what the same headroom
+cost with per-message queue entries.
+
+The 499 Hz profile of the frame build (`perf record -g`, 7,000 samples) is 89%
+in Wisp itself and 6% kernel, against roughly 30% kernel spin-lock and mutex
+paths before batching. The top symbols are the publish path (23%), delivery
+(10%), the reader loop (9%), control-line parsing (7%), frame encoding (6%),
+and input buffer splitting (5%). The writer no longer appears above 1%.
+
 ## What is and is not established
 
 - Established: per-message admission contention was the dominant CPU cost and

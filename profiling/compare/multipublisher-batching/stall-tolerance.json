@@ -1,0 +1,199 @@
+[
+ {
+  "server": "wisp-frames2",
+  "pause_ms": 50,
+  "env": {
+   "WISP_MAX_PENDING_MESSAGES": "65536"
+  },
+  "disconnected": true,
+  "received_before": 8222584,
+  "received_after": 53066,
+  "published": 8948224,
+  "variant": "pressure 75%"
+ },
+ {
+  "server": "wisp-frames2",
+  "pause_ms": 50,
+  "env": {
+   "WISP_MAX_PENDING_MESSAGES": "524288"
+  },
+  "disconnected": false,
+  "received_before": 8076528,
+  "received_after": 17144172,
+  "published": 25229312,
+  "variant": "pressure 75%"
+ },
+ {
+  "server": "nats-server",
+  "pause_ms": 50,
+  "env": {},
+  "disconnected": false,
+  "received_before": 3162360,
+  "received_after": 6975196,
+  "published": 10137600,
+  "variant": "nats"
+ },
+ {
+  "server": "wisp-frames2",
+  "pause_ms": 150,
+  "env": {
+   "WISP_MAX_PENDING_MESSAGES": "65536"
+  },
+  "disconnected": true,
+  "received_before": 6794558,
+  "received_after": 53338,
+  "published": 8925184,
+  "variant": "pressure 75%"
+ },
+ {
+  "server": "wisp-frames2",
+  "pause_ms": 150,
+  "env": {
+   "WISP_MAX_PENDING_MESSAGES": "524288"
+  },
+  "disconnected": false,
+  "received_before": 8108826,
+  "received_after": 16935177,
+  "published": 25052160,
+  "variant": "pressure 75%"
+ },
+ {
+  "server": "nats-server",
+  "pause_ms": 150,
+  "env": {},
+  "disconnected": false,
+  "received_before": 3144458,
+  "received_after": 7284889,
+  "published": 10429440,
+  "variant": "nats"
+ },
+ {
+  "server": "wisp-frames2",
+  "pause_ms": 400,
+  "env": {
+   "WISP_MAX_PENDING_MESSAGES": "65536"
+  },
+  "disconnected": true,
+  "received_before": 8201526,
+  "received_after": 53372,
+  "published": 15625216,
+  "variant": "pressure 75%"
+ },
+ {
+  "server": "wisp-frames2",
+  "pause_ms": 400,
+  "env": {
+   "WISP_MAX_PENDING_MESSAGES": "524288"
+  },
+  "disconnected": true,
+  "received_before": 8142688,
+  "received_after": 53645,
+  "published": 12451328,
+  "variant": "pressure 75%"
+ },
+ {
+  "server": "nats-server",
+  "pause_ms": 400,
+  "env": {},
+  "disconnected": false,
+  "received_before": 3153019,
+  "received_after": 7281680,
+  "published": 10435072,
+  "variant": "nats"
+ },
+ {
+  "server": "wisp-frames2",
+  "pause_ms": 1000,
+  "env": {
+   "WISP_MAX_PENDING_MESSAGES": "65536"
+  },
+  "disconnected": true,
+  "received_before": 8149268,
+  "received_after": 52242,
+  "published": 26926592,
+  "variant": "pressure 75%"
+ },
+ {
+  "server": "wisp-frames2",
+  "pause_ms": 1000,
+  "env": {
+   "WISP_MAX_PENDING_MESSAGES": "524288"
+  },
+  "disconnected": true,
+  "received_before": 8017057,
+  "received_after": 53358,
+  "published": 23923200,
+  "variant": "pressure 75%"
+ },
+ {
+  "server": "nats-server",
+  "pause_ms": 1000,
+  "env": {},
+  "disconnected": true,
+  "received_before": 3133673,
+  "received_after": 53348,
+  "published": 4739072,
+  "variant": "nats"
+ },
+ {
+  "server": "wisp-frames3",
+  "pause_ms": 150,
+  "env": {},
+  "disconnected": false,
+  "received_before": 8128220,
+  "received_after": 16497696,
+  "published": 24626176,
+  "variant": "pressure 50%"
+ },
+ {
+  "server": "wisp-frames3",
+  "pause_ms": 400,
+  "env": {},
+  "disconnected": false,
+  "received_before": 6565737,
+  "received_after": 14318136,
+  "published": 20891136,
+  "variant": "pressure 50%"
+ },
+ {
+  "server": "wisp-frames3",
+  "pause_ms": 700,
+  "env": {},
+  "disconnected": true,
+  "received_before": 6774207,
+  "received_after": 53726,
+  "published": 11837440,
+  "variant": "pressure 50%"
+ },
+ {
+  "server": "wisp-frames3",
+  "pause_ms": 1000,
+  "env": {},
+  "disconnected": true,
+  "received_before": 8199940,
+  "received_after": 53717,
+  "published": 20938240,
+  "variant": "pressure 50%"
+ },
+ {
+  "server": "nats-server",
+  "pause_ms": 700,
+  "env": {},
+  "disconnected": true,
+  "variant": "nats"
+ },
+ {
+  "server": "nats-server",
+  "pause_ms": 700,
+  "env": {},
+  "disconnected": true,
+  "variant": "nats"
+ },
+ {
+  "server": "wisp-frames3",
+  "pause_ms": 550,
+  "env": {},
+  "disconnected": true,
+  "variant": "pressure 50%"
+ }
+]

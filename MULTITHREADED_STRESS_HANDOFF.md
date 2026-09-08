@@ -49,15 +49,25 @@ against the existing caps. The producer only takes over the shared queue's
 storage when it is at most twice its own batch capacity, which keeps peak RSS
 at about 46 MiB rather than 115 MiB.
 
-No cap, threshold, allowance, or worker default changed. Raising the message
-cap to 524,288 was measured and rejected: it also passed, but only by holding a
-deeper backlog (210 MiB peak RSS) with no throughput or reliability gain.
+A follow-up commit encodes each batch into one wire frame at admission
+(`ServerCommand::Frame` carries the message count), so a backlog costs the
+recipient protocol bytes rather than a 128-byte entry per message and the
+writer no longer encodes per message. With that, the default pending-message
+limit is 524,288 and pressure starts at half of either limit, as in NATS.
+`profiling/bench/stall_tolerance.py` measures the effect: the old defaults
+disconnected a subscriber that paused reading for 50 ms; the committed
+defaults survive 400 ms and disconnect between 400 and 550 ms; NATS survives
+400 ms and disconnects between 400 and 700 ms. Peak RSS in the stress case is
+73 MiB against 46 MiB with the old cap, the cost of the deeper allowed backlog.
+Keep the queue entry at 128 bytes: adding a field to it cost 20% of fan-out
+throughput before the count moved into the `Frame` variant.
 
-Results: 18 of 18 default-worker 100M runs completed at a median 7.9M
-messages/s and 48 server CPU-seconds, versus 6.2M/s and 113 CPU-seconds for
-the previous binary and 5.8M/s and 37 CPU-seconds for NATS. Single publisher
-+1%, 1000-subscriber fan-out within spread, request/reply p50 17.1 → 17.2 µs,
-5000-subject case unchanged. 35 Rust tests, 52 Python integration tests,
+Results: every default-worker 100M run of every batched build completed (31
+runs across variants; 5 of 5 for the committed build at 7.97M messages/s and
+50 server CPU-seconds), versus 4 of 10 at 6.2M/s and 113 CPU-seconds for the
+previous binary and 5.7M/s and 37 CPU-seconds for NATS. Single publisher
+6.16M/s (+4%), 1000-subscriber fan-out within its run-to-run spread,
+request/reply p50 16.9 µs against NATS 20.3, 5000-subject case unchanged. 35 Rust tests, 52 Python integration tests,
 formatting, strict Clippy, and the release build pass.
 
 ## Interpretation and limits
@@ -78,10 +88,12 @@ longer than the allowance window is still disconnected at the cap, by design.
 2. Measure the multi-publisher workload under TLS and authentication, and a
    fan-in with several subscribers on independent subjects; batching bypasses
    fan-out and queue groups, so those paths still pay per-message admission.
-3. If CPU still matters, the next candidates are per-delivery header `Bytes`
-   refcount traffic and the per-subscription delivered counter; both are
-   contended atomics per message. A CPU profile needs
-   `perf_event_paranoid` lowered or elevated privileges on this host.
+3. If CPU still matters, the 499 Hz profile of the committed build is 89%
+   Wisp / 6% kernel; the top symbols are the publish path (23%), delivery
+   (10%), the reader loop (9%), control-line parsing (7%), frame encoding
+   (6%), and input buffer splitting (5%). Per-delivery header `Bytes`
+   refcount traffic and the per-subscription delivered counter remain
+   contended atomics per message. `sudo perf record` works on this host.
 4. A rate-controlled harness below the consumer's demonstrated capacity would
    separate server starvation from legitimate overload more cleanly than the
    current unpaced burst.
