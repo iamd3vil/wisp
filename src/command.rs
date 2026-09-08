@@ -18,6 +18,7 @@ pub enum ServerCommand {
     SendMessage {
         header_prefix: Bytes,
         reply_to: Option<Bytes>,
+        header_len: Option<usize>,
         payload_len: usize,
         payload: Bytes,
     },
@@ -32,6 +33,7 @@ impl ServerCommand {
                 header_prefix,
                 reply_to,
                 payload_len,
+                header_len,
                 ..
             } => {
                 let digits = if *payload_len == 0 {
@@ -39,13 +41,30 @@ impl ServerCommand {
                 } else {
                     payload_len.ilog10() as usize + 1
                 };
-                header_prefix.len()
+                header_len.map_or(0, |n| 2 + n.checked_ilog10().unwrap_or(0) as usize + 1)
+                    + header_prefix.len()
                     + reply_to.as_ref().map_or(0, |reply| reply.len() + 1)
                     + digits
                     + 2
                     + payload_len
                     + 2
             }
+        }
+    }
+}
+
+/// Header bytes and payload share the same input allocation.
+#[derive(Debug, Default)]
+pub struct Publication {
+    pub body: Bytes,
+    pub header_len: Option<usize>,
+    pub no_responders: bool,
+}
+impl From<Bytes> for Publication {
+    fn from(body: Bytes) -> Self {
+        Self {
+            body,
+            ..Self::default()
         }
     }
 }

@@ -1,5 +1,5 @@
 // src/server.rs
-use crate::command::ServerCommand; // Import ServerCommand
+use crate::command::{Publication, ServerCommand}; // Import ServerCommand
 use crate::error::{ServerError, ServerResult};
 use crate::handler::NatsServerHandler;
 use crate::outbound::{self, CloseReason, Limits, Receiver, Sender};
@@ -43,15 +43,23 @@ fn append_command_to_buf(buf: &mut Vec<u8>, cmd: ServerCommand) -> bool {
         ServerCommand::SendMessage {
             header_prefix,
             reply_to,
+            header_len,
             payload_len,
             payload,
         } => {
+            if header_len.is_some() {
+                buf.push(b'H');
+            }
             buf.extend_from_slice(&header_prefix);
             if let Some(ref reply) = reply_to {
                 buf.extend_from_slice(reply);
                 buf.push(b' ');
             }
             let mut size_buf = itoa::Buffer::new();
+            if let Some(n) = header_len {
+                buf.extend_from_slice(size_buf.format(n).as_bytes());
+                buf.push(b' ');
+            }
             buf.extend_from_slice(size_buf.format(payload_len).as_bytes());
             buf.extend_from_slice(b"\r\n");
             buf.extend_from_slice(&payload);
@@ -158,6 +166,16 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             _ = connection_control.closed() => Err(ServerError::ClientDisconnected),
                         };
                         if let Err(e) = result {
+                            if !matches!(e, ServerError::ClientDisconnected | ServerError::Io(_)) {
+                                let _ = connection_control.try_send(ServerCommand::SendImmediate(
+                                    protocol::format_err(&e.to_string()),
+                                ));
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_millis(100),
+                                    connection_control.drained(),
+                                )
+                                .await;
+                            }
                             match e {
                                 ServerError::Io(ref io_err)
                                     if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
@@ -223,87 +241,17 @@ impl<H: NatsServerHandler> ClientConnectionLogic<H> {
     /// Returns (subject, reply_to, size) or None if the line is not a PUB command.
     #[inline]
     fn try_parse_pub_fast(line: &[u8]) -> Option<ServerResult<ParsedPub<'_>>> {
-        // Check for "PUB " or "pub " prefix (4 bytes)
-        if line.len() < 5 {
-            return None;
-        }
-        let cmd = &line[..3];
-        if !((cmd[0] == b'P' || cmd[0] == b'p')
-            && (cmd[1] == b'U' || cmd[1] == b'u')
-            && (cmd[2] == b'B' || cmd[2] == b'b')
-            && line[3] == b' ')
+        if line.len() < 4
+            || !line[..3].eq_ignore_ascii_case(b"PUB")
+            || !line[3].is_ascii_whitespace()
         {
             return None;
         }
-
-        let args = &line[4..];
-        if !args.is_ascii() {
-            return Some(Err(ServerError::InvalidProtocol(
-                "Non-ASCII PUB arguments".to_string(),
-            )));
-        }
-        // SAFETY: validated ASCII above
-        let args_str = unsafe { std::str::from_utf8_unchecked(args) };
-
-        // Parse: <subject> [reply-to] <size>
-        // Find first space → end of subject
-        let subject_end = match memchr::memchr(b' ', args) {
-            Some(i) => i,
-            None => {
-                return Some(Err(ServerError::InvalidCommand(
-                    "PUB missing size argument".to_string(),
-                )));
-            }
-        };
-        let subject = &args_str[..subject_end];
-
-        // Check for wildcards in subject
-        if memchr::memchr(b'*', subject.as_bytes()).is_some()
-            || memchr::memchr(b'>', subject.as_bytes()).is_some()
-        {
-            return Some(Err(ServerError::InvalidArgument {
-                command: "PUB".to_string(),
-                argument: format!("wildcard subjects are not allowed: '{}'", subject),
-            }));
-        }
-
-        // Skip spaces after subject
-        let mut pos = subject_end + 1;
-        while pos < args.len() && args[pos] == b' ' {
-            pos += 1;
-        }
-        if pos >= args.len() {
-            return Some(Err(ServerError::InvalidCommand(
-                "PUB missing size argument".to_string(),
-            )));
-        }
-
-        // Find next space (if any) → determines if there's a reply-to
-        let rest = &args_str[pos..];
-        match memchr::memchr(b' ', rest.as_bytes()) {
-            Some(i) => {
-                // Three tokens: subject reply-to size
-                let reply_to = &rest[..i];
-                let size_str = rest[i + 1..].trim_start();
-                match size_str.parse::<usize>() {
-                    Ok(size) => Some(Ok((subject, Some(reply_to), size))),
-                    Err(_) => Some(Err(ServerError::InvalidArgument {
-                        command: "PUB".to_string(),
-                        argument: format!("Invalid size: {}", size_str),
-                    })),
-                }
-            }
-            None => {
-                // Two tokens: subject size
-                match rest.parse::<usize>() {
-                    Ok(size) => Some(Ok((subject, None, size))),
-                    Err(_) => Some(Err(ServerError::InvalidArgument {
-                        command: "PUB".to_string(),
-                        argument: format!("Invalid size: {}", rest),
-                    })),
-                }
-            }
-        }
+        Some(
+            std::str::from_utf8(&line[4..])
+                .map_err(|_| ServerError::InvalidProtocol("Invalid UTF-8 PUB arguments".into()))
+                .and_then(protocol::parse_pub_args),
+        )
     }
 
     async fn fill_buffer(&mut self) -> ServerResult<()> {
@@ -354,149 +302,80 @@ impl<H: NatsServerHandler> ClientConnectionLogic<H> {
 
     /// Processes incoming commands from the client's reader half.
     async fn process_incoming(&mut self) -> ServerResult<()> {
-        let info_wire_string = self.server_info.to_wire_string()?;
-        let info_bytes = Bytes::from(info_wire_string);
-
-        if self
-            .sender_to_writer
-            .send(ServerCommand::Send(info_bytes))
+        let info = self.server_info.to_wire_string()?;
+        self.sender_to_writer
+            .send(ServerCommand::Send(Bytes::from(info)))
             .await
-            .is_err()
-        {
-            return Err(ServerError::ClientDisconnected);
-        }
-        debug!("[Client {}] Queued INFO for sending", self.id);
-
+            .map_err(|_| ServerError::ClientDisconnected)?;
         let mut processed = 0;
-
-        // Main command processing loop
         loop {
+            let line = self.read_line().await?;
+            let line = line.strip_suffix(b"\n").unwrap_or(&line);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let (command, args) = protocol::parse_command_line_bytes(line)?;
+            let args = std::str::from_utf8(args)
+                .map_err(|_| ServerError::InvalidProtocol("Invalid UTF-8 arguments".into()))?;
+            let result = if let Some(parsed) = Self::try_parse_pub_fast(line) {
+                let (subject, reply, size) = parsed?;
+                self.publish(subject, reply, None, size).await
+            } else {
+                self.handle_command_bytes(command, args).await
+            };
+            match result {
+                Ok(()) => {
+                    if self.connect_options.as_ref().is_some_and(|o| o.verbose)
+                        && !command.eq_ignore_ascii_case(b"PING")
+                        && !command.eq_ignore_ascii_case(b"PONG")
+                    {
+                        self.sender_to_writer
+                            .try_send(ServerCommand::Send(Bytes::from_static(b"+OK\r\n")))
+                            .map_err(|_| ServerError::ClientDisconnected)?;
+                    }
+                }
+                Err(ServerError::InvalidArgument { command, argument }) => {
+                    let _ = self.sender_to_writer.try_send(ServerCommand::SendImmediate(
+                        protocol::format_err(&format!("{command}: {argument}")),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
             processed += 1;
             if processed == 1024 {
                 tokio::task::yield_now().await;
                 processed = 0;
             }
-            let read_result = self.read_line().await;
-
-            match read_result {
-                Ok(line_buffer) => {
-                    // Trim trailing \r\n or \n
-                    let mut line_bytes = &line_buffer[..];
-                    if line_bytes.ends_with(b"\r\n") {
-                        line_bytes = &line_bytes[..line_bytes.len() - 2];
-                    } else if line_bytes.ends_with(b"\n") {
-                        line_bytes = &line_bytes[..line_bytes.len() - 1];
-                    }
-
-                    if line_bytes.is_empty() {
-                        continue;
-                    }
-
-                    // === Fast path: PUB command (most frequent in benchmarks) ===
-                    if let Some(pub_result) = Self::try_parse_pub_fast(line_bytes) {
-                        let handler_result = match pub_result {
-                            Ok((subject, reply_to, size)) => {
-                                let payload = self.read_pub_payload(size).await?;
-                                self.handler
-                                    .handle_pub(
-                                        self.id,
-                                        subject,
-                                        reply_to,
-                                        payload,
-                                        &self.sender_to_writer,
-                                    )
-                                    .await
-                            }
-                            Err(e) => Err(e),
-                        };
-
-                        if let Err(e) = handler_result {
-                            error!("[Client {}] Error handling PUB: {}", self.id, e);
-                            let err_msg = protocol::format_err(&e.to_string());
-                            if self
-                                .sender_to_writer
-                                .send(ServerCommand::SendImmediate(err_msg))
-                                .await
-                                .is_err()
-                            {
-                                return Err(ServerError::ClientDisconnected);
-                            }
-                        }
-                        continue;
-                    }
-
-                    // === Slow path: all other commands ===
-                    let parse_result = protocol::parse_command_line_bytes(line_bytes);
-
-                    match parse_result {
-                        Ok((command_bytes, args_bytes)) => {
-                            let handler_result =
-                                if protocol::command_matches(command_bytes, b"CONNECT") {
-                                    let args_str = std::str::from_utf8(args_bytes).map_err(|_| {
-                                        ServerError::InvalidProtocol(
-                                            "Invalid UTF-8 in command arguments".to_string(),
-                                        )
-                                    });
-
-                                    match args_str {
-                                        Ok(args_str) => {
-                                            self.handle_command_bytes(command_bytes, args_str).await
-                                        }
-                                        Err(e) => Err(e),
-                                    }
-                                } else {
-                                    if !args_bytes.is_ascii() {
-                                        Err(ServerError::InvalidProtocol(
-                                            "Non-ASCII command arguments".to_string(),
-                                        ))
-                                    } else {
-                                        let args_str =
-                                            unsafe { std::str::from_utf8_unchecked(args_bytes) };
-                                        self.handle_command_bytes(command_bytes, args_str).await
-                                    }
-                                };
-
-                            if let Err(e) = handler_result {
-                                let command_str = String::from_utf8_lossy(command_bytes);
-                                error!(
-                                    "[Client {}] Error handling command '{}': {}",
-                                    self.id, command_str, e
-                                );
-                                let err_msg = protocol::format_err(&e.to_string());
-                                if self
-                                    .sender_to_writer
-                                    .send(ServerCommand::SendImmediate(err_msg))
-                                    .await
-                                    .is_err()
-                                {
-                                    return Err(ServerError::ClientDisconnected);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let line_str = String::from_utf8_lossy(line_bytes);
-                            warn!(
-                                "[Client {}] Invalid protocol line '{}': {}",
-                                self.id, line_str, e
-                            );
-                            let err_msg = protocol::format_err("Unknown Protocol Operation");
-                            if self
-                                .sender_to_writer
-                                .send(ServerCommand::SendImmediate(err_msg))
-                                .await
-                                .is_err()
-                            {
-                                return Err(ServerError::ClientDisconnected);
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    error!("[Client {}] Error reading from stream: {}", self.id, e);
-                    return Err(e);
-                }
-            }
         }
+    }
+
+    async fn publish(
+        &mut self,
+        subject: &str,
+        reply: Option<&str>,
+        header_len: Option<usize>,
+        size: usize,
+    ) -> ServerResult<()> {
+        let body = self.read_pub_payload(size).await?;
+        let options = self.connect_options.as_ref();
+        if options.is_some_and(|o| o.pedantic)
+            && (!protocol::valid_publish_subject(subject)
+                || reply.is_some_and(|r| !protocol::valid_publish_subject(r)))
+        {
+            return Err(ServerError::InvalidArgument {
+                command: "PUB".into(),
+                argument: "Invalid Publish Subject".into(),
+            });
+        }
+        if let Some(n) = header_len {
+            protocol::validate_headers(&body[..n])?;
+        }
+        let payload = Publication {
+            body,
+            header_len,
+            no_responders: options.is_some_and(|o| o.no_responders == Some(true)),
+        };
+        self.handler
+            .handle_pub(self.id, subject, reply, payload, &self.sender_to_writer)
+            .await
     }
 
     /// Zero-allocation version of handle_command that works with byte slices
@@ -508,6 +387,19 @@ impl<H: NatsServerHandler> ClientConnectionLogic<H> {
         // Use case-insensitive byte comparison instead of string conversion
         if protocol::command_matches(command_bytes, b"CONNECT") {
             let options = protocol::parse_connect_args(args_str)?;
+            if self.connect_options.is_some() {
+                return Err(ServerError::InvalidProtocol("Duplicate CONNECT".into()));
+            }
+            if options.no_responders == Some(true) && options.headers != Some(true) {
+                return Err(ServerError::InvalidProtocol(
+                    "no responders requires headers".into(),
+                ));
+            }
+            if !matches!(options.protocol, None | Some(0) | Some(1)) {
+                return Err(ServerError::InvalidProtocol(
+                    "Unsupported protocol version".into(),
+                ));
+            }
             // Pass the sender clone to the handler
             self.handler
                 .handle_connect(self.id, &options, &self.sender_to_writer)
@@ -516,9 +408,10 @@ impl<H: NatsServerHandler> ClientConnectionLogic<H> {
         } else if protocol::command_matches(command_bytes, b"PUB") {
             // Fallback PUB path (fast path in process_incoming handles most PUBs)
             let (subject, reply_to, size) = protocol::parse_pub_args(args_str)?;
-            let payload = self.read_pub_payload(size).await?;
-            self.handler
-                .handle_pub(self.id, subject, reply_to, payload, &self.sender_to_writer)
+            self.publish(subject, reply_to, None, size).await?;
+        } else if protocol::command_matches(command_bytes, b"HPUB") {
+            let (subject, reply_to, header_len, size) = protocol::parse_hpub_args(args_str)?;
+            self.publish(subject, reply_to, Some(header_len), size)
                 .await?;
         } else if protocol::command_matches(command_bytes, b"SUB") {
             let (subject, queue_group, sid) = protocol::parse_sub_args(args_str)?;
@@ -705,6 +598,7 @@ mod tests {
                 let cmd = ServerCommand::SendMessage {
                     header_prefix: Bytes::from_static(b"MSG subject 123 "),
                     reply_to,
+                    header_len: None,
                     payload_len: size,
                     payload: Bytes::from(vec![b'x'; size]),
                 };
@@ -714,5 +608,20 @@ mod tests {
                 assert_eq!(expected, encoded.len());
             }
         }
+    }
+    #[test]
+    fn header_wire_budget_includes_both_lengths_and_prefix() {
+        let cmd = ServerCommand::SendMessage {
+            header_prefix: Bytes::from_static(b"MSG a 1 "),
+            reply_to: None,
+            header_len: Some(12),
+            payload_len: 13,
+            payload: Bytes::from_static(b"NATS/1.0\r\n\r\nx"),
+        };
+        let n = cmd.wire_len();
+        let mut encoded = Vec::new();
+        append_command_to_buf(&mut encoded, cmd);
+        assert_eq!(encoded, b"HMSG a 1 12 13\r\nNATS/1.0\r\n\r\nx\r\n");
+        assert_eq!(encoded.len(), n);
     }
 }

@@ -13,7 +13,10 @@ of 1 MiB, and control lines are limited to 4096 bytes.
 
 Wisp supports exact subjects, `*` and `>` subscriptions, queue groups, multiple
 subscriptions per connection, unsubscribe limits, reply subjects, and no-echo
-connections. Headers, JetStream, authentication, TLS, and clustering are not
+connections. Header-aware clients receive `HMSG`; legacy clients receive the
+payload without headers. Header negotiation also enables immediate 503 responses
+for requests with no responders. Verbose acknowledgements and pedantic publish
+subject validation are supported. Authentication, TLS, and clustering are not
 implemented; Wisp is not yet a full NATS Core replacement. JetStream and
 persistence are out of scope. Clustering is deferred until the single-server
 protocol, connection health, and security work is complete.
@@ -53,10 +56,11 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo build --release --locked
 python3 tests/protocol_integration.py
 python3 tests/slow_consumer_integration.py
+python3 tests/compatibility_integration.py
 ```
 
 The latest [NATS comparison and slow-consumer results](profiling/compare/slow-consumer-policy/REPORT.md)
-include the current backpressure policy. With one publisher and 1,000 separate
+record the backpressure implementation before subsequent protocol/security work. With one publisher and 1,000 separate
 subscriber connections, Wisp achieved a median 8.94 million deliveries/sec versus
 NATS's 2.04 million (4.39×), with all expected deliveries completed. These are
 three-run loopback measurements on one shared host; some smaller workloads

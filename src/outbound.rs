@@ -77,6 +77,7 @@ struct Inner {
     state: Mutex<State>,
     ready: Notify,
     closed: Notify,
+    drained: Notify,
     senders: AtomicUsize,
 }
 
@@ -93,6 +94,7 @@ impl Inner {
     fn announce_close(&self, reason: CloseReason, bytes: usize, messages: usize) {
         self.ready.notify_one();
         self.closed.notify_waiters();
+        self.drained.notify_waiters();
         if reason != CloseReason::Disconnected {
             let total = SLOW_CONSUMERS.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::warn!(
@@ -195,6 +197,18 @@ impl Sender {
         self.0.close(reason);
     }
 
+    pub async fn drained(&self) {
+        loop {
+            let notified = self.0.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.0.state.lock().unwrap().pending_messages == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub async fn closed(&self) {
         loop {
             let notified = self.0.closed.notified();
@@ -255,6 +269,9 @@ impl Receiver {
         if state.closed.is_none() {
             state.pending_bytes -= bytes;
             state.pending_messages -= messages;
+            if state.pending_messages == 0 {
+                self.0.drained.notify_waiters();
+            }
         }
     }
 
@@ -283,6 +300,7 @@ pub fn channel(client_id: u64, limits: Limits) -> (Sender, Receiver) {
         state: Mutex::new(State::default()),
         ready: Notify::new(),
         closed: Notify::new(),
+        drained: Notify::new(),
         senders: AtomicUsize::new(1),
     });
     (Sender(inner.clone()), Receiver(inner))

@@ -117,7 +117,7 @@ class ProtocolTests(unittest.TestCase):
         quiet.pub(self.subject)
         self.assertEqual(quiet.flush(), [])
         self.assertEqual(len(c.flush()), 1)
-        self.assertFalse(c.info['headers'])
+        self.assertTrue(c.info['headers'])
         self.assertEqual(c.info['port'], self.port)
 
     def test_queue_groups_and_overlapping_sids(self):

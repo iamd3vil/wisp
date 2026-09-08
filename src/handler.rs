@@ -1,4 +1,4 @@
-use crate::command::ServerCommand;
+use crate::command::{Publication, ServerCommand};
 use crate::dispatch_cache::DispatchCache;
 use crate::error::{ServerError, ServerResult};
 use crate::outbound::Sender;
@@ -29,7 +29,7 @@ pub trait NatsServerHandler: Send + Sync + 'static {
         client_id: u64,
         subject: &str,
         reply_to: Option<&str>,
-        payload: Bytes,
+        payload: Publication,
         sender: &Sender,
     ) -> impl Future<Output = ServerResult<()>> + Send;
 
@@ -79,6 +79,7 @@ struct Subscription {
     queue: Option<String>,
     sender: Sender,
     echo: Arc<AtomicBool>,
+    headers: Arc<AtomicBool>,
     active: AtomicBool,
     delivered: AtomicU64,
     limit: AtomicU64,
@@ -127,6 +128,7 @@ struct RoutingTable {
     subscriptions: AHashMap<u64, Arc<Subscription>>,
     by_client: AHashMap<u64, AHashMap<String, u64>>,
     echo: AHashMap<u64, Arc<AtomicBool>>,
+    headers: AHashMap<u64, Arc<AtomicBool>>,
 }
 
 impl RoutingTable {
@@ -140,6 +142,7 @@ impl RoutingTable {
             subscriptions: AHashMap::new(),
             by_client: AHashMap::new(),
             echo: AHashMap::new(),
+            headers: AHashMap::new(),
         }
     }
 
@@ -317,18 +320,27 @@ impl ClientHandler {
         dispatch: &SubscriberDispatch,
         publisher: u64,
         reply: &Option<Bytes>,
-        payload: &Bytes,
+        payload: &Publication,
         pressured: &mut bool,
     ) -> bool {
         let sub = &dispatch.subscription;
         let Some(last) = sub.reserve(publisher) else {
             return false;
         };
+        let header_len = payload
+            .header_len
+            .filter(|_| sub.headers.load(Ordering::Relaxed));
+        let body = if header_len.is_none() {
+            payload.body.slice(payload.header_len.unwrap_or(0)..)
+        } else {
+            payload.body.clone()
+        };
         let msg = ServerCommand::SendMessage {
             header_prefix: dispatch.header.clone(),
             reply_to: reply.clone(),
-            payload_len: payload.len(),
-            payload: payload.clone(),
+            header_len,
+            payload_len: body.len(),
+            payload: body,
         };
         // Over-limit admission closes the entire subscriber connection. No
         // publisher waits on queue space or on that subscriber's socket.
@@ -389,6 +401,11 @@ impl NatsServerHandler for ClientHandler {
             .entry(client_id)
             .or_insert_with(|| Arc::new(AtomicBool::new(true)))
             .store(options.echo, Ordering::Relaxed);
+        routing
+            .headers
+            .entry(client_id)
+            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .store(options.headers.unwrap_or(false), Ordering::Relaxed);
         Ok(())
     }
 
@@ -397,14 +414,16 @@ impl NatsServerHandler for ClientHandler {
         client_id: u64,
         subject: &str,
         reply_to: Option<&str>,
-        payload: Bytes,
+        payload: Publication,
         _sender: &Sender,
     ) -> ServerResult<()> {
         let plan = self.dispatches(subject);
         let reply = reply_to.map(|s| Bytes::copy_from_slice(s.as_bytes()));
         let mut pressured = false;
+        let mut delivered = false;
         for dispatch in &plan.broadcast {
-            self.deliver(dispatch, client_id, &reply, &payload, &mut pressured)
+            delivered |= self
+                .deliver(dispatch, client_id, &reply, &payload, &mut pressured)
                 .await;
         }
         for queue in &plan.queues {
@@ -421,8 +440,32 @@ impl NatsServerHandler for ClientHandler {
                     )
                     .await
                 {
+                    delivered = true;
                     break;
                 }
+            }
+        }
+        if !delivered
+            && payload.no_responders
+            && let Some(reply_to) = reply_to
+        {
+            let reply_plan = self.dispatches(reply_to);
+            if let Some(target) = reply_plan.broadcast.iter().find(|d| {
+                d.subscription.client_id == client_id
+                    && d.subscription.active.load(Ordering::Acquire)
+            }) {
+                let headers =
+                    Bytes::from(format!("NATS/1.0 503\r\nNats-Subject: {subject}\r\n\r\n"));
+                let _ = target
+                    .subscription
+                    .sender
+                    .try_send(ServerCommand::SendMessage {
+                        header_prefix: target.header.clone(),
+                        reply_to: None,
+                        header_len: Some(headers.len()),
+                        payload_len: headers.len(),
+                        payload: headers,
+                    });
             }
         }
         // All recipients receive admission before pausing. The allowance is
@@ -464,6 +507,11 @@ impl NatsServerHandler for ClientHandler {
             .entry(client_id)
             .or_insert_with(|| Arc::new(AtomicBool::new(true)))
             .clone();
+        let headers = routing
+            .headers
+            .entry(client_id)
+            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .clone();
         let sub = Arc::new(Subscription {
             id,
             client_id,
@@ -472,6 +520,7 @@ impl NatsServerHandler for ClientHandler {
             queue: queue_group.map(str::to_owned),
             sender: sender.clone(),
             echo,
+            headers,
             active: AtomicBool::new(true),
             delivered: AtomicU64::new(0),
             limit: AtomicU64::new(u64::MAX),
@@ -532,6 +581,7 @@ impl NatsServerHandler for ClientHandler {
             self.invalidate();
         }
         routing.echo.remove(&client_id);
+        routing.headers.remove(&client_id);
     }
 }
 
@@ -540,7 +590,7 @@ mod tests {
     use super::*;
 
     async fn publish(h: &ClientHandler, subject: &str, sender: &Sender) {
-        h.handle_pub(99, subject, None, Bytes::from_static(b"x"), sender)
+        h.handle_pub(99, subject, None, Bytes::from_static(b"x").into(), sender)
             .await
             .unwrap();
     }
@@ -655,7 +705,9 @@ mod tests {
         .await
         .unwrap();
         h.handle_sub(1, "a", None, "1", &tx).await.unwrap();
-        h.handle_pub(1, "a", None, Bytes::new(), &tx).await.unwrap();
+        h.handle_pub(1, "a", None, Bytes::new().into(), &tx)
+            .await
+            .unwrap();
         assert_eq!(drain(&mut rx).len(), 0);
         publish(&h, "a", &tx).await;
         assert_eq!(drain(&mut rx).len(), 1);

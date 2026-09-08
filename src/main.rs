@@ -45,7 +45,7 @@ async fn main() -> ServerResult<()> {
         go: "rustc".to_string(),     // Mimic Go client field name convention
         host: "0.0.0.0".to_string(), // Listen host
         port,
-        headers: false, // HPUB/HMSG are not implemented.
+        headers: true,
         max_payload: MAX_PAYLOAD,
         proto: 1,            // Protocol level 1
         auth_required: None, // No auth for now

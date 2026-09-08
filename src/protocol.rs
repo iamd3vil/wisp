@@ -340,3 +340,53 @@ pub fn format_err(message: &str) -> Bytes {
 
 //     buf.freeze()
 // }
+
+pub fn valid_publish_subject(subject: &str) -> bool {
+    !subject.is_empty()
+        && subject.split('.').all(|t| {
+            !t.is_empty()
+                && !t
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b == 0 || b == b'*' || b == b'>')
+        })
+}
+
+pub fn parse_hpub_args(args: &str) -> ServerResult<(&str, Option<&str>, usize, usize)> {
+    let mut tokens = args.split_ascii_whitespace();
+    let subject = tokens.next();
+    let a = tokens.next();
+    let b = tokens.next();
+    let c = tokens.next();
+    let extra = tokens.next();
+    let (subject, reply, header, total) = match (subject, a, b, c, extra) {
+        (Some(s), Some(h), Some(n), None, None) => (s, None, h, n),
+        (Some(s), Some(r), Some(h), Some(n), None) => (s, Some(r), h, n),
+        _ => {
+            return Err(ServerError::InvalidProtocol(
+                "Invalid HPUB arguments".into(),
+            ));
+        }
+    };
+    let parse = |s: &str| {
+        s.parse::<usize>()
+            .map_err(|_| ServerError::InvalidProtocol("Invalid HPUB size".into()))
+    };
+    let (header, total) = (parse(header)?, parse(total)?);
+    if header < 12 || header > total || reply.is_some_and(|r| !valid_publish_subject(r)) {
+        return Err(ServerError::InvalidProtocol(
+            "Invalid HPUB header length or reply".into(),
+        ));
+    }
+    Ok((subject, reply, header, total))
+}
+
+pub fn validate_headers(headers: &[u8]) -> ServerResult<()> {
+    if !(headers.starts_with(b"NATS/1.0\r\n") || headers.starts_with(b"NATS/1.0 "))
+        || !headers.ends_with(b"\r\n\r\n")
+    {
+        return Err(ServerError::InvalidProtocol(
+            "Invalid message headers".into(),
+        ));
+    }
+    Ok(())
+}
