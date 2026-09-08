@@ -74,7 +74,11 @@ pub trait NatsServerHandler: Send + Sync + 'static {
 
     /// Called when a client connection is closed (normally or due to error).
     fn disconnect(&self, client_id: u64);
-    fn flush_metrics(&self);
+    /// Hand any locally batched deliveries to their recipient and publish
+    /// counters. Called before the connection blocks on input, before any
+    /// non-publish command, and before output to the publisher itself, so
+    /// batching never reorders a publisher's own wire sequence.
+    fn flush(&self);
 }
 
 #[derive(Debug)]
@@ -227,6 +231,35 @@ impl StallBudget {
     }
 }
 
+/// Bound on deliveries held back per connection between flush points. Matches
+/// the writer's default batch so one admission fills one socket write.
+const BATCH_MESSAGES: usize = 1024;
+const BATCH_BYTES: usize = 64 * 1024;
+
+/// Deliveries to one recipient waiting for a flush point. Only subjects with a
+/// single plain subscriber batch: fan-out and queue groups admit directly, so a
+/// hot single-consumer queue costs one critical section per input chunk
+/// instead of one per message, without adding per-recipient bookkeeping.
+#[derive(Debug, Default)]
+struct PendingDeliveries {
+    recipient: Option<Arc<Subscription>>,
+    batch: crate::outbound::Batch,
+}
+
+impl PendingDeliveries {
+    /// Return the subscription to remove when the recipient rejected the batch.
+    fn flush(&mut self) -> Option<u64> {
+        let recipient = self.recipient.as_ref()?;
+        if self.batch.is_empty() {
+            return None;
+        }
+        if recipient.sender.try_send_batch(&mut self.batch).is_ok() {
+            return None;
+        }
+        self.recipient.take().map(|sub| sub.id)
+    }
+}
+
 #[derive(Debug)]
 pub struct ClientHandler {
     routing: Arc<RwLock<RoutingTable>>,
@@ -236,6 +269,7 @@ pub struct ClientHandler {
     // subjects avoid shared hash-table locks; changing subjects reuse storage.
     last_dispatch: Mutex<Option<LastDispatch>>,
     stall_budget: Mutex<StallBudget>,
+    pending: Mutex<PendingDeliveries>,
     cache_capacity: usize,
     resources: Arc<Resources>,
 }
@@ -248,6 +282,7 @@ impl Clone for ClientHandler {
             cache: self.cache.clone(),
             last_dispatch: Mutex::new(None),
             stall_budget: Mutex::new(StallBudget::default()),
+            pending: Mutex::new(PendingDeliveries::default()),
             resources: self.resources.clone(),
             cache_capacity: self.cache_capacity,
         }
@@ -270,6 +305,7 @@ impl ClientHandler {
             cache: Arc::new(DispatchCache::new(capacity)),
             last_dispatch: Mutex::new(None),
             stall_budget: Mutex::new(StallBudget::default()),
+            pending: Mutex::new(PendingDeliveries::default()),
             resources,
             cache_capacity: capacity,
         }
@@ -362,12 +398,13 @@ impl ClientHandler {
         }
     }
 
-    async fn deliver(
+    fn deliver(
         &self,
         dispatch: &SubscriberDispatch,
         publisher: u64,
         reply: &Option<Bytes>,
         payload: &Publication,
+        batch: bool,
     ) -> bool {
         let sub = &dispatch.subscription;
         let Some(last) = sub.reserve(publisher) else {
@@ -390,11 +427,43 @@ impl ClientHandler {
         };
         // Over-limit admission closes the entire subscriber connection. No
         // admission waits on queue space; bounded pressure waits happen beforehand.
-        let sent = sub.sender.try_send_with_pressure(msg).is_ok();
+        let sent = if batch {
+            self.enqueue(sub, msg)
+        } else {
+            sub.sender.try_send_with_pressure(msg).is_ok()
+        };
         if last || !sent {
             self.remove(sub.id);
         }
         sent
+    }
+
+    /// Hold a delivery in this connection's batch; switching recipients or
+    /// reaching the batch bound admits the held commands first.
+    fn enqueue(&self, sub: &Arc<Subscription>, msg: ServerCommand) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        if !pending
+            .recipient
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, sub))
+        {
+            if let Some(id) = pending.flush() {
+                self.remove(id);
+            }
+            pending.recipient = Some(sub.clone());
+        }
+        pending.batch.push(msg);
+        if pending.batch.len() < BATCH_MESSAGES && pending.batch.bytes() < BATCH_BYTES {
+            return true;
+        }
+        pending.flush().is_none()
+    }
+
+    fn flush_deliveries(&self) {
+        let id = self.pending.lock().unwrap().flush();
+        if let Some(id) = id {
+            self.remove(id);
+        }
     }
 }
 
@@ -501,22 +570,25 @@ impl NatsServerHandler for ClientHandler {
         }
         let reply = reply_to.map(|s| Bytes::copy_from_slice(s.as_bytes()));
         let mut delivered = 0u64;
+        let batch = plan.broadcast.len() == 1 && plan.queues.is_empty();
+        if !batch && (!plan.broadcast.is_empty() || !plan.queues.is_empty()) {
+            // Direct admissions must not overtake this publisher's held deliveries.
+            self.flush_deliveries();
+        }
         for dispatch in &plan.broadcast {
-            delivered += u64::from(self.deliver(dispatch, client_id, &reply, &payload).await);
+            delivered += u64::from(self.deliver(dispatch, client_id, &reply, &payload, batch));
         }
         for queue in &plan.queues {
             let start = queue.next.fetch_add(1, Ordering::Relaxed) % queue.members.len();
             // Skip unsubscribed/closed/no-echo members, delivering once per group.
             for offset in 0..queue.members.len() {
-                if self
-                    .deliver(
-                        &queue.members[(start + offset) % queue.members.len()],
-                        client_id,
-                        &reply,
-                        &payload,
-                    )
-                    .await
-                {
+                if self.deliver(
+                    &queue.members[(start + offset) % queue.members.len()],
+                    client_id,
+                    &reply,
+                    &payload,
+                    false,
+                ) {
                     delivered += 1;
                     break;
                 }
@@ -670,14 +742,15 @@ impl NatsServerHandler for ClientHandler {
     }
 
     async fn handle_ping(&self, _client_id: u64, _sender: &Sender) -> ServerResult<()> {
-        self.flush_metrics();
+        self.flush();
         Ok(())
     }
     async fn handle_pong(&self, _client_id: u64, _sender: &Sender) -> ServerResult<()> {
         Ok(())
     }
 
-    fn flush_metrics(&self) {
+    fn flush(&self) {
+        self.flush_deliveries();
         self.stall_budget
             .lock()
             .unwrap()
@@ -685,7 +758,8 @@ impl NatsServerHandler for ClientHandler {
     }
 
     fn disconnect(&self, client_id: u64) {
-        self.flush_metrics();
+        self.flush();
+        self.pending.lock().unwrap().recipient = None;
         let mut routing = self.routing.write().unwrap();
         if let Some(sids) = routing.by_client.remove(&client_id) {
             for id in sids.into_values() {
@@ -707,6 +781,7 @@ mod tests {
         h.handle_pub(99, subject, None, Bytes::from_static(b"x").into(), sender)
             .await
             .unwrap();
+        h.flush();
     }
 
     fn drain(rx: &mut crate::outbound::Receiver) -> Vec<Bytes> {
@@ -715,6 +790,79 @@ mod tests {
             headers.push(header_prefix);
         }
         headers
+    }
+
+    #[tokio::test]
+    async fn single_recipient_deliveries_batch_until_a_flush_point_in_order() {
+        let h = ClientHandler::new();
+        let (x, mut xr) = crate::outbound::test_channel(4096);
+        let (y, mut yr) = crate::outbound::test_channel(32);
+        h.handle_sub(1, "a", None, "1", &x).await.unwrap();
+        h.handle_sub(2, "b", None, "1", &y).await.unwrap();
+        h.handle_sub(2, "both", None, "2", &y).await.unwrap();
+        h.handle_sub(1, "both", None, "3", &x).await.unwrap();
+        let (h, x) = (&h, &x);
+        let raw = |subject: &'static str| async move {
+            h.handle_pub(99, subject, None, Bytes::from_static(b"x").into(), x)
+                .await
+                .unwrap();
+        };
+        raw("a").await;
+        assert!(drain(&mut xr).is_empty()); // Held until a flush point.
+        raw("b").await; // Switching recipients admits the held delivery first.
+        assert_eq!(drain(&mut xr), [Bytes::from_static(b"MSG a 1 ")]);
+        assert!(drain(&mut yr).is_empty());
+        raw("both").await; // Fan-out admits directly, after held deliveries.
+        assert_eq!(
+            drain(&mut yr),
+            [
+                Bytes::from_static(b"MSG b 1 "),
+                Bytes::from_static(b"MSG both 2 ")
+            ]
+        );
+        assert_eq!(drain(&mut xr), [Bytes::from_static(b"MSG both 3 ")]);
+        for _ in 0..BATCH_MESSAGES {
+            raw("a").await;
+        }
+        assert_eq!(drain(&mut xr).len(), BATCH_MESSAGES); // Bound flushes by itself.
+        raw("a").await;
+        assert!(drain(&mut xr).is_empty());
+        h.flush();
+        assert_eq!(drain(&mut xr).len(), 1);
+        raw("a").await;
+        h.disconnect(99); // A departing publisher still delivers what it sent.
+        assert_eq!(drain(&mut xr).len(), 1);
+        assert!(h.pending.lock().unwrap().recipient.is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_batch_closes_recipient_and_removes_its_subscription() {
+        let h = ClientHandler::new();
+        let (x, _xr) = crate::outbound::instrumented_channel(
+            1,
+            crate::outbound::Limits {
+                max_messages: 2,
+                ..Default::default()
+            },
+            h.resources.pending.clone(),
+            h.resources.metrics.clone(),
+        );
+        let (publisher, _publisher_rx) = crate::outbound::test_channel(32);
+        h.handle_sub(1, "a", None, "1", &x).await.unwrap();
+        for _ in 0..3 {
+            h.handle_pub(99, "a", None, Bytes::from_static(b"x").into(), &publisher)
+                .await
+                .unwrap();
+        }
+        assert!(!h.routing.read().unwrap().subscriptions.is_empty());
+        h.flush();
+        assert!(h.routing.read().unwrap().subscriptions.is_empty());
+        assert_eq!(
+            x.try_send(ServerCommand::Send(Bytes::from_static(b"x"))),
+            Err(crate::outbound::CloseReason::PendingMessages)
+        );
+        assert_eq!(h.resources.metrics.slow[1].load(Ordering::Relaxed), 1);
+        publish(&h, "a", &publisher).await; // No recipients remain; still fine.
     }
 
     #[tokio::test]

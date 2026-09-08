@@ -28,6 +28,13 @@ is reserved before acquiring a recipient's queue lock; rejected admissions refun
 the reservation. The writer swaps queued work into a private buffer in constant
 time and assembles batches after releasing the lock. Private queued commands still
 count toward every pending limit, and older work is written before newly queued work.
+A publisher whose subject has exactly one plain subscriber holds its deliveries
+locally and admits them together: at most 1024 commands or 64 KiB, before the
+connection blocks on input, before any non-publish command, and before output to
+the publisher itself. Fan-out and queue-group deliveries admit directly, after any
+held deliveries, so each publisher's wire order is preserved. Held deliveries are
+not yet counted against the recipient's pending limits; one batch admission checks
+the whole batch against the caps and closes the recipient if it does not fit.
 At exhaustion, admission closes the receiving connection that cannot reserve space;
 it does not search for the largest slow consumer. This can affect a healthy peer
 when other connections exhaust the server budget. Input capacity is reserved before

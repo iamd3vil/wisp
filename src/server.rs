@@ -512,7 +512,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
     }
 
     async fn fill_buffer(&mut self) -> ServerResult<()> {
-        self.handler.flush_metrics();
+        self.handler.flush();
         // Reserve a chunk rather than promoting every individual payload into
         // its own allocation. read_buf initializes only bytes read from TCP.
         self.read_buffer.reserve(64 * 1024);
@@ -597,6 +597,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                         && !command.eq_ignore_ascii_case(b"PING")
                         && !command.eq_ignore_ascii_case(b"PONG")
                     {
+                        self.handler.flush();
                         self.sender_to_writer
                             .try_send(ServerCommand::Send(Bytes::from_static(b"+OK\r\n")))
                             .map_err(|_| ServerError::ClientDisconnected)?;
@@ -609,6 +610,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                             .permission_errors
                             .fetch_add(1, Ordering::Relaxed);
                     }
+                    self.handler.flush();
                     let _ = self.sender_to_writer.try_send(ServerCommand::SendImmediate(
                         protocol::format_err(&argument),
                     ));
@@ -617,7 +619,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
             }
             processed += 1;
             if processed == 1024 {
-                self.handler.flush_metrics();
+                self.handler.flush();
                 tokio::task::yield_now().await;
                 processed = 0;
             }
@@ -644,7 +646,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
             ServerError::InvalidProtocol("Server Input Buffer Limit Exceeded".into())
         })?;
         if self.read_buffer.len() < size + 2 {
-            self.handler.flush_metrics();
+            self.handler.flush();
         }
         let body = Self::read_pub_payload(&mut self.reader, &mut self.read_buffer, size).await?;
         if self
@@ -686,6 +688,10 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
         command_bytes: &[u8],
         args_str: &str,
     ) -> ServerResult<()> {
+        // Only publications batch; anything else observes every earlier delivery.
+        if !protocol::command_matches(command_bytes, b"HPUB") {
+            self.handler.flush();
+        }
         // Use case-insensitive byte comparison instead of string conversion
         if protocol::command_matches(command_bytes, b"CONNECT") {
             let options = protocol::parse_connect_args(args_str)?;

@@ -42,6 +42,36 @@ struct Queued {
     bytes: usize,
 }
 
+/// Commands a producer has accepted locally but not yet handed to a recipient.
+/// One admission then moves the whole batch, so many publications share a
+/// single reservation, critical section, and writer wake-up.
+#[derive(Debug, Default)]
+pub struct Batch {
+    queue: VecDeque<Queued>,
+    bytes: usize,
+}
+
+impl Batch {
+    pub fn push(&mut self, command: ServerCommand) {
+        let bytes = command.wire_len();
+        self.bytes += bytes;
+        self.queue.push_back(Queued { command, bytes });
+    }
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    fn clear(&mut self) {
+        self.queue.clear();
+        self.bytes = 0;
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     queue: VecDeque<Queued>,
@@ -169,6 +199,37 @@ impl Sender {
     /// Return whether admission reached the soft high-water mark.
     pub fn try_send_with_pressure(&self, command: ServerCommand) -> Result<bool, CloseReason> {
         let bytes = command.wire_len();
+        self.admit(bytes, 1, |queue| queue.push_back(Queued { command, bytes }))
+    }
+
+    /// Admit every command in `batch` in FIFO order with one reservation and one
+    /// critical section. Admission is all or nothing: a batch that would exceed
+    /// a cap closes the connection exactly as its first over-limit command would.
+    /// The batch is always left empty.
+    pub fn try_send_batch(&self, batch: &mut Batch) -> Result<bool, CloseReason> {
+        if batch.queue.is_empty() {
+            return Ok(self.is_pressured());
+        }
+        let result = self.admit(batch.bytes, batch.queue.len(), |queue| {
+            // Hand over the storage in constant time, unless the shared queue
+            // grew large under pressure: producers must not each retain a
+            // backlog-sized allocation after the backlog drains.
+            if queue.is_empty() && queue.capacity() <= 2 * batch.queue.capacity() {
+                std::mem::swap(queue, &mut batch.queue);
+            } else {
+                queue.append(&mut batch.queue);
+            }
+        });
+        batch.clear();
+        result
+    }
+
+    fn admit(
+        &self,
+        bytes: usize,
+        messages: usize,
+        enqueue: impl FnOnce(&mut VecDeque<Queued>),
+    ) -> Result<bool, CloseReason> {
         // Reserve shared capacity before taking the recipient lock. The lease
         // refunds every rejected/closed admission; accepted State owns it below.
         let reservation = self.0.budget.borrow_lease(bytes);
@@ -178,7 +239,13 @@ impl Sender {
         }
         let reason = if bytes > self.0.limits.max_bytes.saturating_sub(state.pending_bytes) {
             Some(CloseReason::PendingBytes)
-        } else if state.pending_messages >= self.0.limits.max_messages {
+        } else if messages
+            > self
+                .0
+                .limits
+                .max_messages
+                .saturating_sub(state.pending_messages)
+        {
             Some(CloseReason::PendingMessages)
         } else if reservation.is_none() {
             Some(CloseReason::GlobalPendingBytes)
@@ -197,8 +264,8 @@ impl Sender {
         }
         let wake = state.queue.is_empty();
         state.pending_bytes += bytes;
-        state.pending_messages += 1;
-        state.queue.push_back(Queued { command, bytes });
+        state.pending_messages += messages;
+        enqueue(&mut state.queue);
         // Transfer the reservation to State until complete_batch or close.
         std::mem::forget(reservation.unwrap());
         let pressured = state.pressured(self.0.limits);
@@ -467,6 +534,64 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), tx.pressure_relieved())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_admission_is_fifo_and_all_or_nothing() {
+        let budget = Budget::new(64);
+        let (tx, mut rx) = shared_channel(
+            1,
+            Limits {
+                max_messages: 4,
+                ..Limits::default()
+            },
+            budget.clone(),
+        );
+        let text = |t: &'static [u8]| ServerCommand::Send(Bytes::from_static(t));
+        let mut batch = Batch::default();
+        assert_eq!(tx.try_send_batch(&mut batch), Ok(false));
+        tx.try_send(text(b"a")).unwrap();
+        batch.push(text(b"b"));
+        batch.push(text(b"c"));
+        assert_eq!((batch.len(), batch.bytes()), (2, 2));
+        // Appending behind queued work keeps the publisher's order and reports
+        // the resulting pressure (three of four is the high-water mark).
+        assert_eq!(tx.try_send_batch(&mut batch), Ok(true));
+        assert!(batch.is_empty());
+        let mut out = Vec::new();
+        assert_eq!(rx.recv_batch(&mut out, 64).await, Some(3));
+        let order: Vec<&[u8]> = out
+            .iter()
+            .map(|c| match c {
+                ServerCommand::Send(b) => b.as_ref(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(order, [b"a", b"b", b"c"]);
+        rx.complete_batch(3, 3);
+        out.clear();
+        // An empty shared queue takes the batch storage in constant time.
+        for t in [b"d", b"e", b"f"] {
+            batch.push(text(t));
+        }
+        assert_eq!(tx.try_send_batch(&mut batch), Ok(true));
+        assert_eq!(budget.used.load(Ordering::Relaxed), 3);
+        // A batch exceeding the remaining cap is rejected whole and closes.
+        batch.push(text(b"g"));
+        batch.push(text(b"h"));
+        assert_eq!(
+            tx.try_send_batch(&mut batch),
+            Err(CloseReason::PendingMessages)
+        );
+        assert!(batch.is_empty());
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+        assert_eq!(rx.recv_batch(&mut out, 64).await, None);
+        batch.push(text(b"i"));
+        assert_eq!(
+            tx.try_send_batch(&mut batch),
+            Err(CloseReason::PendingMessages)
+        );
+        assert!(batch.is_empty());
     }
 
     #[tokio::test]
