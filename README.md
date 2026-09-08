@@ -1,16 +1,22 @@
 # Wisp
 
 An experimental Rust pub/sub server using the NATS Core wire protocol.
+Build with a Rust toolchain that supports the 2024 edition.
 
 ```bash
 cargo run --release
 # Connect with a NATS client at nats://127.0.0.1:4222
 ```
 
+The server listens on `0.0.0.0:4222` by default. Messages have a maximum payload
+of 1 MiB, and control lines are limited to 4096 bytes.
+
 Wisp supports exact subjects, `*` and `>` subscriptions, queue groups, multiple
 subscriptions per connection, unsubscribe limits, reply subjects, and no-echo
 connections. Headers, JetStream, authentication, TLS, and clustering are not
-implemented; Wisp is not yet a full NATS replacement.
+implemented; Wisp is not yet a full NATS Core replacement. JetStream and
+persistence are out of scope. Clustering is deferred until the single-server
+protocol, connection health, and security work is complete.
 
 Configuration:
 
@@ -41,6 +47,7 @@ counter. See the [policy and validation report](profiling/compare/slow-consumer-
 Validation:
 
 ```bash
+cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --release --locked
@@ -48,5 +55,16 @@ python3 tests/protocol_integration.py
 python3 tests/slow_consumer_integration.py
 ```
 
-See the [NATS comparison harness](profiling/bench/README.md) and
-[optimization results](profiling/compare/improvements/REPORT.md).
+The latest [NATS comparison and slow-consumer results](profiling/compare/slow-consumer-policy/REPORT.md)
+include the current backpressure policy. With one publisher and 1,000 separate
+subscriber connections, Wisp achieved a median 8.94 million deliveries/sec versus
+NATS's 2.04 million (4.39×), with all expected deliveries completed. These are
+three-run loopback measurements on one shared host; some smaller workloads
+regressed relative to the previous Wisp implementation.
+
+See the [benchmark harness and reproduction instructions](profiling/bench/README.md)
+and the earlier [optimization report](profiling/compare/improvements/REPORT.md)
+for methodology and historical measurements. The harness, reports, and supporting
+JSON results are versioned; raw profiler captures, generated server logs and
+binaries, and intermediate runs are ignored. Use `profiling/local/` for new
+benchmark experiments.
