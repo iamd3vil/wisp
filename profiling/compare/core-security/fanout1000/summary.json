@@ -1,0 +1,22 @@
+[
+  {
+    "case": "fanout1000",
+    "server": "wisp",
+    "runs": 3,
+    "delivery_mps": 9330676.046369817,
+    "input_mps": 9330.676046369817,
+    "seconds": 10.71733704,
+    "server_cpu_seconds": 83.47,
+    "server_peak_rss_kib": 79192
+  },
+  {
+    "case": "fanout1000",
+    "server": "nats",
+    "runs": 3,
+    "delivery_mps": 2396835.432388668,
+    "input_mps": 2396.835432388668,
+    "seconds": 41.721679615,
+    "server_cpu_seconds": 320.96,
+    "server_peak_rss_kib": 96844
+  }
+]

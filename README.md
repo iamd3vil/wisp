@@ -79,12 +79,14 @@ python3 tests/tls_integration.py  # requires openssl
 python3 tests/nats_client_integration.py  # requires Go
 ```
 
-The latest [NATS comparison and slow-consumer results](profiling/compare/slow-consumer-policy/REPORT.md)
-record the backpressure implementation before subsequent protocol/security work. With one publisher and 1,000 separate
-subscriber connections, Wisp achieved a median 8.94 million deliveries/sec versus
-NATS's 2.04 million (4.39×), with all expected deliveries completed. These are
-three-run loopback measurements on one shared host; some smaller workloads
-regressed relative to the previous Wisp implementation.
+The latest [Core/security regression results](profiling/compare/core-security/REPORT.md)
+cover the protocol, heartbeat, and static-security additions. With one publisher
+and 1,000 separate subscriber connections, Wisp achieved a median 9.33 million
+deliveries/sec versus NATS's 2.40 million (3.89×), with all expected deliveries
+completed. These are three-run plaintext loopback measurements on one shared
+host, not TLS/auth-enabled capacity measurements. Some smaller workloads regressed
+relative to the previous Wisp implementation. The report records the measured
+commits and subsequent error-reporting correction.
 
 See the [benchmark harness and reproduction instructions](profiling/bench/README.md)
 and the earlier [optimization report](profiling/compare/improvements/REPORT.md)
