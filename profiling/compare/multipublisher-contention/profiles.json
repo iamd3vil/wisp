@@ -1,0 +1,50 @@
+{
+  "930749b": {
+    "run": {
+      "returncode": 0,
+      "stdout": "{\"delivery_mps\":6437331.4908855185,\"errors\":0,\"input_mps\":6437331.4908855185,\"mode\":\"throughput\",\"msgs\":30000000,\"pub_flush_seconds\":4.660276853,\"pubs\":8,\"seconds\":4.660316164,\"size\":64,\"subs\":1,\"topics\":1}\n",
+      "stderr": ""
+    },
+    "top_symbols": [
+      "16.18%  [k] native_queued_spin_lock_slowpath                                                                                                                                                                                           -      -",
+      "15.33%  [.] <std::sys::sync::mutex::futex::Mutex>::lock_contended                                                                                                                                                                      -      -",
+      "7.94%  [.] <wisp::outbound::Sender>::try_send_with_pressure                                                                                                                                                                           -      -",
+      "3.68%  [.] <wisp::server::ClientConnectionLogic<wisp::handler::ClientHandler>>::publish::{closure#0}                                                                                                                                  -      -",
+      "3.19%  [.] <wisp::server::ClientConnectionLogic<wisp::handler::ClientHandler>>::process_incoming::{closure#0}                                                                                                                         -      -",
+      "2.86%  [.] <wisp::server::NatsServer<wisp::handler::ClientHandler>>::run::{closure#0}::{closure#0}::{closure#1}                                                                                                                       -      -",
+      "2.71%  [.] <wisp::handler::ClientHandler>::deliver::{closure#0}                                                                                                                                                                       -      -",
+      "2.17%  [.] core::str::converts::from_utf8                                                                                                                                                                                             -      -",
+      "2.04%  [.] wisp::protocol::parse_pub_args                                                                                                                                                                                             -      -",
+      "2.03%  [k] entry_SYSCALL_64                                                                                                                                                                                                           -      -",
+      "1.64%  [.] <core::str::iter::Split<char> as core::iter::traits::iterator::Iterator>::next                                                                                                                                             -      -",
+      "1.58%  [.] syscall                                                                                                                                                                                                                    -      -",
+      "1.41%  [.] <wisp::handler::ClientHandler>::dispatches                                                                                                                                                                                 -      -",
+      "1.35%  [k] do_syscall_64                                                                                                                                                                                                              -      -",
+      "1.31%  [.] <bytes::bytes_mut::BytesMut>::split_to                                                                                                                                                                                     -      -"
+    ]
+  },
+  "optimized": {
+    "run": {
+      "returncode": 0,
+      "stdout": "{\"delivery_mps\":5740277.7125424445,\"errors\":0,\"input_mps\":5740277.7125424445,\"mode\":\"throughput\",\"msgs\":30000000,\"pub_flush_seconds\":5.226177891,\"pubs\":8,\"seconds\":5.226227981,\"size\":64,\"subs\":1,\"topics\":1}\n",
+      "stderr": ""
+    },
+    "top_symbols": [
+      "15.58%  [k] native_queued_spin_lock_slowpath                                                                                                                                                                                           -      -",
+      "13.51%  [.] <std::sys::sync::mutex::futex::Mutex>::lock_contended                                                                                                                                                                      -      -",
+      "7.39%  [.] <wisp::outbound::Sender>::try_send_with_pressure                                                                                                                                                                           -      -",
+      "6.38%  [.] <wisp::server::ClientConnectionLogic<wisp::handler::ClientHandler>>::publish::{closure#0}                                                                                                                                  -      -",
+      "2.89%  [.] <wisp::server::ClientConnectionLogic<wisp::handler::ClientHandler>>::process_incoming::{closure#0}                                                                                                                         -      -",
+      "2.62%  [.] <wisp::server::NatsServer<wisp::handler::ClientHandler>>::run::{closure#0}::{closure#0}::{closure#1}                                                                                                                       -      -",
+      "2.32%  [.] <wisp::handler::ClientHandler>::deliver::{closure#0}                                                                                                                                                                       -      -",
+      "1.99%  [.] wisp::protocol::parse_pub_args                                                                                                                                                                                             -      -",
+      "1.89%  [k] entry_SYSCALL_64                                                                                                                                                                                                           -      -",
+      "1.70%  [.] core::str::converts::from_utf8                                                                                                                                                                                             -      -",
+      "1.68%  [.] wisp::protocol::parse_command_line_bytes                                                                                                                                                                                   -      -",
+      "1.63%  [.] syscall                                                                                                                                                                                                                    -      -",
+      "1.56%  [.] <core::str::iter::Split<char> as core::iter::traits::iterator::Iterator>::next                                                                                                                                             -      -",
+      "1.47%  [k] _raw_spin_lock                                                                                                                                                                                                             -      -",
+      "1.35%  [k] do_syscall_64                                                                                                                                                                                                              -      -"
+    ]
+  }
+}

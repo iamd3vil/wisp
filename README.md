@@ -95,7 +95,7 @@ python3 tests/operations_integration.py
 python3 tests/multipublisher_integration.py
 ```
 
-The latest [publish-path profiling report](profiling/compare/path-regression/REPORT.md)
+The earlier [publish-path profiling report](profiling/compare/path-regression/REPORT.md)
 isolates the overhead added by resource budgets and metrics. Borrowed reservations
 and batched traffic counters improve 64-byte single-subscriber throughput by 10.3%
 versus the operations build, while remaining 7.0% below the pre-feature baseline.
@@ -106,6 +106,13 @@ failure from an extended multi-publisher stress run. These are plaintext measure
 on one shared host; they do not establish TLS/auth-enabled capacity or universal
 NATS superiority. The earlier [operations comparison](profiling/compare/operations/REPORT.md)
 contains the most recent 1,000-subscriber NATS measurement.
+
+The [multi-publisher contention investigation](profiling/compare/multipublisher-contention/REPORT.md)
+adds shorter output-queue critical sections and recovery-aware pressure waits.
+Successful multi-publisher runs improve, but default-worker extended stress still
+hits the command cap. A one-worker diagnostic completed five 100-million-message
+runs with far less CPU; the default remains unchanged because that setting is not
+validated across workloads. The report includes failed runs and current comparisons.
 
 See the [benchmark harness and reproduction instructions](profiling/bench/README.md)
 and the earlier [optimization report](profiling/compare/improvements/REPORT.md)
