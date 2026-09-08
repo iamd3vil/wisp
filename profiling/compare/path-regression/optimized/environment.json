@@ -1,0 +1,24 @@
+{
+  "versions": {
+    "baseline": {
+      "path": "/tmp/wisp-path-build/wisp-930749b",
+      "sha256": "a7e619a8508084d876f7adea143eff8bf7a52c404685b5135f54ece43c11e422"
+    },
+    "operations": {
+      "path": "/tmp/wisp-path-build/wisp-26d0376",
+      "sha256": "19a8d98c8bc043164d2d0777af310b12ef6d1699f276169b7e1f95a9f4d3c473"
+    },
+    "optimized": {
+      "path": "/tmp/wisp-path-build/wisp-optimized",
+      "sha256": "3f1b1f884642495e3ab819be8812cd181427a97a062e2e67ca5488ca7628319b"
+    }
+  },
+  "bench_sha256": "bc492e44fff0634f76545ddf5a24f505e6a55be3cf40c1d783aa25a1bb4fa3b7",
+  "server_cpus": "0-3,8-11",
+  "client_cpus": "4-7,12-15",
+  "msgs": 20000000,
+  "subs": 1,
+  "size": 64,
+  "repeats": 5,
+  "machine": "Linux hercules 6.17.0-23-generic #23~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Tue Apr 14 16:11:48 UTC 2 x86_64 x86_64 x86_64 GNU/Linux"
+}

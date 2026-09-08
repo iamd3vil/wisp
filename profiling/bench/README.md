@@ -56,3 +56,22 @@ Run `python3 tests/nats_client_integration.py` from the repository root to test
 header round trips and typed authorization, permission, and no-responder errors
 with the pinned Go client. The test starts its own authenticated Wisp server and
 checks that permission errors leave the connection usable.
+
+## Isolating changes between Wisp versions
+
+Build revisions into separate target directories and preserve each executable.
+`compare_versions.py` compares prebuilt binaries without compiling during timing;
+it records executable hashes, parameters, actual run order, CPU time, RSS and
+failures. It runs forward/reversed pairs and rotates the starting version between
+pairs. The default is five runs/version with 20 million 64-byte publications.
+It clears Wisp/Tokio environment overrides so each binary uses its own defaults.
+
+```bash
+WISP_VERSIONS='{"before":"/tmp/wisp-before","after":"/tmp/wisp-after"}' BENCH_OUT=profiling/local/version-pair python3 profiling/bench/compare_versions.py
+```
+
+Use `MESSAGES`, `PAYLOAD_SIZE`, `PUBLISHERS`, `SUBSCRIBERS`, and `REPEATS` to select
+the workload. CPU and benchmark-binary overrides match the NATS runner. Both scripts
+require an unused port 4222. Failed runs invalidate that run's throughput; retain
+and report them alongside successful samples. The [publish-path report](../compare/path-regression/REPORT.md)
+contains commit attribution, sampled CPU profiles and a paired optimization check.

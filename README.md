@@ -91,14 +91,17 @@ python3 tests/monitoring_integration.py
 python3 tests/operations_integration.py
 ```
 
-The latest [operations regression results](profiling/compare/operations/REPORT.md)
-cover resource limits, Prometheus metrics, reloads, and graceful shutdown. With
-one publisher and 1,000 subscriber connections, Wisp achieved a median 9.21 million
-deliveries/sec versus NATS's 2.49 million (3.70×), with all expected deliveries
-completed. The 64-byte single-subscriber case was about 3.2% slower than NATS.
-These are three-run plaintext loopback measurements on one shared host, with the
-monitoring listener disabled; they do not measure scrape overhead or TLS/auth-enabled
-capacity. The report records measured commits, methodology, and remaining gaps.
+The latest [publish-path profiling report](profiling/compare/path-regression/REPORT.md)
+isolates the overhead added by resource budgets and metrics. Borrowed reservations
+and batched traffic counters improve 64-byte single-subscriber throughput by 10.3%
+versus the operations build, while remaining 7.0% below the pre-feature baseline.
+A paired 1,000-subscriber comparison improves by 5.9%, with all expected deliveries.
+In fresh NATS runs, Wisp is 7.2% ahead for one publisher with 64-byte messages, but
+5.8% behind with eight publishers. The report also retains an intermittent queue-cap
+failure from an extended multi-publisher stress run. These are plaintext measurements
+on one shared host; they do not establish TLS/auth-enabled capacity or universal
+NATS superiority. The earlier [operations comparison](profiling/compare/operations/REPORT.md)
+contains the most recent 1,000-subscriber NATS measurement.
 
 See the [benchmark harness and reproduction instructions](profiling/bench/README.md)
 and the earlier [optimization report](profiling/compare/improvements/REPORT.md)

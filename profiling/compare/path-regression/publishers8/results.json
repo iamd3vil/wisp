@@ -1,0 +1,19 @@
+[
+  {
+    "delivery_mps": 5482643.110804879,
+    "errors": 0,
+    "input_mps": 5482643.110804879,
+    "mode": "throughput",
+    "msgs": 20000000,
+    "pub_flush_seconds": 3.647827555,
+    "pubs": 8,
+    "seconds": 3.647875595,
+    "size": 64,
+    "subs": 1,
+    "topics": 1,
+    "version": "operations",
+    "repeat": 0,
+    "server_cpu_seconds": 25.01,
+    "server_peak_rss_kib": 14996
+  }
+]

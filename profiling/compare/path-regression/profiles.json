@@ -1,0 +1,527 @@
+{
+  "930749b": {
+    "binary_sha256": "a7e619a8508084d876f7adea143eff8bf7a52c404685b5135f54ece43c11e422",
+    "approximate_sampled_cycles": 23240083014,
+    "lost_samples": 0,
+    "symbols": [
+      {
+        "percent": 16.19,
+        "mode": ".",
+        "symbol": "<wisp::server::ClientConnectionLogic<wisp::handler::ClientHandler>>::publish::{closure#0}"
+      },
+      {
+        "percent": 12.25,
+        "mode": ".",
+        "symbol": "<wisp::server::ClientConnectionLogic<wisp::handler::ClientHandler>>::process_incoming::{closure#0}"
+      },
+      {
+        "percent": 9.93,
+        "mode": ".",
+        "symbol": "core::str::converts::from_utf8"
+      },
+      {
+        "percent": 9.87,
+        "mode": ".",
+        "symbol": "<wisp::server::NatsServer<wisp::handler::ClientHandler>>::run::{closure#0}::{closure#0}::{closure#1}"
+      },
+      {
+        "percent": 6.98,
+        "mode": ".",
+        "symbol": "wisp::protocol::parse_pub_args"
+      },
+      {
+        "percent": 5.54,
+        "mode": ".",
+        "symbol": "wisp::protocol::parse_command_line_bytes"
+      },
+      {
+        "percent": 5.41,
+        "mode": ".",
+        "symbol": "<wisp::handler::ClientHandler>::deliver::{closure#0}"
+      },
+      {
+        "percent": 5.18,
+        "mode": ".",
+        "symbol": "<wisp::outbound::Sender>::try_send_with_pressure"
+      },
+      {
+        "percent": 4.82,
+        "mode": ".",
+        "symbol": "<core::str::iter::Split<char> as core::iter::traits::iterator::Iterator>::next"
+      },
+      {
+        "percent": 3.09,
+        "mode": ".",
+        "symbol": "<wisp::handler::ClientHandler>::dispatches"
+      },
+      {
+        "percent": 2.67,
+        "mode": ".",
+        "symbol": "<bytes::bytes_mut::BytesMut>::split_to"
+      },
+      {
+        "percent": 2.32,
+        "mode": ".",
+        "symbol": "memchr::arch::x86_64::memchr::memchr_raw::find_avx2"
+      },
+      {
+        "percent": 1.63,
+        "mode": ".",
+        "symbol": "bytes::bytes_mut::shared_v_drop"
+      },
+      {
+        "percent": 1.42,
+        "mode": "k",
+        "symbol": "_copy_to_iter"
+      },
+      {
+        "percent": 0.79,
+        "mode": "k",
+        "symbol": "clear_page_erms"
+      },
+      {
+        "percent": 0.79,
+        "mode": ".",
+        "symbol": "<wisp::command::ServerCommand>::wire_len"
+      },
+      {
+        "percent": 0.67,
+        "mode": "k",
+        "symbol": "nft_do_chain"
+      }
+    ],
+    "profiled_benchmark": {
+      "delivery_mps": 6677900.208137127,
+      "errors": 0,
+      "input_mps": 6677900.208137127,
+      "mode": "throughput",
+      "msgs": 30000000,
+      "pub_flush_seconds": 4.492322714,
+      "pubs": 1,
+      "seconds": 4.492430115,
+      "size": 64,
+      "subs": 1,
+      "topics": 1
+    }
+  },
+  "13ace80": {
+    "binary_sha256": "bc26b4348f1e05fb9c66e7c672ced9df2a32143950c9cf6232821a8205555ab6",
+    "approximate_sampled_cycles": 27715340582,
+    "lost_samples": 0,
+    "symbols": [
+      {
+        "percent": 18.53,
+        "mode": ".",
+        "symbol": "<wisp::server::ClientConnectionLogic<wisp::handler::ClientHandler>>::process_incoming::{closure#0}"
+      },
+      {
+        "percent": 14.77,
+        "mode": ".",
+        "symbol": "<wisp::server::ClientConnectionLogic<wisp::handler::ClientHandler>>::publish::{closure#0}"
+      },
+      {
+        "percent": 10.43,
+        "mode": ".",
+        "symbol": "core::str::converts::from_utf8"
+      },
+      {
+        "percent": 9.56,
+        "mode": ".",
+        "symbol": "<wisp::server::NatsServer<wisp::handler::ClientHandler>>::run::{closure#0}::{closure#0}::{closure#1}"
+      },
+      {
+        "percent": 7.61,
+        "mode": ".",
+        "symbol": "<wisp::handler::ClientHandler>::deliver::{closure#0}"
+      },
+      {
+        "percent": 6.12,
+        "mode": ".",
+        "symbol": "wisp::protocol::parse_pub_args"
+      },
+      {
+        "percent": 4.84,
+        "mode": ".",
+        "symbol": "<wisp::outbound::Sender>::try_send_with_pressure"
+      },
+      {
+        "percent": 4.24,
+        "mode": ".",
+        "symbol": "<core::str::iter::Split<char> as core::iter::traits::iterator::Iterator>::next"
+      },
+      {
+        "percent": 3.52,
+        "mode": ".",
+        "symbol": "wisp::protocol::parse_command_line_bytes"
+      },
+      {
+        "percent": 3.05,
+        "mode": ".",
+        "symbol": "<wisp::handler::ClientHandler>::dispatches"
+      },
+      {
+        "percent": 1.68,
+        "mode": ".",
+        "symbol": "<bytes::bytes_mut::BytesMut>::split_to"
+      },
+      {
+        "percent": 1.46,
+        "mode": ".",
+        "symbol": "bytes::bytes::promotable_even_clone"
+      },
+      {
+        "percent": 1.26,
+        "mode": "k",
+        "symbol": "_copy_to_iter"
+      },
+      {
+        "percent": 1.15,
+        "mode": ".",
+        "symbol": "bytes::bytes_mut::shared_v_drop"
+      },
+      {
+        "percent": 0.87,
+        "mode": ".",
+        "symbol": "core::ptr::drop_glue::<<wisp::handler::ClientHandler as wisp::handler::NatsServerHandler>::handle_pub::{closure#0}>"
+      },
+      {
+        "percent": 0.82,
+        "mode": "k",
+        "symbol": "clear_page_erms"
+      },
+      {
+        "percent": 0.63,
+        "mode": "k",
+        "symbol": "nft_do_chain"
+      }
+    ],
+    "profiled_benchmark": {
+      "delivery_mps": 5798001.054794771,
+      "errors": 0,
+      "input_mps": 5798001.054794771,
+      "mode": "throughput",
+      "msgs": 30000000,
+      "pub_flush_seconds": 5.174081538,
+      "pubs": 1,
+      "seconds": 5.174197058,
+      "size": 64,
+      "subs": 1,
+      "topics": 1
+    }
+  },
+  "7ff5dca": {
+    "binary_sha256": "2661b2214f456e7df42d7314b242e33a95adf698ab4f7ae6107dd8c05212c8a7",
+    "approximate_sampled_cycles": 29367740453,
+    "lost_samples": 0,
+    "symbols": [
+      {
+        "percent": 17.12,
+        "mode": ".",
+        "symbol": "<wisp::server::ClientConnectionLogic<wisp::handler::ClientHandler>>::publish::{closure#0}"
+      },
+      {
+        "percent": 16.2,
+        "mode": ".",
+        "symbol": "<wisp::server::ClientConnectionLogic<wisp::handler::ClientHandler>>::process_incoming::{closure#0}"
+      },
+      {
+        "percent": 10.96,
+        "mode": ".",
+        "symbol": "core::str::converts::from_utf8"
+      },
+      {
+        "percent": 8.72,
+        "mode": ".",
+        "symbol": "<wisp::server::NatsServer<wisp::handler::ClientHandler>>::run::{closure#0}::{closure#0}::{closure#1}"
+      },
+      {
+        "percent": 6.69,
+        "mode": ".",
+        "symbol": "<wisp::outbound::Sender>::try_send_with_pressure"
+      },
+      {
+        "percent": 6.42,
+        "mode": ".",
+        "symbol": "<wisp::handler::ClientHandler>::deliver::{closure#0}"
+      },
+      {
+        "percent": 4.6,
+        "mode": ".",
+        "symbol": "wisp::protocol::parse_pub_args"
+      },
+      {
+        "percent": 4.31,
+        "mode": ".",
+        "symbol": "wisp::protocol::parse_command_line_bytes"
+      },
+      {
+        "percent": 3.63,
+        "mode": ".",
+        "symbol": "<core::str::iter::Split<char> as core::iter::traits::iterator::Iterator>::next"
+      },
+      {
+        "percent": 3.45,
+        "mode": ".",
+        "symbol": "<wisp::handler::ClientHandler>::dispatches"
+      },
+      {
+        "percent": 1.68,
+        "mode": ".",
+        "symbol": "<bytes::bytes_mut::BytesMut>::split_to"
+      },
+      {
+        "percent": 1.66,
+        "mode": "k",
+        "symbol": "_copy_to_iter"
+      },
+      {
+        "percent": 1.55,
+        "mode": ".",
+        "symbol": "bytes::bytes::promotable_even_clone"
+      },
+      {
+        "percent": 0.72,
+        "mode": ".",
+        "symbol": "<wisp::command::ServerCommand>::wire_len"
+      },
+      {
+        "percent": 0.71,
+        "mode": "k",
+        "symbol": "clear_page_erms"
+      },
+      {
+        "percent": 0.68,
+        "mode": ".",
+        "symbol": "bytes::bytes_mut::shared_v_drop"
+      },
+      {
+        "percent": 0.53,
+        "mode": "k",
+        "symbol": "nft_do_chain"
+      }
+    ],
+    "profiled_benchmark": {
+      "delivery_mps": 5506780.5814398555,
+      "errors": 0,
+      "input_mps": 5506780.5814398555,
+      "mode": "throughput",
+      "msgs": 30000000,
+      "pub_flush_seconds": 5.447716001,
+      "pubs": 1,
+      "seconds": 5.447829191,
+      "size": 64,
+      "subs": 1,
+      "topics": 1
+    }
+  },
+  "26d0376": {
+    "binary_sha256": "19a8d98c8bc043164d2d0777af310b12ef6d1699f276169b7e1f95a9f4d3c473",
+    "approximate_sampled_cycles": 29053374985,
+    "lost_samples": 0,
+    "symbols": [
+      {
+        "percent": 17.72,
+        "mode": ".",
+        "symbol": "<wisp::server::ClientConnectionLogic<wisp::handler::ClientHandler>>::process_incoming::{closure#0}"
+      },
+      {
+        "percent": 15.06,
+        "mode": ".",
+        "symbol": "<wisp::server::ClientConnectionLogic<wisp::handler::ClientHandler>>::publish::{closure#0}"
+      },
+      {
+        "percent": 11.37,
+        "mode": ".",
+        "symbol": "core::str::converts::from_utf8"
+      },
+      {
+        "percent": 8.15,
+        "mode": ".",
+        "symbol": "<wisp::server::NatsServer<wisp::handler::ClientHandler>>::run::{closure#0}::{closure#0}::{closure#1}"
+      },
+      {
+        "percent": 8.15,
+        "mode": ".",
+        "symbol": "<wisp::outbound::Sender>::try_send_with_pressure"
+      },
+      {
+        "percent": 6.33,
+        "mode": ".",
+        "symbol": "<wisp::handler::ClientHandler>::deliver::{closure#0}"
+      },
+      {
+        "percent": 5.3,
+        "mode": ".",
+        "symbol": "wisp::protocol::parse_pub_args"
+      },
+      {
+        "percent": 4.47,
+        "mode": ".",
+        "symbol": "wisp::protocol::parse_command_line_bytes"
+      },
+      {
+        "percent": 4.45,
+        "mode": ".",
+        "symbol": "<core::str::iter::Split<char> as core::iter::traits::iterator::Iterator>::next"
+      },
+      {
+        "percent": 3.14,
+        "mode": ".",
+        "symbol": "<wisp::handler::ClientHandler>::dispatches"
+      },
+      {
+        "percent": 2.15,
+        "mode": ".",
+        "symbol": "<bytes::bytes_mut::BytesMut>::split_to"
+      },
+      {
+        "percent": 1.49,
+        "mode": ".",
+        "symbol": "bytes::bytes::promotable_even_clone"
+      },
+      {
+        "percent": 0.95,
+        "mode": "k",
+        "symbol": "_copy_to_iter"
+      },
+      {
+        "percent": 0.67,
+        "mode": "k",
+        "symbol": "nft_do_chain"
+      },
+      {
+        "percent": 0.58,
+        "mode": ".",
+        "symbol": "bytes::bytes_mut::shared_v_drop"
+      },
+      {
+        "percent": 0.58,
+        "mode": "k",
+        "symbol": "clear_page_erms"
+      }
+    ],
+    "profiled_benchmark": {
+      "delivery_mps": 5549320.770351826,
+      "errors": 0,
+      "input_mps": 5549320.770351826,
+      "mode": "throughput",
+      "msgs": 30000000,
+      "pub_flush_seconds": 5.405954359,
+      "pubs": 1,
+      "seconds": 5.40606702,
+      "size": 64,
+      "subs": 1,
+      "topics": 1
+    }
+  },
+  "optimized": {
+    "binary_sha256": "3f1b1f884642495e3ab819be8812cd181427a97a062e2e67ca5488ca7628319b",
+    "approximate_sampled_cycles": 26264192489,
+    "lost_samples": 0,
+    "symbols": [
+      {
+        "percent": 17.45,
+        "mode": ".",
+        "symbol": "<wisp::server::ClientConnectionLogic<wisp::handler::ClientHandler>>::process_incoming::{closure#0}"
+      },
+      {
+        "percent": 14.77,
+        "mode": ".",
+        "symbol": "<wisp::server::ClientConnectionLogic<wisp::handler::ClientHandler>>::publish::{closure#0}"
+      },
+      {
+        "percent": 9.93,
+        "mode": ".",
+        "symbol": "core::str::converts::from_utf8"
+      },
+      {
+        "percent": 8.78,
+        "mode": ".",
+        "symbol": "<wisp::server::NatsServer<wisp::handler::ClientHandler>>::run::{closure#0}::{closure#0}::{closure#1}"
+      },
+      {
+        "percent": 7.41,
+        "mode": ".",
+        "symbol": "<wisp::handler::ClientHandler>::deliver::{closure#0}"
+      },
+      {
+        "percent": 5.36,
+        "mode": ".",
+        "symbol": "<wisp::handler::ClientHandler>::dispatches"
+      },
+      {
+        "percent": 4.98,
+        "mode": ".",
+        "symbol": "wisp::protocol::parse_pub_args"
+      },
+      {
+        "percent": 4.31,
+        "mode": ".",
+        "symbol": "<core::str::iter::Split<char> as core::iter::traits::iterator::Iterator>::next"
+      },
+      {
+        "percent": 4.12,
+        "mode": ".",
+        "symbol": "<wisp::outbound::Sender>::try_send_with_pressure"
+      },
+      {
+        "percent": 3.85,
+        "mode": ".",
+        "symbol": "wisp::protocol::parse_command_line_bytes"
+      },
+      {
+        "percent": 2.2,
+        "mode": ".",
+        "symbol": "<bytes::bytes_mut::BytesMut>::split_to"
+      },
+      {
+        "percent": 1.69,
+        "mode": ".",
+        "symbol": "core::ptr::drop_glue::<<wisp::handler::ClientHandler as wisp::handler::NatsServerHandler>::handle_pub::{closure#0}>"
+      },
+      {
+        "percent": 0.92,
+        "mode": "k",
+        "symbol": "_copy_to_iter"
+      },
+      {
+        "percent": 0.78,
+        "mode": ".",
+        "symbol": "bytes::bytes_mut::shared_v_drop"
+      },
+      {
+        "percent": 0.62,
+        "mode": ".",
+        "symbol": "<wisp::command::ServerCommand>::wire_len"
+      },
+      {
+        "percent": 0.6,
+        "mode": "k",
+        "symbol": "nft_do_chain"
+      },
+      {
+        "percent": 0.6,
+        "mode": ".",
+        "symbol": "memchr::arch::x86_64::memchr::memchr_raw::find_avx2"
+      },
+      {
+        "percent": 0.58,
+        "mode": "k",
+        "symbol": "clear_page_erms"
+      }
+    ],
+    "profiled_benchmark": {
+      "delivery_mps": 6041566.094352151,
+      "errors": 0,
+      "input_mps": 6041566.094352151,
+      "mode": "throughput",
+      "msgs": 30000000,
+      "pub_flush_seconds": 4.96547923,
+      "pubs": 1,
+      "seconds": 4.965599901,
+      "size": 64,
+      "subs": 1,
+      "topics": 1
+    }
+  }
+}

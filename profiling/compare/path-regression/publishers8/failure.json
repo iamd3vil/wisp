@@ -1,0 +1,11 @@
+{
+  "version": "optimized",
+  "repeat": 0,
+  "pubs": 8,
+  "msgs": 20000000,
+  "size": 64,
+  "subs": 1,
+  "returncode": 2,
+  "note": "Initial harness aborted on benchmark failure before recording the failed row; client stderr was not retained. This record preserves the server-side evidence; later paired rechecks are separate runs.",
+  "server_event": "2026-09-08T12:27:49.027133Z  WARN wisp::outbound: Slow consumer disconnected client_id=11 reason=PendingMessages pending_bytes=5701632 pending_messages=65536 max_pending_bytes=67108864 max_pending_messages=65536 slow_consumers_total=1"
+}

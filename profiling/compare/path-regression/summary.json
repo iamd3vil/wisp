@@ -1,0 +1,179 @@
+{
+  "attribution": [
+    {
+      "case": "attribution",
+      "version": "baseline",
+      "runs": 5,
+      "delivery_mps": 6653111.442215695,
+      "seconds": 3.006112279,
+      "server_cpu_seconds": 3.06,
+      "server_peak_rss_kib": 8260
+    },
+    {
+      "case": "attribution",
+      "version": "limits",
+      "runs": 5,
+      "delivery_mps": 5818355.845839897,
+      "seconds": 3.437397184,
+      "server_cpu_seconds": 3.48,
+      "server_peak_rss_kib": 8112
+    },
+    {
+      "case": "attribution",
+      "version": "metrics",
+      "runs": 5,
+      "delivery_mps": 5519125.5052266475,
+      "seconds": 3.623762493,
+      "server_cpu_seconds": 3.67,
+      "server_peak_rss_kib": 8196
+    },
+    {
+      "case": "attribution",
+      "version": "operations",
+      "runs": 5,
+      "delivery_mps": 5568393.350308409,
+      "seconds": 3.591700288,
+      "server_cpu_seconds": 3.64,
+      "server_peak_rss_kib": 8744
+    }
+  ],
+  "optimized": [
+    {
+      "case": "optimized",
+      "version": "baseline",
+      "runs": 5,
+      "delivery_mps": 6607088.027809915,
+      "seconds": 3.027052147,
+      "server_cpu_seconds": 3.07,
+      "server_peak_rss_kib": 8248
+    },
+    {
+      "case": "optimized",
+      "version": "operations",
+      "runs": 5,
+      "delivery_mps": 5571332.100947987,
+      "seconds": 3.589805748,
+      "server_cpu_seconds": 3.65,
+      "server_peak_rss_kib": 8180
+    },
+    {
+      "case": "optimized",
+      "version": "optimized",
+      "runs": 5,
+      "delivery_mps": 6143127.011523746,
+      "seconds": 3.255670925,
+      "server_cpu_seconds": 3.3,
+      "server_peak_rss_kib": 8332
+    }
+  ],
+  "fanout": [
+    {
+      "case": "fanout",
+      "version": "operations",
+      "runs": 3,
+      "delivery_mps": 8967071.921759218,
+      "seconds": 11.151912338,
+      "server_cpu_seconds": 87.49,
+      "server_peak_rss_kib": 80900
+    },
+    {
+      "case": "fanout",
+      "version": "optimized",
+      "runs": 3,
+      "delivery_mps": 9496432.025677375,
+      "seconds": 10.530270709,
+      "server_cpu_seconds": 82.78,
+      "server_peak_rss_kib": 78800
+    }
+  ],
+  "publishers8-recheck": [
+    {
+      "case": "publishers8-recheck",
+      "version": "operations",
+      "runs": 3,
+      "delivery_mps": 5468433.432602198,
+      "seconds": 3.6573545689999998,
+      "server_cpu_seconds": 25.03,
+      "server_peak_rss_kib": 17132
+    },
+    {
+      "case": "publishers8-recheck",
+      "version": "optimized",
+      "runs": 3,
+      "delivery_mps": 5554291.94642345,
+      "seconds": 3.600819005,
+      "server_cpu_seconds": 24.6,
+      "server_peak_rss_kib": 14348
+    }
+  ],
+  "nats": [
+    {
+      "case": "single64",
+      "version": "nats",
+      "runs": 3,
+      "delivery_mps": 5696680.92592995,
+      "seconds": 2.633112192,
+      "server_cpu_seconds": 3.44,
+      "server_peak_rss_kib": 20868
+    },
+    {
+      "case": "single64",
+      "version": "wisp",
+      "runs": 3,
+      "delivery_mps": 6105316.452380269,
+      "seconds": 2.456875105,
+      "server_cpu_seconds": 2.48,
+      "server_peak_rss_kib": 8412
+    },
+    {
+      "case": "single1k",
+      "version": "nats",
+      "runs": 3,
+      "delivery_mps": 2633670.354700085,
+      "seconds": 1.8984912029999998,
+      "server_cpu_seconds": 2.75,
+      "server_peak_rss_kib": 121232
+    },
+    {
+      "case": "single1k",
+      "version": "wisp",
+      "runs": 3,
+      "delivery_mps": 2694752.8453290323,
+      "seconds": 1.855457731,
+      "server_cpu_seconds": 3.21,
+      "server_peak_rss_kib": 262820
+    },
+    {
+      "case": "publishers8",
+      "version": "nats",
+      "runs": 3,
+      "delivery_mps": 5873533.13326294,
+      "seconds": 2.553829128,
+      "server_cpu_seconds": 5.46,
+      "server_peak_rss_kib": 21208
+    },
+    {
+      "case": "publishers8",
+      "version": "wisp",
+      "runs": 3,
+      "delivery_mps": 5532270.646398646,
+      "seconds": 2.711364096,
+      "server_cpu_seconds": 18.43,
+      "server_peak_rss_kib": 14740
+    },
+    {
+      "case": "rtt64",
+      "version": "nats",
+      "runs": 3,
+      "p50_us": 20.1,
+      "p99_us": 24.751
+    },
+    {
+      "case": "rtt64",
+      "version": "wisp",
+      "runs": 3,
+      "p50_us": 17.28,
+      "p99_us": 25.5
+    }
+  ]
+}
