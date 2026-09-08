@@ -8,6 +8,7 @@ mod handler;
 mod heartbeat;
 mod outbound;
 mod protocol;
+mod security;
 mod server;
 
 use crate::error::ServerResult;
@@ -29,6 +30,7 @@ async fn main() -> ServerResult<()> {
         .with_max_level(Level::INFO) // Log DEBUG and above
         .init();
 
+    let security = std::sync::Arc::new(security::Security::from_env()?);
     let port = std::env::var("WISP_PORT")
         .ok()
         .map(|s| s.parse::<u16>().expect("WISP_PORT must be a valid port"))
@@ -48,8 +50,8 @@ async fn main() -> ServerResult<()> {
         port,
         headers: true,
         max_payload: MAX_PAYLOAD,
-        proto: 1,            // Protocol level 1
-        auth_required: None, // No auth for now
+        proto: 1, // Protocol level 1
+        auth_required: Some(security.enabled()),
         tls_required: None,
         tls_verify: None,
         connect_urls: None, // Add cluster discovery URLs if needed
@@ -67,7 +69,7 @@ async fn main() -> ServerResult<()> {
     };
 
     // Create and run the server
-    let nats_server = NatsServer::new(&listen_addr, handler, server_info).await?;
+    let nats_server = NatsServer::new(&listen_addr, handler, server_info, security).await?;
     nats_server.run().await?;
 
     Ok(()) // Although run() is an infinite loop typically

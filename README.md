@@ -16,8 +16,9 @@ subscriptions per connection, unsubscribe limits, reply subjects, and no-echo
 connections. Header-aware clients receive `HMSG`; legacy clients receive the
 payload without headers. Header negotiation also enables immediate 503 responses
 for requests with no responders. Verbose acknowledgements and pedantic publish
-subject validation are supported. Authentication, TLS, and clustering are not
-implemented; Wisp is not yet a full NATS Core replacement. JetStream and
+subject validation are supported. Static token/user authentication, subject
+permissions, and account isolation are available through the
+[security configuration](docs/security.md). TLS and clustering are not implemented; Wisp is not yet a full NATS Core replacement. JetStream and
 persistence are out of scope. Clustering is deferred until the single-server
 protocol, connection health, and security work is complete.
 
@@ -27,6 +28,8 @@ Configuration:
 |---|---:|---|
 | `WISP_PING_INTERVAL_MS` | `120000` | Interval between server-initiated PINGs |
 | `WISP_PING_MAX` | `2` | Unanswered PINGs allowed before the next check disconnects |
+| `WISP_SECURITY_CONFIG` | unset | JSON file enabling static authentication and permissions |
+| `WISP_AUTH_TIMEOUT_MS` | `1000` | CONNECT deadline when authentication is enabled |
 | `WISP_PORT` | `4222` | TCP listen port |
 | `WISP_MAX_PENDING_BYTES` | `67108864` | Per-connection pending output byte limit (64 MiB) |
 | `WISP_MAX_PENDING_MESSAGES` | `65536` | Per-connection pending output command limit |
@@ -64,6 +67,7 @@ python3 tests/protocol_integration.py
 python3 tests/slow_consumer_integration.py
 python3 tests/compatibility_integration.py
 python3 tests/heartbeat_integration.py
+python3 tests/security_integration.py
 ```
 
 The latest [NATS comparison and slow-consumer results](profiling/compare/slow-consumer-policy/REPORT.md)

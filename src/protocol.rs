@@ -278,7 +278,8 @@ pub fn parse_connect_args(args_str: &str) -> ServerResult<ConnectOptions> {
     }
     // Using from_slice might be marginally faster if args_str originates from bytes anyway,
     // but from_str is fine. serde_json performance dominates here.
-    serde_json::from_str(args_str).map_err(ServerError::JsonError)
+    serde_json::from_str(args_str)
+        .map_err(|_| ServerError::InvalidProtocol("Invalid CONNECT options".into()))
 }
 
 pub fn format_msg_header_prefix(subject: &str, sid: &str) -> Bytes {

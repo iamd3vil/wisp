@@ -5,7 +5,9 @@ use crate::handler::NatsServerHandler;
 use crate::heartbeat::{Heartbeat, Settings as HeartbeatSettings};
 use crate::outbound::{self, CloseReason, Limits, Receiver, Sender};
 use crate::protocol::{self, ConnectOptions, ServerInfo}; // Add ServerCommand
+use crate::security::{Identity, Security};
 use bytes::{Bytes, BytesMut};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -107,13 +109,26 @@ pub struct NatsServer<H: NatsServerHandler> {
     listener: TcpListener,
     handler: Arc<H>,
     server_info: Arc<ServerInfo>,
+    security: Arc<Security>,
+    accounts: Arc<HashMap<String, Arc<H>>>,
 }
 
 impl<H: NatsServerHandler + Clone> NatsServer<H> {
-    pub async fn new(addr: &str, handler: H, server_info: ServerInfo) -> ServerResult<Self> {
+    pub async fn new(
+        addr: &str,
+        handler: H,
+        server_info: ServerInfo,
+        security: Arc<Security>,
+    ) -> ServerResult<Self> {
         let listener = TcpListener::bind(addr).await?;
         info!("NATS server listening on {}", addr);
+        let accounts = security
+            .accounts()
+            .map(|name| (name.to_owned(), Arc::new(handler.isolated())))
+            .collect();
         Ok(NatsServer {
+            security,
+            accounts: Arc::new(accounts),
             listener,
             handler: Arc::new(handler),
             server_info: Arc::new(server_info),
@@ -131,6 +146,8 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                     stream.set_nodelay(true)?;
                     let handler_clone = Arc::new((*self.handler).clone());
                     let server_info_clone = Arc::clone(&self.server_info);
+                    let security = self.security.clone();
+                    let accounts = self.accounts.clone();
 
                     tokio::spawn(async move {
                         let client_id = generate_client_id();
@@ -153,7 +170,13 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                         });
 
                         let heartbeat = Arc::new(Heartbeat::default());
+                        let authenticated = Arc::new(tokio::sync::Notify::new());
+                        let require_auth = security.enabled();
                         let mut connection_logic = ClientConnectionLogic {
+                            security,
+                            accounts,
+                            identity: None,
+                            authenticated: authenticated.clone(),
                             heartbeat: heartbeat.clone(),
                             id: client_id,
                             reader: read_stream,
@@ -169,6 +192,11 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             _ = &mut writer_task => Err(ServerError::ClientDisconnected),
                             _ = connection_control.closed() => Err(ServerError::ClientDisconnected),
                             result = heartbeat.run(heartbeat_settings, &connection_control) => result,
+                            _ = async {
+                                if tokio::time::timeout(std::time::Duration::from_millis(env_usize("WISP_AUTH_TIMEOUT_MS", 1000) as u64), authenticated.notified()).await.is_ok() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }, if require_auth => Err(ServerError::InvalidProtocol("Authentication Timeout".into())),
                         };
                         if let Err(e) = result {
                             if !matches!(e, ServerError::ClientDisconnected | ServerError::Io(_)) {
@@ -236,12 +264,16 @@ struct ClientConnectionLogic<H: NatsServerHandler> {
     server_info: Arc<ServerInfo>,
     connect_options: Option<ConnectOptions>,
     heartbeat: Arc<Heartbeat>,
+    security: Arc<Security>,
+    accounts: Arc<HashMap<String, Arc<H>>>,
+    identity: Option<Arc<Identity>>,
+    authenticated: Arc<tokio::sync::Notify>,
     sender_to_writer: Sender,
 }
 
 type ParsedPub<'a> = (&'a str, Option<&'a str>, usize);
 
-impl<H: NatsServerHandler> ClientConnectionLogic<H> {
+impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
     /// Fast-path inline PUB parser. Parses "PUB <subject> [reply-to] <size>"
     /// directly from bytes without going through the generic parse pipeline.
     /// Returns (subject, reply_to, size) or None if the line is not a PUB command.
@@ -321,6 +353,14 @@ impl<H: NatsServerHandler> ClientConnectionLogic<H> {
             let (command, args) = protocol::parse_command_line_bytes(line)?;
             let args = std::str::from_utf8(args)
                 .map_err(|_| ServerError::InvalidProtocol("Invalid UTF-8 arguments".into()))?;
+            if self.security.enabled()
+                && self.connect_options.is_none()
+                && !command.eq_ignore_ascii_case(b"CONNECT")
+            {
+                return Err(ServerError::InvalidProtocol(
+                    "Authorization Violation".into(),
+                ));
+            }
             let result = if let Some(parsed) = Self::try_parse_pub_fast(line) {
                 let (subject, reply, size) = parsed?;
                 self.publish(subject, reply, None, size).await
@@ -361,8 +401,18 @@ impl<H: NatsServerHandler> ClientConnectionLogic<H> {
         size: usize,
     ) -> ServerResult<()> {
         let body = self.read_pub_payload(size).await?;
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|i| !i.publish.permits(subject))
+        {
+            return Err(ServerError::InvalidArgument {
+                command: "PUB".into(),
+                argument: format!("Permissions Violation for Publish to {subject}"),
+            });
+        }
         let options = self.connect_options.as_ref();
-        if options.is_some_and(|o| o.pedantic)
+        if (self.identity.is_some() || options.is_some_and(|o| o.pedantic))
             && (!protocol::valid_publish_subject(subject)
                 || reply.is_some_and(|r| !protocol::valid_publish_subject(r)))
         {
@@ -406,10 +456,22 @@ impl<H: NatsServerHandler> ClientConnectionLogic<H> {
                     "Unsupported protocol version".into(),
                 ));
             }
+            let identity = self.security.authenticate(&options)?;
+            if let Some(identity) = &identity {
+                let handler = self
+                    .accounts
+                    .get(&identity.account)
+                    .expect("configured account");
+                self.handler = Arc::new((**handler).clone());
+                self.handler
+                    .set_subscribe_permission(self.id, identity.subscribe.clone());
+            }
+            self.identity = identity;
             // Pass the sender clone to the handler
             self.handler
                 .handle_connect(self.id, &options, &self.sender_to_writer)
                 .await?;
+            self.authenticated.notify_one();
             self.connect_options = Some(options); // Store options after successful handling
         } else if protocol::command_matches(command_bytes, b"PUB") {
             // Fallback PUB path (fast path in process_incoming handles most PUBs)
@@ -421,6 +483,16 @@ impl<H: NatsServerHandler> ClientConnectionLogic<H> {
                 .await?;
         } else if protocol::command_matches(command_bytes, b"SUB") {
             let (subject, queue_group, sid) = protocol::parse_sub_args(args_str)?;
+            if self
+                .identity
+                .as_ref()
+                .is_some_and(|i| !i.subscribe.permits(subject))
+            {
+                return Err(ServerError::InvalidArgument {
+                    command: "SUB".into(),
+                    argument: format!("Permissions Violation for Subscription to {subject}"),
+                });
+            }
             self.handler
                 .handle_sub(self.id, subject, queue_group, sid, &self.sender_to_writer)
                 .await?;

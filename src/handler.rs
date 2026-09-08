@@ -3,6 +3,7 @@ use crate::dispatch_cache::DispatchCache;
 use crate::error::{ServerError, ServerResult};
 use crate::outbound::Sender;
 use crate::protocol::{self, ConnectOptions};
+use crate::security::Permission;
 use ahash::AHashMap;
 use bytes::Bytes;
 use std::future::Future;
@@ -15,6 +16,10 @@ use std::sync::{Arc, Mutex, RwLock};
 /// Uses native async fn in traits (Rust 2024 edition) to avoid
 /// the per-call Box allocation imposed by #[async_trait].
 pub trait NatsServerHandler: Send + Sync + 'static {
+    fn isolated(&self) -> Self
+    where
+        Self: Sized;
+    fn set_subscribe_permission(&self, client_id: u64, permission: Arc<Permission>);
     /// Called when a client issues a CONNECT command.
     fn handle_connect(
         &self,
@@ -80,6 +85,7 @@ struct Subscription {
     sender: Sender,
     echo: Arc<AtomicBool>,
     headers: Arc<AtomicBool>,
+    permission: Option<Arc<Permission>>,
     active: AtomicBool,
     delivered: AtomicU64,
     limit: AtomicU64,
@@ -129,6 +135,7 @@ struct RoutingTable {
     by_client: AHashMap<u64, AHashMap<String, u64>>,
     echo: AHashMap<u64, Arc<AtomicBool>>,
     headers: AHashMap<u64, Arc<AtomicBool>>,
+    permissions: AHashMap<u64, Arc<Permission>>,
 }
 
 impl RoutingTable {
@@ -143,6 +150,7 @@ impl RoutingTable {
             by_client: AHashMap::new(),
             echo: AHashMap::new(),
             headers: AHashMap::new(),
+            permissions: AHashMap::new(),
         }
     }
 
@@ -267,7 +275,9 @@ impl ClientHandler {
             let sub = &routing.subscriptions[&id];
             // submap permits a zero-token trailing wildcard. NATS requires at
             // least one token after the prefix before a terminal `>` can match.
-            if !subject_matches(&sub.subject, subject) {
+            if !subject_matches(&sub.subject, subject)
+                || sub.permission.as_ref().is_some_and(|p| !p.permits(subject))
+            {
                 continue;
             }
             let dispatch = SubscriberDispatch {
@@ -389,6 +399,16 @@ fn valid_subscription(subject: &str) -> bool {
 }
 
 impl NatsServerHandler for ClientHandler {
+    fn isolated(&self) -> Self {
+        Self::new()
+    }
+    fn set_subscribe_permission(&self, client_id: u64, permission: Arc<Permission>) {
+        self.routing
+            .write()
+            .unwrap()
+            .permissions
+            .insert(client_id, permission);
+    }
     async fn handle_connect(
         &self,
         client_id: u64,
@@ -521,6 +541,7 @@ impl NatsServerHandler for ClientHandler {
             sender: sender.clone(),
             echo,
             headers,
+            permission: routing.permissions.get(&client_id).cloned(),
             active: AtomicBool::new(true),
             delivered: AtomicU64::new(0),
             limit: AtomicU64::new(u64::MAX),
@@ -582,6 +603,7 @@ impl NatsServerHandler for ClientHandler {
         }
         routing.echo.remove(&client_id);
         routing.headers.remove(&client_id);
+        routing.permissions.remove(&client_id);
     }
 }
 
