@@ -4,7 +4,8 @@ Snapshot: production code through the batched-admission commit that follows
 `07c3b14`; evidence in
 [profiling/compare/multipublisher-batching](profiling/compare/multipublisher-batching/REPORT.md).
 This supersedes the previous handoff's open question. The failure is explained
-and no longer reproduces; the remaining gaps are listed at the end.
+and did not reproduce in 18 runs across batched variants (5 of 5 with the exact
+committed build); the remaining gaps are listed at the end.
 
 ## Objective and priority
 

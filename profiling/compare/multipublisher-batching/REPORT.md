@@ -36,8 +36,9 @@ counts. Every failing run shows the same picture:
   about 35 ms, roughly 14 times below the writer's normal rate.
 
 That combination (short writes, no progress, writer runnable) is a socket that
-accepts only a few kilobytes at a time: the Go subscriber stopped reading for
-tens of milliseconds. Wisp's headroom above the pressure mark is 16,384
+accepts only a few kilobytes at a time, so the subscriber side stopped draining
+for tens of milliseconds. Whether the Go application, its runtime, or the kernel
+path was responsible was not measured on the client. Wisp's headroom above the pressure mark is 16,384
 commands; with eight producers admitting about 1024 commands per 10 ms of
 exhausted allowance, that headroom lasts about 20 ms. NATS's byte-only cap holds
 about 25 times as many 64-byte messages, which is why it usually rides out the
@@ -46,10 +47,17 @@ same client hiccup and occasionally does not.
 ## Change
 
 Each connection now batches deliveries to a subject's single plain subscriber
-and admits them with one reservation and one critical section: at most 1024
-commands or 64 KiB, and always before the connection blocks on input, before
-any non-publish command, before `+OK`/`-ERR` to the publisher itself, and on
-disconnect. Fan-out and queue-group deliveries admit directly, after any held
+and admits them with one reservation and one critical section once 1024
+commands or the 64 KiB threshold is reached (one frame may exceed it), and
+earlier before the connection blocks on input, before it waits for a pressured
+recipient, before any non-publish command, before `+OK`/`-ERR` to the publisher
+itself (including fatal protocol errors), and on disconnect. Held deliveries
+are bounded per connection but are not counted against the recipient's or the
+aggregate pending-byte limits until admitted. A first review found three
+ordering gaps in the initial commit (no-responders replies, fatal `-ERR`, and
+pressure waits could precede held deliveries); they are fixed in the follow-up
+commit and covered by tests; that build completed 3 of 3 further 100M runs at
+8.07M deliveries/s and 47.9 CPU-seconds. Fan-out and queue-group deliveries admit directly, after any held
 deliveries, so per-publisher wire order is unchanged. Batch admission is all or
 nothing against the existing caps and refunds its reservation on rejection. The
 writer's queue swap remains; a producer only takes the shared queue's storage
@@ -97,8 +105,9 @@ repetitions each, NATS run alongside each Wisp binary):
 
 Batching adds no timer: a held delivery is admitted before the connection
 blocks on input, so a lone request is admitted exactly as before. Across all
-batched sequences, 18 of 18 default-worker runs of 100M publications completed;
-the previous binary completed 4 of 10 on the same day.
+batched sequences, 18 of 18 default-worker runs of 100M publications completed
+(5 of 5 with the exact committed build; the rest with the diagnostic, cap, and
+pre-swap-guard variants); the previous binary completed 4 of 10 on the same day.
 
 A CPU profile of the batched build was not captured: `perf_event_paranoid` is 4
 on this host and the session had no elevated privileges.
