@@ -1,0 +1,51 @@
+{
+ "head-failures": [
+  {
+   "log": "0-diag8.log",
+   "line": "t=13.072s wake_delay[<100us=148 <1ms=18 <5ms=10 <20ms=0 <100ms=0 >=100ms=0 max=1.199ms sum=21.5ms] write_dur[<100us=1942646 <1ms=8415 <5ms=86 <20ms=0 <100ms=0 >=100ms=0 max=3.486ms sum=7196.6ms] wait_dur[<100us=0 <1ms=0 <5ms=96 <20ms=0 <100ms=0 >=100ms=0 max=3.765ms sum=267.9ms] writer_slept=176 batches=1951147 swaps=1932753 swapped_msgs=88476456 wait_timeouts=96 exhausted_admissions=16288 pressured_admissions=16385",
+   "reason": "PendingMessages"
+  },
+  {
+   "log": "1-diag8.log",
+   "line": "t=2.137s wake_delay[<100us=171 <1ms=10 <5ms=3 <20ms=0 <100ms=0 >=100ms=0 max=1.264ms sum=10.5ms] write_dur[<100us=370726 <1ms=294 <5ms=259 <20ms=2 <100ms=0 >=100ms=0 max=7.446ms sum=987.9ms] wait_dur[<100us=0 <1ms=0 <5ms=96 <20ms=0 <100ms=0 >=100ms=0 max=3.768ms sum=270.9ms] writer_slept=184 batches=371281 swaps=367061 swapped_msgs=12875341 wait_timeouts=96 exhausted_admissions=16288 pressured_admissions=16385",
+   "reason": "PendingMessages"
+  },
+  {
+   "log": "2-diag8.log",
+   "line": "t=15.324s wake_delay[<100us=317 <1ms=149 <5ms=13 <20ms=0 <100ms=0 >=100ms=0 max=2.161ms sum=56.3ms] write_dur[<100us=2425682 <1ms=5992 <5ms=963 <20ms=2 <100ms=0 >=100ms=0 max=6.521ms sum=8151.5ms] wait_dur[<100us=0 <1ms=0 <5ms=0 <20ms=0 <100ms=0 >=100ms=0 max=0.000ms sum=0.0ms] writer_slept=479 batches=2432639 swaps=2407083 swapped_msgs=100010054 wait_timeouts=0 exhausted_admissions=0 pressured_admissions=0",
+   "reason": "Disconnected"
+  },
+  {
+   "log": "3-diag8.log",
+   "line": "t=15.003s wake_delay[<100us=223 <1ms=60 <5ms=17 <20ms=0 <100ms=0 >=100ms=0 max=1.349ms sum=37.8ms] write_dur[<100us=2239936 <1ms=9677 <5ms=90 <20ms=1 <100ms=0 >=100ms=0 max=6.032ms sum=8203.7ms] wait_dur[<100us=0 <1ms=0 <5ms=0 <20ms=0 <100ms=0 >=100ms=0 max=0.000ms sum=0.0ms] writer_slept=300 batches=2249704 swaps=2229470 swapped_msgs=100010054 wait_timeouts=0 exhausted_admissions=0 pressured_admissions=0",
+   "reason": "Disconnected"
+  },
+  {
+   "log": "4-diag8.log",
+   "line": "t=3.908s wake_delay[<100us=224 <1ms=33 <5ms=3 <20ms=0 <100ms=0 >=100ms=0 max=1.346ms sum=22.2ms] write_dur[<100us=704728 <1ms=575 <5ms=464 <20ms=0 <100ms=0 >=100ms=0 max=4.966ms sum=1881.9ms] wait_dur[<100us=0 <1ms=0 <5ms=96 <20ms=0 <100ms=0 >=100ms=0 max=3.570ms sum=269.1ms] writer_slept=260 batches=705767 swaps=697686 swapped_msgs=25648492 wait_timeouts=96 exhausted_admissions=16288 pressured_admissions=16385",
+   "reason": "PendingMessages"
+  },
+  {
+   "log": "5-diag8.log",
+   "line": "t=16.161s wake_delay[<100us=499 <1ms=305 <5ms=16 <20ms=0 <100ms=0 >=100ms=0 max=1.722ms sum=85.3ms] write_dur[<100us=2597522 <1ms=2375 <5ms=1762 <20ms=3 <100ms=0 >=100ms=0 max=6.983ms sum=8289.1ms] wait_dur[<100us=0 <1ms=0 <5ms=0 <20ms=0 <100ms=0 >=100ms=0 max=0.000ms sum=0.0ms] writer_slept=820 batches=2601662 swaps=2572949 swapped_msgs=100010054 wait_timeouts=0 exhausted_admissions=0 pressured_admissions=0",
+   "reason": "Disconnected"
+  }
+ ],
+ "batch-success": [
+  {
+   "log": "0-batchdiag.log",
+   "line": "t=12.851s wake_delay[<100us=63 <1ms=7 <5ms=1 <20ms=0 <100ms=0 >=100ms=0 max=1.129ms sum=3.7ms] write_dur[<100us=129896 <1ms=17 <5ms=3908 <20ms=2 <100ms=0 >=100ms=0 max=5.472ms sum=8627.6ms] wait_dur[<100us=16746 <1ms=2061 <5ms=32059 <20ms=0 <100ms=0 >=100ms=0 max=4.485ms sum=55907.9ms] writer_slept=71 batches=133823 swaps=2294 swapped_msgs=100010054 wait_timeouts=4003 exhausted_admissions=0 pressured_admissions=5000466",
+   "reason": "Disconnected"
+  },
+  {
+   "log": "1-batchdiag.log",
+   "line": "t=12.597s wake_delay[<100us=59 <1ms=5 <5ms=1 <20ms=0 <100ms=0 >=100ms=0 max=1.350ms sum=3.1ms] write_dur[<100us=129791 <1ms=6 <5ms=3986 <20ms=2 <100ms=0 >=100ms=0 max=6.685ms sum=8371.0ms] wait_dur[<100us=19761 <1ms=1879 <5ms=33001 <20ms=0 <100ms=0 >=100ms=0 max=4.192ms sum=55198.9ms] writer_slept=65 batches=133785 swaps=2265 swapped_msgs=100010054 wait_timeouts=2818 exhausted_admissions=0 pressured_admissions=5327244",
+   "reason": "Disconnected"
+  },
+  {
+   "log": "2-batchdiag.log",
+   "line": "t=12.604s wake_delay[<100us=68 <1ms=9 <5ms=0 <20ms=0 <100ms=0 >=100ms=0 max=0.657ms sum=2.7ms] write_dur[<100us=129980 <1ms=5 <5ms=3846 <20ms=2 <100ms=0 >=100ms=0 max=5.501ms sum=8422.9ms] wait_dur[<100us=17086 <1ms=1690 <5ms=31733 <20ms=1 <100ms=0 >=100ms=0 max=7.341ms sum=54895.3ms] writer_slept=77 batches=133833 swaps=2311 swapped_msgs=100010054 wait_timeouts=3522 exhausted_admissions=0 pressured_admissions=4902935",
+   "reason": "Disconnected"
+  }
+ ]
+}
