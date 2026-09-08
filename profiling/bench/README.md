@@ -65,6 +65,16 @@ it records executable hashes, parameters, actual run order, CPU time, RSS and
 failures. It runs forward/reversed pairs and rotates the starting version between
 pairs. The default is five runs/version with 20 million 64-byte publications.
 It clears Wisp/Tokio environment overrides so each binary uses its own defaults.
+For explicit runtime experiments, `VERSION_ENV` maps version labels to environment
+overrides; these are recorded in `environment.json`. For example:
+
+```bash
+VERSION_ENV='{"one":{"TOKIO_WORKER_THREADS":"1"}}' WISP_VERSIONS='{"one":"/tmp/wisp-after"}' PUBLISHERS=8 MESSAGES=100000000 BENCH_OUT=profiling/local/one-worker python3 profiling/bench/compare_versions.py
+```
+
+The client also rejects connection closure while waiting for completed deliveries,
+avoiding the extra 60-second delivery timeout after a subscriber disconnects.
+Publisher completion still precedes that delivery wait.
 
 ```bash
 WISP_VERSIONS='{"before":"/tmp/wisp-before","after":"/tmp/wisp-after"}' BENCH_OUT=profiling/local/version-pair python3 profiling/bench/compare_versions.py

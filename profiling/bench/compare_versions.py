@@ -15,6 +15,7 @@ out.mkdir(parents=True, exist_ok=True)
 if (out/'results.json').exists():
     raise SystemExit('Choose a fresh BENCH_OUT')
 versions = json.loads(os.environ['WISP_VERSIONS'])
+version_env = json.loads(os.environ.get('VERSION_ENV', '{}'))
 bench = os.environ.get('BENCH_BIN', '/tmp/wisp-bench-tools/bench')
 server_cpus = os.environ.get('SERVER_CPUS', '0-3,8-11')
 client_cpus = os.environ.get('CLIENT_CPUS', '4-7,12-15')
@@ -28,6 +29,7 @@ assert min(msgs, subs, pubs, repeats) > 0
     versions={k:dict(path=v, sha256=hashlib.sha256(Path(v).read_bytes()).hexdigest()) for k,v in versions.items()},
     bench_sha256=hashlib.sha256(Path(bench).read_bytes()).hexdigest(),
     server_cpus=server_cpus,client_cpus=client_cpus,msgs=msgs,subs=subs,pubs=pubs,size=size,repeats=repeats,
+    version_env=version_env,
     machine=subprocess.check_output(['uname','-a'],text=True).strip(),
 ), indent=2)+'\n')
 rows=[]
@@ -40,6 +42,7 @@ for repeat in range(repeats):
         with socket.socket() as s:
             if s.connect_ex(('127.0.0.1',4222))==0: raise RuntimeError('Port 4222 is occupied')
         env={k:v for k,v in os.environ.items() if not k.startswith(('WISP_','TOKIO_'))}
+        env.update(version_env.get(name, {}))
         with (out/f'{repeat}-{name}.log').open('w') as log:
             p=subprocess.Popen(['taskset','-c',server_cpus,versions[name]],env=env,stdout=log,stderr=log)
             try:

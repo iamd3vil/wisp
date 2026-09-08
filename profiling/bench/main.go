@@ -28,8 +28,14 @@ func main() {
 	mode := flag.String("mode", "throughput", "throughput or rtt")
 	flag.Parse()
 	var errors atomic.Int64
+	closed := make(chan struct{}, 1)
 	connect := func() *nats.Conn {
-		nc, err := nats.Connect(*url, nats.NoReconnect(), nats.Timeout(5*time.Second), nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) { errors.Add(1); fmt.Fprintln(os.Stderr, err) }))
+		nc, err := nats.Connect(*url, nats.NoReconnect(), nats.ClosedHandler(func(_ *nats.Conn) {
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}), nats.Timeout(5*time.Second), nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) { errors.Add(1); fmt.Fprintln(os.Stderr, err) }))
 		check(err)
 		return nc
 	}
@@ -117,6 +123,8 @@ func main() {
 	for i := 0; i < *subs; i++ {
 		select {
 		case <-done:
+		case <-closed:
+			panic("connection closed before all deliveries")
 		case <-time.After(60 * time.Second):
 			panic("incomplete deliveries")
 		}
