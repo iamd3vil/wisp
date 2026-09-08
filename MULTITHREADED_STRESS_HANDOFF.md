@@ -86,8 +86,11 @@ longer than the allowance window is still disconnected at the cap, by design.
    with NATS alongside, using `profiling/bench/compare_versions.py`. Treat any
    default-worker failure as a regression and capture the server log.
 2. Measure the multi-publisher workload under TLS and authentication, and a
-   fan-in with several subscribers on independent subjects; batching bypasses
-   fan-out and queue groups, so those paths still pay per-message admission.
+   fan-in with several subscribers on independent subjects. Batching bypasses
+   fan-out and queue groups, so those paths still admit per message; that is
+   a possible further optimization, not a deficit against NATS, which Wisp
+   already beats 4.4x on the recorded 1000-subscriber fan-out
+   (`profiling/compare/fanout1000`) at a quarter of the CPU.
 3. If CPU still matters, the 499 Hz profile of the committed build is 89%
    Wisp / 6% kernel; the top symbols are the publish path (23%), delivery
    (10%), the reader loop (9%), control-line parsing (7%), frame encoding
