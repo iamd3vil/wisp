@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ConnectOptions {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub verbose: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub pedantic: bool,
     #[serde(default)]
     pub tls_required: bool,
@@ -18,7 +18,7 @@ pub struct ConnectOptions {
     pub lang: Option<String>,
     pub version: Option<String>,
     pub protocol: Option<i32>,
-    #[serde(default = "default_echo")]
+    #[serde(default = "default_true")]
     pub echo: bool,
     #[serde(default)]
     pub sig: Option<String>,
@@ -32,15 +32,15 @@ pub struct ConnectOptions {
     pub nkey: Option<String>,
 }
 
-fn default_echo() -> bool {
+fn default_true() -> bool {
     true
 }
 
 impl Default for ConnectOptions {
     fn default() -> Self {
         Self {
-            verbose: false,
-            pedantic: false,
+            verbose: true,
+            pedantic: true,
             tls_required: false,
             echo: true,
             auth_token: None,

@@ -114,6 +114,15 @@ class CompatibilityTests(unittest.TestCase):
             self.assertTrue(p.read().startswith(b'-ERR'))
             self.assertEqual(p.read(), b'')
 
+    def test_omitted_connect_flags_default_to_verbose_and_pedantic(self):
+        s = socket.create_connection(('127.0.0.1', self.port), timeout=3)
+        self.stack.callback(s.close)
+        f = s.makefile('rb'); self.stack.callback(f.close); f.readline()
+        s.sendall(b'CONNECT {}\r\nPUB bad..subject 1\r\nx\r\nPING\r\n')
+        self.assertEqual(f.readline(), b'+OK\r\n')
+        self.assertIn(b'Invalid Publish Subject', f.readline())
+        self.assertEqual(f.readline(), b'PONG\r\n')
+
     def test_tabs_and_unicode_subjects(self):
         p = self.peer()
         p.send('SUB café 1\r\n'.encode()); p.flush()

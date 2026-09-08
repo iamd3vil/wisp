@@ -16,10 +16,12 @@ subscriptions per connection, unsubscribe limits, reply subjects, and no-echo
 connections. Header-aware clients receive `HMSG`; legacy clients receive the
 payload without headers. Header negotiation also enables immediate 503 responses
 for requests with no responders. Verbose acknowledgements and pedantic publish
-subject validation are supported. Static token/user authentication, subject
+subject validation are supported; omitted CONNECT flags default to `verbose:true`
+and `pedantic:true`, matching NATS. Static token/user authentication, subject
 permissions, and account isolation are available through the
 [security configuration](docs/security.md). TLS 1.2/1.3 and optional mTLS use
-NATS-compatible connection negotiation. Clustering is not implemented; Wisp is not yet a full NATS Core replacement. JetStream and
+NATS-compatible connection negotiation. Wisp is not yet a full NATS Core
+replacement. Clustering is not implemented. JetStream and
 persistence are out of scope. Clustering is deferred until the single-server
 protocol, connection health, and security work is complete.
 
@@ -39,7 +41,7 @@ Configuration:
 | `WISP_MAX_PENDING_BYTES` | `67108864` | Per-connection pending output byte limit (64 MiB) |
 | `WISP_MAX_PENDING_MESSAGES` | `65536` | Per-connection pending output command limit |
 | `WISP_WRITE_DEADLINE_MS` | `10000` | Maximum time to write one output batch |
-| `WISP_DISPATCH_CACHE_CAPACITY` | `100000` | Maximum shared cached subject plans |
+| `WISP_DISPATCH_CACHE_CAPACITY` | `100000` | Maximum cached subject plans per account |
 | `WISP_WRITEV_FLUSH_THRESHOLD_BYTES` | `65536` | Target batch byte limit; a single frame may exceed it |
 
 The writer batches messages already queued and flushes when the queue is empty
