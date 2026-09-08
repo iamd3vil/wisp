@@ -8,10 +8,14 @@ from slow_consumer_integration import server
 
 
 class Peer:
-    def __init__(self, port, **options):
+    def __init__(self, port, tls_context=None, server_hostname="localhost", **options):
         self.socket = socket.create_connection(('127.0.0.1', port), timeout=3)
         self.stream = self.socket.makefile('rb')
         self.info = json.loads(self.stream.readline()[5:])
+        if tls_context is not None:
+            self.stream.close()
+            self.socket = tls_context.wrap_socket(self.socket, server_hostname=server_hostname)
+            self.stream = self.socket.makefile('rb')
         self.send(b'CONNECT ' + json.dumps(dict(verbose=False, **options)).encode() + b'\r\n')
 
     def send(self, data):

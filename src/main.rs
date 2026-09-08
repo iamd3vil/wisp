@@ -10,6 +10,7 @@ mod outbound;
 mod protocol;
 mod security;
 mod server;
+mod transport;
 
 use crate::error::ServerResult;
 use crate::handler::ClientHandler;
@@ -30,6 +31,7 @@ async fn main() -> ServerResult<()> {
         .with_max_level(Level::INFO) // Log DEBUG and above
         .init();
 
+    let tls = transport::TlsSettings::from_env()?;
     let security = std::sync::Arc::new(security::Security::from_env()?);
     let port = std::env::var("WISP_PORT")
         .ok()
@@ -52,8 +54,8 @@ async fn main() -> ServerResult<()> {
         max_payload: MAX_PAYLOAD,
         proto: 1, // Protocol level 1
         auth_required: Some(security.enabled()),
-        tls_required: None,
-        tls_verify: None,
+        tls_required: tls.as_ref().map(|_| true),
+        tls_verify: tls.as_ref().map(|t| t.verify),
         connect_urls: None, // Add cluster discovery URLs if needed
         ws_connect_urls: None,
         ldm: None,
@@ -69,7 +71,7 @@ async fn main() -> ServerResult<()> {
     };
 
     // Create and run the server
-    let nats_server = NatsServer::new(&listen_addr, handler, server_info, security).await?;
+    let nats_server = NatsServer::new(&listen_addr, handler, server_info, security, tls).await?;
     nats_server.run().await?;
 
     Ok(()) // Although run() is an infinite loop typically

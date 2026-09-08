@@ -18,7 +18,8 @@ payload without headers. Header negotiation also enables immediate 503 responses
 for requests with no responders. Verbose acknowledgements and pedantic publish
 subject validation are supported. Static token/user authentication, subject
 permissions, and account isolation are available through the
-[security configuration](docs/security.md). TLS and clustering are not implemented; Wisp is not yet a full NATS Core replacement. JetStream and
+[security configuration](docs/security.md). TLS 1.2/1.3 and optional mTLS use
+NATS-compatible connection negotiation. Clustering is not implemented; Wisp is not yet a full NATS Core replacement. JetStream and
 persistence are out of scope. Clustering is deferred until the single-server
 protocol, connection health, and security work is complete.
 
@@ -30,6 +31,10 @@ Configuration:
 | `WISP_PING_MAX` | `2` | Unanswered PINGs allowed before the next check disconnects |
 | `WISP_SECURITY_CONFIG` | unset | JSON file enabling static authentication and permissions |
 | `WISP_AUTH_TIMEOUT_MS` | `1000` | CONNECT deadline when authentication is enabled |
+| `WISP_TLS_CERT` | unset | PEM server certificate chain; requires `WISP_TLS_KEY` |
+| `WISP_TLS_KEY` | unset | PEM server private key |
+| `WISP_TLS_CLIENT_CA` | unset | PEM client CA bundle; enables mandatory client-certificate verification |
+| `WISP_TLS_TIMEOUT_MS` | `1000` | TLS handshake deadline |
 | `WISP_PORT` | `4222` | TCP listen port |
 | `WISP_MAX_PENDING_BYTES` | `67108864` | Per-connection pending output byte limit (64 MiB) |
 | `WISP_MAX_PENDING_MESSAGES` | `65536` | Per-connection pending output command limit |
@@ -68,6 +73,7 @@ python3 tests/slow_consumer_integration.py
 python3 tests/compatibility_integration.py
 python3 tests/heartbeat_integration.py
 python3 tests/security_integration.py
+python3 tests/tls_integration.py  # requires openssl
 ```
 
 The latest [NATS comparison and slow-consumer results](profiling/compare/slow-consumer-policy/REPORT.md)

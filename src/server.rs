@@ -6,6 +6,7 @@ use crate::heartbeat::{Heartbeat, Settings as HeartbeatSettings};
 use crate::outbound::{self, CloseReason, Limits, Receiver, Sender};
 use crate::protocol::{self, ConnectOptions, ServerInfo}; // Add ServerCommand
 use crate::security::{Identity, Security};
+use crate::transport::{Reader, TlsSettings, Writer};
 use bytes::{Bytes, BytesMut};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -88,7 +89,12 @@ async fn write_commands<W: AsyncWriteExt + Unpin>(
         }
         // A deadline covers the entire batch, including partial writes. On
         // timeout we close the connection; replaying a partial frame is unsafe.
-        match tokio::time::timeout(rx.write_deadline(), writer.write_all(&buf)).await {
+        match tokio::time::timeout(rx.write_deadline(), async {
+            writer.write_all(&buf).await?;
+            writer.flush().await
+        })
+        .await
+        {
             Ok(result) => result?,
             Err(_) => {
                 rx.close(CloseReason::WriteDeadline);
@@ -111,6 +117,7 @@ pub struct NatsServer<H: NatsServerHandler> {
     server_info: Arc<ServerInfo>,
     security: Arc<Security>,
     accounts: Arc<HashMap<String, Arc<H>>>,
+    tls: Option<TlsSettings>,
 }
 
 impl<H: NatsServerHandler + Clone> NatsServer<H> {
@@ -119,6 +126,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         handler: H,
         server_info: ServerInfo,
         security: Arc<Security>,
+        tls: Option<TlsSettings>,
     ) -> ServerResult<Self> {
         let listener = TcpListener::bind(addr).await?;
         info!("NATS server listening on {}", addr);
@@ -127,6 +135,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             .map(|name| (name.to_owned(), Arc::new(handler.isolated())))
             .collect();
         Ok(NatsServer {
+            tls,
             security,
             accounts: Arc::new(accounts),
             listener,
@@ -146,13 +155,35 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                     stream.set_nodelay(true)?;
                     let handler_clone = Arc::new((*self.handler).clone());
                     let server_info_clone = Arc::clone(&self.server_info);
+                    let tls = self.tls.clone();
                     let security = self.security.clone();
                     let accounts = self.accounts.clone();
 
                     tokio::spawn(async move {
                         let client_id = generate_client_id();
 
-                        let (read_stream, write_stream) = stream.into_split();
+                        let encrypted = tls.is_some();
+                        let (read_stream, write_stream) = if let Some(tls) = tls {
+                            let handshake = async {
+                                let mut stream = stream;
+                                let info = server_info_clone.to_wire_string()?;
+                                stream.write_all(info.as_bytes()).await?;
+                                let stream = tls.acceptor.accept(stream).await?;
+                                Ok::<_, ServerError>(tokio::io::split(stream))
+                            };
+                            match tokio::time::timeout(tls.timeout, handshake).await {
+                                Ok(Ok((r, w))) => {
+                                    (Reader::Tls(Box::new(r)), Writer::Tls(Box::new(w)))
+                                }
+                                _ => {
+                                    debug!(client_id, "TLS handshake failed or timed out");
+                                    return;
+                                }
+                            }
+                        } else {
+                            let (r, w) = stream.into_split();
+                            (Reader::Plain(r), Writer::Plain(w))
+                        };
 
                         // Spawn a dedicated writer task
                         let (write_task_tx, mut write_task_rx) =
@@ -173,6 +204,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                         let authenticated = Arc::new(tokio::sync::Notify::new());
                         let require_auth = security.enabled();
                         let mut connection_logic = ClientConnectionLogic {
+                            encrypted,
                             security,
                             accounts,
                             identity: None,
@@ -256,7 +288,8 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
 // Extracted logic for processing incoming commands for clarity
 struct ClientConnectionLogic<H: NatsServerHandler> {
     id: u64,
-    reader: tokio::net::tcp::OwnedReadHalf,
+    reader: Reader,
+    encrypted: bool,
     // Complete payloads are shared slices of socket-read chunks, avoiding a
     // separate allocation and copy for every published message.
     read_buffer: BytesMut,
@@ -340,11 +373,13 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
 
     /// Processes incoming commands from the client's reader half.
     async fn process_incoming(&mut self) -> ServerResult<()> {
-        let info = self.server_info.to_wire_string()?;
-        self.sender_to_writer
-            .send(ServerCommand::Send(Bytes::from(info)))
-            .await
-            .map_err(|_| ServerError::ClientDisconnected)?;
+        if !self.encrypted {
+            let info = self.server_info.to_wire_string()?;
+            self.sender_to_writer
+                .send(ServerCommand::Send(Bytes::from(info)))
+                .await
+                .map_err(|_| ServerError::ClientDisconnected)?;
+        }
         let mut processed = 0;
         loop {
             let line = self.read_line().await?;
@@ -443,6 +478,9 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
         // Use case-insensitive byte comparison instead of string conversion
         if protocol::command_matches(command_bytes, b"CONNECT") {
             let options = protocol::parse_connect_args(args_str)?;
+            if options.tls_required && !self.encrypted {
+                return Err(ServerError::InvalidProtocol("TLS Required".into()));
+            }
             if self.connect_options.is_some() {
                 return Err(ServerError::InvalidProtocol("Duplicate CONNECT".into()));
             }
@@ -702,5 +740,44 @@ mod tests {
         append_command_to_buf(&mut encoded, cmd);
         assert_eq!(encoded, b"HMSG a 1 12 13\r\nNATS/1.0\r\n\r\nx\r\n");
         assert_eq!(encoded.len(), n);
+    }
+    struct StalledFlush;
+    impl AsyncWrite for StalledFlush {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    #[tokio::test]
+    async fn write_deadline_covers_buffered_transport_flush() {
+        let (tx, mut rx) = outbound::channel(
+            0,
+            Limits {
+                write_deadline: std::time::Duration::from_millis(20),
+                ..Limits::default()
+            },
+        );
+        tx.try_send(ServerCommand::Send(Bytes::from_static(b"x")))
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            write_commands(StalledFlush, &mut rx, 65536),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            tx.try_send(ServerCommand::Send(Bytes::new())),
+            Err(CloseReason::WriteDeadline)
+        );
     }
 }

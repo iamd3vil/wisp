@@ -47,7 +47,43 @@ With authentication enabled, CONNECT must succeed before any other command.
 `WISP_AUTH_TIMEOUT_MS` defaults to 1000 ms and also covers a partial CONNECT.
 Permission denials send `-ERR` and leave the connection usable; rejected PUB/HPUB
 bodies are consumed so subsequent frames remain aligned. Authentication failures
-close the connection. TLS transport is documented separately when enabled.
+close the connection. For remote credentials, configure TLS as described below.
 
 NKeys/JWT operator mode and external auth callouts remain future extensions.
 Reference: [NATS authorization](https://docs.nats.io/learn/security/authorization).
+
+## TLS and client certificates
+
+```bash
+WISP_TLS_CERT=/etc/wisp/server-chain.pem \
+WISP_TLS_KEY=/etc/wisp/server.key \
+WISP_SECURITY_CONFIG=/etc/wisp/security.json \
+cargo run --release
+```
+
+A configured TLS listener requires TLS for every connection: it sends plaintext
+INFO advertising `tls_required`, then performs the TLS handshake before reading
+CONNECT. This is the standard NATS upgrade sequence, not TLS-handshake-first mode.
+TLS 1.2 and 1.3 are enabled. Configure the client's trusted CA and connect using
+`tls://hostname:4222`; the certificate must cover that hostname. Certificates,
+private keys, and security settings are loaded at startup; reload is not yet
+supported. Plaintext listeners reject CONNECT options that require TLS.
+
+Set `WISP_TLS_CLIENT_CA` to a PEM CA bundle to require a client certificate signed
+by a trusted CA. Missing or untrusted certificates fail the handshake. Certificate
+validation does not map a certificate to an account/user: configure static
+credentials as well to assign account identity and permissions. Without static
+authentication, all clients with trusted certificates share the global account.
+
+`WISP_TLS_TIMEOUT_MS` defaults to 1000 ms and bounds initial INFO transmission and
+the handshake. Authentication's separate CONNECT deadline starts afterward.
+Incomplete TLS configuration, invalid keys/certificates, or an empty client CA
+bundle fail startup. Buffered TLS writes and their flushes share the existing
+write deadline and pending-byte accounting.
+
+The TLS tests generate temporary certificates using `openssl`; no test keys are
+committed. They verify TLS 1.2/1.3, hostname/CA validation, mTLS rejection, combined
+certificate/token authentication, handshake deadlines, and the NATS Go client's
+TLS upgrade when the benchmark binary is available.
+
+Reference: [NATS TLS configuration](https://docs.nats.io/reference/config/tls).
