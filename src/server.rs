@@ -2,6 +2,7 @@
 use crate::command::{Publication, ServerCommand}; // Import ServerCommand
 use crate::error::{ServerError, ServerResult};
 use crate::handler::NatsServerHandler;
+use crate::heartbeat::{Heartbeat, Settings as HeartbeatSettings};
 use crate::outbound::{self, CloseReason, Limits, Receiver, Sender};
 use crate::protocol::{self, ConnectOptions, ServerInfo}; // Add ServerCommand
 use bytes::{Bytes, BytesMut};
@@ -121,6 +122,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
 
     pub async fn run(self) -> ServerResult<()> {
         let limits = Limits::from_env();
+        let heartbeat_settings = HeartbeatSettings::from_env();
 
         loop {
             match self.listener.accept().await {
@@ -150,7 +152,9 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             }
                         });
 
+                        let heartbeat = Arc::new(Heartbeat::default());
                         let mut connection_logic = ClientConnectionLogic {
+                            heartbeat: heartbeat.clone(),
                             id: client_id,
                             reader: read_stream,
                             read_buffer: BytesMut::with_capacity(64 * 1024),
@@ -164,6 +168,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             result = connection_logic.process_incoming() => result,
                             _ = &mut writer_task => Err(ServerError::ClientDisconnected),
                             _ = connection_control.closed() => Err(ServerError::ClientDisconnected),
+                            result = heartbeat.run(heartbeat_settings, &connection_control) => result,
                         };
                         if let Err(e) = result {
                             if !matches!(e, ServerError::ClientDisconnected | ServerError::Io(_)) {
@@ -230,6 +235,7 @@ struct ClientConnectionLogic<H: NatsServerHandler> {
     handler: Arc<H>,
     server_info: Arc<ServerInfo>,
     connect_options: Option<ConnectOptions>,
+    heartbeat: Arc<Heartbeat>,
     sender_to_writer: Sender,
 }
 
@@ -441,6 +447,7 @@ impl<H: NatsServerHandler> ClientConnectionLogic<H> {
                 .await
                 .map_err(|_| ServerError::ClientDisconnected)?;
         } else if protocol::command_matches(command_bytes, b"PONG") {
+            self.heartbeat.pong();
             if !args_str.is_empty() {
                 warn!(
                     "[Client {}] PONG received with unexpected arguments: '{}'",

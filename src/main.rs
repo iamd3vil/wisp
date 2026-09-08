@@ -5,6 +5,7 @@ mod command;
 mod dispatch_cache;
 mod error;
 mod handler;
+mod heartbeat;
 mod outbound;
 mod protocol;
 mod server;

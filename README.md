@@ -25,6 +25,8 @@ Configuration:
 
 | Variable | Default | Purpose |
 |---|---:|---|
+| `WISP_PING_INTERVAL_MS` | `120000` | Interval between server-initiated PINGs |
+| `WISP_PING_MAX` | `2` | Unanswered PINGs allowed before the next check disconnects |
 | `WISP_PORT` | `4222` | TCP listen port |
 | `WISP_MAX_PENDING_BYTES` | `67108864` | Per-connection pending output byte limit (64 MiB) |
 | `WISP_MAX_PENDING_MESSAGES` | `65536` | Per-connection pending output command limit |
@@ -47,6 +49,10 @@ The byte budget counts protocol bytes, not kernel buffers or total process memor
 Disconnect logs include the reason, pending counts, and a cumulative slow-consumer
 counter. See the [policy and validation report](profiling/compare/slow-consumer-policy/REPORT.md).
 
+The server checks liveness independently of socket reads. PONG resets the
+unanswered-PING count; clients exceeding the configured allowance disconnect
+with a stale-connection error, including clients stalled partway through a frame.
+
 Validation:
 
 ```bash
@@ -57,6 +63,7 @@ cargo build --release --locked
 python3 tests/protocol_integration.py
 python3 tests/slow_consumer_integration.py
 python3 tests/compatibility_integration.py
+python3 tests/heartbeat_integration.py
 ```
 
 The latest [NATS comparison and slow-consumer results](profiling/compare/slow-consumer-policy/REPORT.md)
