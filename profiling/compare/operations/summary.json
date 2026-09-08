@@ -1,0 +1,54 @@
+{
+  "single64": {
+    "wisp": {
+      "delivery_mps": 5523572.9125332115,
+      "seconds": 0.543126713,
+      "server_cpu_seconds": 0.54,
+      "server_peak_rss_kib": 8212
+    },
+    "nats": {
+      "delivery_mps": 5708027.03116874,
+      "seconds": 0.525575647,
+      "server_cpu_seconds": 0.68,
+      "server_peak_rss_kib": 20676
+    }
+  },
+  "fanout100": {
+    "wisp": {
+      "delivery_mps": 15853444.845682276,
+      "seconds": 0.630777733,
+      "server_cpu_seconds": 4.68,
+      "server_peak_rss_kib": 28572
+    },
+    "nats": {
+      "delivery_mps": 5937821.608190639,
+      "seconds": 1.6841193049999998,
+      "server_cpu_seconds": 13.16,
+      "server_peak_rss_kib": 26820
+    }
+  },
+  "fanout1000": {
+    "wisp": {
+      "delivery_mps": 9212264.70941348,
+      "seconds": 10.855094068,
+      "server_cpu_seconds": 85.54,
+      "server_peak_rss_kib": 80048
+    },
+    "nats": {
+      "delivery_mps": 2486527.5588546186,
+      "seconds": 40.216726995,
+      "server_cpu_seconds": 312.21999999999997,
+      "server_peak_rss_kib": 95424
+    }
+  },
+  "rtt64": {
+    "wisp": {
+      "p50_us": 16.87,
+      "p99_us": 21.83
+    },
+    "nats": {
+      "p50_us": 19.5,
+      "p99_us": 24.88
+    }
+  }
+}

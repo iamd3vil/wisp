@@ -91,14 +91,14 @@ python3 tests/monitoring_integration.py
 python3 tests/operations_integration.py
 ```
 
-The latest [Core/security regression results](profiling/compare/core-security/REPORT.md)
-cover the protocol, heartbeat, and static-security additions. With one publisher
-and 1,000 separate subscriber connections, Wisp achieved a median 9.33 million
-deliveries/sec versus NATS's 2.40 million (3.89×), with all expected deliveries
-completed. These are three-run plaintext loopback measurements on one shared
-host, not TLS/auth-enabled capacity measurements. Some smaller workloads regressed
-relative to the previous Wisp implementation. The report records the measured
-commits and subsequent error-reporting correction.
+The latest [operations regression results](profiling/compare/operations/REPORT.md)
+cover resource limits, Prometheus metrics, reloads, and graceful shutdown. With
+one publisher and 1,000 subscriber connections, Wisp achieved a median 9.21 million
+deliveries/sec versus NATS's 2.49 million (3.70×), with all expected deliveries
+completed. The 64-byte single-subscriber case was about 3.2% slower than NATS.
+These are three-run plaintext loopback measurements on one shared host, with the
+monitoring listener disabled; they do not measure scrape overhead or TLS/auth-enabled
+capacity. The report records measured commits, methodology, and remaining gaps.
 
 See the [benchmark harness and reproduction instructions](profiling/bench/README.md)
 and the earlier [optimization report](profiling/compare/improvements/REPORT.md)
