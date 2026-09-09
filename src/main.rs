@@ -50,7 +50,6 @@ async fn main() -> ServerResult<()> {
         tls_required: runtime.tls.as_ref().map(|_| true),
         tls_verify: runtime.tls.as_ref().map(|t| t.verify),
         connect_urls: None, // Filled from cluster membership per connection
-        client_connect_urls: None,
         ws_connect_urls: None,
         ldm: None,
         git_commit: None,

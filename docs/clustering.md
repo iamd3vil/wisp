@@ -74,18 +74,34 @@ Interest is exchanged as `RS+ <account> <subject> [<queue> <weight>]` and
 appears or the last one disappears. A newly established route receives a snapshot
 of all current interest. Messages are `RMSG <account> <subject> [reply] <size>`,
 with `+ <reply> <queue>...` or `| <queue>...` when queue groups are selected, and
-`HRMSG` carrying a header length. This is the NATS route wire format, but
-interoperability with `nats-server` routes has not been verified: NATS 2.10+
-negotiates route pooling and per-account routes that Wisp does not implement.
+`HMSG <account> <subject> [reply] <header_len> <total>` for messages with headers.
+
+## nats-server interoperability
+
+Wisp joins a mesh of `nats-server` 2.x nodes as what NATS calls an old server:
+its route INFO carries no `route_pool_size`, so a NATS peer opens a single
+unpooled connection to it and, for its per-account (`$SYS`) route, logs
+`Not possible to have a dedicated route for account "$SYS"` once and stops
+trying. Wisp logs that refusal at debug level. Everything else follows NATS:
+the route CONNECT carries the cluster name and no `lang`, the first connection
+registered for a server ID wins and later ones are closed as duplicates, and
+gossip INFO uses the `ip` route URL. NATS-to-NATS routes in the same mesh keep
+their pooling. `tests/cluster_integration.py` runs mixed meshes against a real
+`nats-server` when one is found on `PATH` or in `NATS_SERVER`.
+
+Not covered: route TLS, route compression (leave `cluster.compression` off on
+NATS peers or they will negotiate it away for Wisp), leafnode origin (`LS+`),
+gateways, and account import/export permissions on routes.
 
 ## Connection lifecycle
 
 Each configured route is redialled one second after it closes, indefinitely.
 Discovered routes are dialled up to three times and then forgotten until a peer
-gossips them again. When two servers dial each other, the connection whose dialer
-has the lexically smaller server ID survives on both sides; the other is closed
-with `-ERR 'Duplicate Route'` and its dialer waits until the surviving route is
-gone before dialling again.
+gossips them again. When two servers dial each other, the first connection each
+side registers for that server ID survives and the later one is closed quietly as
+a duplicate, matching nats-server. A dialer whose connection was the duplicate
+waits until the surviving route is gone before dialling again. If the two sides
+happen to keep opposite connections, both close and both redial a second later.
 
 A route that fails its heartbeat, exceeds its output limits, or misses its write
 deadline is closed like a slow client. Messages queued for it are discarded, and

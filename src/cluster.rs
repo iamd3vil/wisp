@@ -1,8 +1,9 @@
-//! Full-mesh routes speaking the NATS route protocol (`RS+`, `RS-`, `RMSG`).
+//! Full-mesh routes speaking the NATS route protocol (`RS+`, `RS-`, `RMSG`,
+//! `HMSG`).
 //!
 //! Every server solicits its configured routes and accepts routes on the
 //! cluster listener. Interest propagates as `RS+`/`RS-` per account; messages
-//! travel exactly one hop as `RMSG`/`HRMSG`, so the mesh must be complete.
+//! travel exactly one hop as `RMSG`/`HMSG`, so the mesh must be complete.
 //! Newly established routes are gossiped as `INFO` so peers dial each other.
 use crate::command::{Publication, ServerCommand};
 use crate::config::{ClusterConfig, route_host_port};
@@ -93,9 +94,6 @@ struct RouteEntry {
     connection: u64,
     sender: Sender,
     url: String,
-    /// The dialer had the smaller server id. When two servers dial each other
-    /// the canonical connection survives on both sides.
-    canonical: bool,
     client_urls: Vec<String>,
 }
 
@@ -157,8 +155,8 @@ impl Cluster {
         info.port = config.port;
         info.cluster = Some(config.name.clone());
         info.ip = Some(route_url.clone());
-        info.client_connect_urls = client_url.clone().map(|url| vec![url]);
-        info.connect_urls = None;
+        // In a route INFO, nats-server carries its client URLs in connect_urls.
+        info.connect_urls = client_url.clone().map(|url| vec![url]);
         info.auth_required = Some(auth.is_some());
         info.tls_required = None;
         info.tls_verify = None;
@@ -194,17 +192,14 @@ impl Cluster {
         self.routes.lock().unwrap().contains_key(server_id)
     }
 
+    /// The first connection registered for a server ID wins and later ones
+    /// are duplicates, as in nats-server's unpooled mode. Both sides of a
+    /// mutual dial therefore keep the same connection, and a dialer whose
+    /// connection lost waits for the survivor to close before dialing again.
     fn register(&self, server_id: &str, entry: RouteEntry) -> Result<(), ()> {
         let mut routes = self.routes.lock().unwrap();
-        if let Some(existing) = routes.get(server_id) {
-            if !(entry.canonical && !existing.canonical) {
-                return Err(());
-            }
-            existing.sender.close(CloseReason::Disconnected);
-            self.resources
-                .metrics
-                .routes
-                .fetch_sub(1, Ordering::Relaxed);
+        if routes.contains_key(server_id) {
+            return Err(());
         }
         routes.insert(server_id.to_owned(), entry);
         self.resources
@@ -289,23 +284,23 @@ impl Cluster {
         bool::from(user.ct_eq(&supplied_user) & password.ct_eq(&supplied_pass))
     }
 
+    /// nats-server treats a route CONNECT carrying `lang` as a misdirected
+    /// client and requires the cluster name; `name` is the server ID.
     fn connect_frame(&self) -> Bytes {
-        let options = ConnectOptions {
-            verbose: false,
-            pedantic: false,
-            name: Some(self.server_id.clone()),
-            lang: Some("wisp".into()),
-            version: Some(crate::SERVER_VERSION.into()),
-            protocol: Some(1),
-            headers: Some(true),
-            user: self.config.user.clone(),
-            pass: self.config.password.clone(),
-            ..ConnectOptions::default()
-        };
-        Bytes::from(format!(
-            "CONNECT {}\r\n",
-            serde_json::to_string(&options).expect("serializable options")
-        ))
+        let mut options = serde_json::json!({
+            "verbose": false,
+            "pedantic": false,
+            "tls_required": false,
+            "echo": true,
+            "headers": true,
+            "name": self.server_id,
+            "cluster": self.config.name,
+        });
+        if let (Some(user), Some(password)) = (&self.config.user, &self.config.password) {
+            options["user"] = user.as_str().into();
+            options["pass"] = password.as_str().into();
+        }
+        Bytes::from(format!("CONNECT {options}\r\n"))
     }
 }
 
@@ -412,7 +407,7 @@ enum Outcome {
     Established,
     /// Closed before registering.
     Failed,
-    /// Another connection to this server id is canonical.
+    /// Another connection to this server id was registered first.
     Duplicate(String),
     SelfRoute,
     Shutdown,
@@ -490,8 +485,10 @@ async fn run_route<H: NatsServerHandler + Clone>(
         _ if session.registered.is_some() => Outcome::Established,
         _ => Outcome::Failed,
     };
+    // Duplicates close quietly: the peer detects the same duplicate itself.
     if let Err(e) = &result
         && !matches!(e, ServerError::ClientDisconnected | ServerError::Io(_))
+        && !matches!(&outcome, Outcome::Duplicate(_))
     {
         session.flush();
         let _ = sender.try_send(ServerCommand::SendImmediate(protocol::format_err(
@@ -503,6 +500,9 @@ async fn run_route<H: NatsServerHandler + Clone>(
         Ok(()) => {}
         Err(ServerError::ClientDisconnected) | Err(ServerError::Io(_)) => {
             debug!(connection, "Route closed")
+        }
+        Err(e) if matches!(&outcome, Outcome::Duplicate(_)) => {
+            debug!(connection, remote = ?session.remote_id, error=%e, "Duplicate route closed")
         }
         Err(e) => warn!(connection, error=%e, "Route connection error"),
     }
@@ -593,7 +593,8 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
                     "Authorization Violation".into(),
                 ));
             }
-            let routed_headers = command.eq_ignore_ascii_case(b"HRMSG");
+            // nats-server routes header messages as HMSG, not HRMSG.
+            let routed_headers = command.eq_ignore_ascii_case(b"HMSG");
             if routed_headers || command.eq_ignore_ascii_case(b"RMSG") {
                 self.routed_message(args, routed_headers).await?;
             } else if command.eq_ignore_ascii_case(b"RS+") {
@@ -637,6 +638,13 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
                         "Authorization Violation".into(),
                     ));
                 }
+                if options
+                    .cluster
+                    .as_deref()
+                    .is_some_and(|name| name != self.cluster.config.name)
+                {
+                    return Err(ServerError::InvalidProtocol("Cluster name mismatch".into()));
+                }
                 self.authenticated = true;
             } else if command.eq_ignore_ascii_case(b"PING") {
                 self.flush();
@@ -651,6 +659,16 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
                 let message = args.trim().trim_matches('\'');
                 if message == "Duplicate Route" {
                     return Err(ServerError::InvalidProtocol("Duplicate Route".into()));
+                }
+                if message.starts_with("Not possible to have a dedicated route") {
+                    // nats-server wanted a per-account route, saw that this
+                    // server does not pool routes, and gives up on that one
+                    // connection without retrying. The shared route still works.
+                    debug!(
+                        connection = self.connection,
+                        message, "Peer declined a per-account route"
+                    );
+                    return Err(ServerError::ClientDisconnected);
                 }
                 warn!(
                     connection = self.connection,
@@ -674,10 +692,6 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
         if info.cluster.as_deref() != Some(self.cluster.config.name.as_str()) {
             return Err(ServerError::InvalidProtocol("Cluster name mismatch".into()));
         }
-        let canonical = match &self.solicited {
-            Some(_) => self.cluster.server_id < info.server_id,
-            None => info.server_id < self.cluster.server_id,
-        };
         let url = info
             .ip
             .clone()
@@ -687,8 +701,7 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
             connection: self.connection,
             sender: self.sender.clone(),
             url,
-            canonical,
-            client_urls: info.client_connect_urls.clone().unwrap_or_default(),
+            client_urls: info.connect_urls.clone().unwrap_or_default(),
         };
         if self.cluster.register(&info.server_id, entry).is_err() {
             return Err(ServerError::InvalidProtocol("Duplicate Route".into()));

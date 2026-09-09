@@ -30,6 +30,9 @@ pub struct ConnectOptions {
     pub headers: Option<bool>,
     #[serde(default)]
     pub nkey: Option<String>,
+    /// Route CONNECT: the dialer's cluster name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -55,6 +58,7 @@ impl Default for ConnectOptions {
             no_responders: None,
             headers: None,
             nkey: None,
+            cluster: None,
         }
     }
 }
@@ -78,11 +82,9 @@ pub struct ServerInfo {
     pub tls_required: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_verify: Option<bool>,
+    /// Client addresses of the cluster; in a route INFO, the sender's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connect_urls: Option<Vec<String>>,
-    /// Route INFO only: client addresses this server serves, gossiped to peers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_connect_urls: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ws_connect_urls: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -386,8 +388,8 @@ pub fn parse_hpub_args(args: &str) -> ServerResult<(&str, Option<&str>, usize, u
 
 /// Routed message arguments: `RMSG <account> <subject> [reply] <size>`, or
 /// with queue groups `RMSG <account> <subject> + <reply> <queue>... <size>`
-/// and `RMSG <account> <subject> | <queue>... <size>`. `HRMSG` adds the header
-/// length before the total, as HPUB does.
+/// and `RMSG <account> <subject> | <queue>... <size>`. The header form is
+/// `HMSG <account> <subject> [reply] <header_len> <total>`, as HPUB does.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RoutedArgs<'a> {
     pub account: &'a str,

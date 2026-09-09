@@ -14,6 +14,8 @@ from monitoring_integration import free_port, get, samples
 from protocol_integration import ROOT
 
 BIN = os.environ.get('WISP_BIN', str(ROOT / 'target/release/wisp'))
+NATS_SERVER = os.environ.get('NATS_SERVER') or shutil.which('nats-server') or (
+    '/tmp/wisp-bench-tools/nats-server' if os.path.exists('/tmp/wisp-bench-tools/nats-server') else None)
 
 
 class Node:
@@ -68,6 +70,43 @@ class Node:
                 return
             time.sleep(.02)
         raise AssertionError(f'{self.name}: routes={self.routes()} expected {count}\n{self.logs()}')
+
+
+class NatsNode(Node):
+    """A real nats-server in the same cluster, for interoperability checks."""
+    def __init__(self, folder, name, seeds=()):
+        self.name = name
+        self.port, self.http, self.route_port = free_port(), free_port(), free_port()
+        self.path = Path(folder) / f'{name}.conf'
+        routes = ', '.join(f'nats-route://127.0.0.1:{p}' for p in seeds)
+        self.path.write_text(f"""
+server_name: {name}
+listen: 127.0.0.1:{self.port}
+http: 127.0.0.1:{self.http}
+cluster {{ name: test
+  listen: 127.0.0.1:{self.route_port}
+  routes = [ {routes} ] }}
+""")
+        self.log = tempfile.TemporaryFile()
+        self.process = None
+
+    def start(self):
+        self.process = subprocess.Popen([NATS_SERVER, '-c', str(self.path), '-DV'],
+                                        stdout=self.log, stderr=subprocess.STDOUT)
+        for _ in range(300):
+            if self.process.poll() is not None:
+                raise RuntimeError(self.logs())
+            try:
+                if get(self.http, '/healthz')[0] == 200:
+                    return self
+            except OSError:
+                pass
+            time.sleep(.01)
+        raise RuntimeError('nats-server did not become ready')
+
+    def routes(self):
+        return json.loads(get(self.http, '/routez')[2])['num_routes']
+
 
 
 @contextlib.contextmanager
@@ -236,6 +275,78 @@ class ClusterTests(unittest.TestCase):
             cwd=ROOT / 'profiling/bench', capture_output=True, text=True, timeout=120,
             env={**os.environ, 'WISP_TEST_URLS': f'nats://127.0.0.1:{a.port},nats://127.0.0.1:{b.port}'})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(NATS_SERVER, 'requires nats-server')
+    def test_interoperates_with_nats_server_routes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            wisp = Node(folder, 'wisp')
+            nats = NatsNode(folder, 'nats1', [wisp.route_port])
+            wisp.settings['cluster']['routes'] = [f'nats-route://127.0.0.1:{nats.route_port}']
+            wisp.path.write_text(json.dumps(wisp.settings))
+            self.stack.callback(wisp.close); self.stack.callback(nats.close)
+            wisp.start(); nats.start()
+            wisp.wait_routes(1); nats.wait_routes(1)
+            on_wisp, on_nats = self.peer(wisp, headers=True), self.peer(nats, headers=True)
+            on_wisp.send(b'SUB from.nats 1\r\nSUB work workers 2\r\n'); on_wisp.flush()
+            on_nats.send(b'SUB from.wisp 1\r\nSUB work workers 2\r\n'); on_nats.flush()
+            self.settle(on_wisp); self.settle(on_nats)
+            headers = b'NATS/1.0\r\nX: 1\r\n\r\n'
+            on_nats.send(b'PUB from.nats reply.a 2\r\nhi\r\n')
+            on_nats.send(f'HPUB from.nats {len(headers)} {len(headers)+2}\r\n'.encode() + headers + b'hi\r\n')
+            on_nats.flush()
+            self.assertEqual(self.expect(on_wisp, 2), [
+                ([b'MSG', b'from.nats', b'1', b'reply.a', b'2'], b'hi'),
+                ([b'HMSG', b'from.nats', b'1', str(len(headers)).encode(), str(len(headers)+2).encode()], headers + b'hi'),
+            ])
+            on_wisp.send(b'PUB from.wisp reply.b 2\r\nyo\r\n')
+            on_wisp.send(f'HPUB from.wisp {len(headers)} {len(headers)+2}\r\n'.encode() + headers + b'yo\r\n')
+            on_wisp.flush()
+            self.assertEqual(self.expect(on_nats, 2), [
+                ([b'MSG', b'from.wisp', b'1', b'reply.b', b'2'], b'yo'),
+                ([b'HMSG', b'from.wisp', b'1', str(len(headers)).encode(), str(len(headers)+2).encode()], headers + b'yo'),
+            ])
+            # Queue groups: Wisp prefers its local member; nats-server spreads
+            # across local and routed members. Either way exactly one delivery.
+            for _ in range(5):
+                on_wisp.send(b'PUB work 1\r\nx\r\n')
+            self.expect(on_wisp, 5); self.expect(on_nats, 0)
+            for _ in range(5):
+                on_nats.send(b'PUB work 1\r\nx\r\n')
+            time.sleep(.3)
+            self.assertEqual(len(on_nats.flush()) + len(on_wisp.flush()), 5)
+            # Withdrawal crosses too: a remote-only queue member takes everything.
+            on_wisp.send(b'UNSUB 2\r\n'); on_wisp.flush(); self.settle(on_wisp)
+            for _ in range(5):
+                on_wisp.send(b'PUB work 1\r\nx\r\n')
+            on_wisp.flush()
+            self.expect(on_nats, 5); self.expect(on_wisp, 0)
+            # The mutual dial settled on one connection per side, without churn.
+            self.assertEqual(wisp.routes(), 1); self.assertEqual(nats.routes(), 1)
+            self.assertNotIn('Route connection error', wisp.logs())
+            self.assertNotIn('attempted to connect to route port', nats.logs())
+
+    @unittest.skipUnless(NATS_SERVER, 'requires nats-server')
+    def test_gossip_between_nats_servers_and_wisp_completes_the_mesh(self):
+        with tempfile.TemporaryDirectory() as folder:
+            nats1 = NatsNode(folder, 'nats1')
+            nats2 = NatsNode(folder, 'nats2', [nats1.route_port])
+            wisp = Node(folder, 'wisp', [nats1.route_port])
+            for n in (nats1, nats2, wisp):
+                self.stack.callback(n.close); n.start()
+            wisp.wait_routes(2)
+            nats1.wait_routes(3 + 1 + 1)  # Pooled and $SYS routes to nats2, one to Wisp.
+            subs = [self.peer(n) for n in (nats1, nats2, wisp)]
+            for s in subs:
+                s.send(b'SUB fan 1\r\n'); s.flush()
+            pub = self.peer(nats2); self.settle(pub); self.settle(pub)
+            for i in range(10):
+                pub.send(f'PUB fan 2\r\n{i:02d}\r\n'.encode())
+            pub.flush()
+            for s in subs:
+                self.assertEqual([b for _, b in self.expect(s, 10)], [f'{i:02d}'.encode() for i in range(10)])
+            client = self.peer(wisp, protocol=1)
+            self.assertEqual(sorted(client.info['connect_urls']),
+                             sorted(f'127.0.0.1:{n.port}' for n in (nats1, nats2, wisp)))
 
     def test_route_credentials_are_enforced(self):
         with tempfile.TemporaryDirectory() as folder:

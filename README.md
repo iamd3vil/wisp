@@ -24,9 +24,10 @@ permissions, and account isolation are available through the
 NATS-compatible connection negotiation. Servers form a full mesh over the NATS
 route protocol with per-account interest propagation, cluster-wide queue groups,
 gossip discovery, and `connect_urls` for client failover; see
-[clustering](docs/clustering.md). Interoperability with `nats-server` routes is
-not verified, and route TLS is not implemented. Wisp is not yet a full NATS Core
-replacement. JetStream and persistence are out of scope.
+[clustering](docs/clustering.md). Wisp joins meshes with `nats-server` 2.x as
+an unpooled route, verified against 2.14.6 in the cluster tests; route TLS and
+compression are not implemented. Wisp is not yet a full NATS Core replacement.
+JetStream and persistence are out of scope.
 
 Configuration also supports a JSON file, validated SIGHUP reloads, certificate
 rotation, and bounded SIGTERM/SIGINT draining on Unix. See the
@@ -106,7 +107,7 @@ python3 tests/resource_integration.py
 python3 tests/monitoring_integration.py
 python3 tests/operations_integration.py
 python3 tests/multipublisher_integration.py
-python3 tests/cluster_integration.py  # Go client case requires Go
+python3 tests/cluster_integration.py  # Go client and nats-server cases need Go / nats-server
 ```
 
 The earlier [publish-path profiling report](profiling/compare/path-regression/REPORT.md)

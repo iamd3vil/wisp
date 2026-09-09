@@ -151,6 +151,9 @@ struct QueueDispatch {
 struct RouteDispatch {
     /// `RMSG <account> <subject> `; the reply field carries queue names.
     header: Bytes,
+    /// `MSG <account> <subject> `: with the encoder's `H` prefix this is the
+    /// `HMSG` form nats-server uses for routed messages with headers.
+    header_with_headers: Bytes,
     sender: Sender,
     plain: Option<Arc<Subscription>>,
     queues: Vec<(String, Arc<Subscription>)>,
@@ -510,6 +513,10 @@ impl ClientHandler {
                 let route = *routes_by_id.entry(sub.client_id).or_insert_with(|| {
                     plan.routes.push(RouteDispatch {
                         header: Bytes::from(format!("RMSG {} {subject} ", routing.account)),
+                        header_with_headers: Bytes::from(format!(
+                            "MSG {} {subject} ",
+                            routing.account
+                        )),
                         sender: sub.sender.clone(),
                         plain: None,
                         queues: Vec::new(),
@@ -882,10 +889,15 @@ impl NatsServerHandler for ClientHandler {
                     }
                     (None, false) => Some(Bytes::from(format!("| {}", queues.join(" ")))),
                 };
+                let header_prefix = if payload.header_len.is_some() {
+                    route.header_with_headers.clone()
+                } else {
+                    route.header.clone()
+                };
                 let sent = route
                     .sender
                     .try_send_with_pressure(ServerCommand::SendMessage {
-                        header_prefix: route.header.clone(),
+                        header_prefix,
                         reply_to: reply_field,
                         header_len: payload.header_len,
                         payload_len: payload.body.len(),
