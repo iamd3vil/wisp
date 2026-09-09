@@ -1,3 +1,4 @@
+use crate::cluster::Cluster;
 use crate::command::{Publication, ServerCommand};
 use crate::dispatch_cache::DispatchCache;
 use crate::error::{ServerError, ServerResult};
@@ -17,10 +18,24 @@ use std::sync::{Arc, Mutex, RwLock};
 /// Uses native async fn in traits (Rust 2024 edition) to avoid
 /// the per-call Box allocation imposed by #[async_trait].
 pub trait NatsServerHandler: Send + Sync + 'static {
-    fn isolated(&self) -> Self
+    /// A fresh routing table for `account`, sharing resources and cluster.
+    fn isolated(&self, account: &str) -> Self
     where
         Self: Sized;
     fn set_subscribe_permission(&self, client_id: u64, permission: Arc<Permission>);
+    /// Remote interest learned from a route (`RS+`). Deliveries to it are
+    /// encoded as routed messages on `sender`.
+    fn route_subscribe(
+        &self,
+        route_id: u64,
+        subject: &str,
+        queue: Option<&str>,
+        sender: &Sender,
+    ) -> ServerResult<()>;
+    /// Remote interest withdrawn by a route (`RS-`).
+    fn route_unsubscribe(&self, route_id: u64, subject: &str, queue: Option<&str>);
+    /// Send this account's current local interest to a newly connected route.
+    fn send_interest(&self, sender: &Sender);
     /// Called when a client issues a CONNECT command.
     fn handle_connect(
         &self,
@@ -92,6 +107,8 @@ struct Subscription {
     echo: Arc<AtomicBool>,
     headers: Arc<AtomicBool>,
     permission: Option<Arc<Permission>>,
+    /// Interest learned from a route rather than a local client.
+    route: bool,
     active: AtomicBool,
     delivered: AtomicU64,
     limit: AtomicU64,
@@ -121,14 +138,29 @@ struct SubscriberDispatch {
 
 #[derive(Debug, Default)]
 struct QueueDispatch {
+    /// Local members; a routed message reaches a group only through these.
     members: Vec<SubscriberDispatch>,
+    /// Routes with members of this group as (route, queue) indices into the
+    /// plan's routes. Used only when no local member takes the message.
+    remotes: Vec<(usize, usize)>,
     next: AtomicUsize,
+}
+
+/// One routed message per publication reaches each route with any interest.
+#[derive(Debug)]
+struct RouteDispatch {
+    /// `RMSG <account> <subject> `; the reply field carries queue names.
+    header: Bytes,
+    sender: Sender,
+    plain: Option<Arc<Subscription>>,
+    queues: Vec<(String, Arc<Subscription>)>,
 }
 
 #[derive(Debug, Default)]
 struct DispatchPlan {
     broadcast: Vec<SubscriberDispatch>,
     queues: Vec<QueueDispatch>,
+    routes: Vec<RouteDispatch>,
 }
 
 #[derive(Debug)]
@@ -143,12 +175,20 @@ struct RoutingTable {
     headers: AHashMap<u64, Arc<AtomicBool>>,
     permissions: AHashMap<u64, Arc<Permission>>,
     resources: Arc<Resources>,
+    account: Arc<str>,
+    cluster: Option<Arc<Cluster>>,
+    /// Local subscriptions per (subject, queue). Routes learn only the
+    /// transitions to and from zero.
+    interest: AHashMap<(String, Option<String>), usize>,
 }
 
 impl RoutingTable {
-    fn new(resources: Arc<Resources>) -> Self {
+    fn new(resources: Arc<Resources>, account: Arc<str>, cluster: Option<Arc<Cluster>>) -> Self {
         Self {
             resources,
+            account,
+            cluster,
+            interest: AHashMap::new(),
             next_id: 1,
             index: submap::SubMap::new()
                 .separator('.')
@@ -175,7 +215,98 @@ impl RoutingTable {
                 self.by_client.remove(&sub.client_id);
             }
         }
+        if !sub.route {
+            self.interest_changed(&sub.subject, sub.queue.as_deref(), false);
+        }
         true
+    }
+
+    /// Track local interest and tell routes about transitions. Called under
+    /// the write lock so interest updates reach every route in table order.
+    fn interest_changed(&mut self, subject: &str, queue: Option<&str>, added: bool) {
+        let key = (subject.to_owned(), queue.map(str::to_owned));
+        let transition = if added {
+            let count = self.interest.entry(key).or_insert(0);
+            *count += 1;
+            *count == 1
+        } else {
+            match self.interest.get_mut(&key) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    self.interest.remove(&key);
+                    true
+                }
+                None => false,
+            }
+        };
+        if transition && let Some(cluster) = &self.cluster {
+            cluster.broadcast(crate::cluster::interest_frame(
+                &self.account,
+                subject,
+                queue,
+                added,
+            ));
+        }
+    }
+
+    fn insert(
+        &mut self,
+        client_id: u64,
+        subject: &str,
+        queue: Option<&str>,
+        sid: &str,
+        sender: &Sender,
+        route: bool,
+    ) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let echo = self
+            .echo
+            .entry(client_id)
+            .or_insert_with(|| Arc::new(AtomicBool::new(true)))
+            .clone();
+        let headers = self
+            .headers
+            .entry(client_id)
+            .or_insert_with(|| Arc::new(AtomicBool::new(route)))
+            .clone();
+        let sub = Arc::new(Subscription {
+            id,
+            client_id,
+            sid: sid.into(),
+            subject: subject.into(),
+            queue: queue.map(str::to_owned),
+            sender: sender.clone(),
+            echo,
+            headers,
+            permission: self.permissions.get(&client_id).cloned(),
+            route,
+            active: AtomicBool::new(true),
+            delivered: AtomicU64::new(0),
+            limit: AtomicU64::new(u64::MAX),
+        });
+        self.index.register_client(&id);
+        self.index.subscribe(subject, &id);
+        self.subscriptions.insert(id, sub);
+        self.resources.subscriptions.fetch_add(1, Ordering::Relaxed);
+        self.by_client
+            .entry(client_id)
+            .or_default()
+            .insert(sid.into(), id);
+        if !route {
+            self.interest_changed(subject, queue, true);
+        }
+    }
+}
+
+/// Route interest is keyed by subject and queue; no client SID exists.
+fn route_sid(subject: &str, queue: Option<&str>) -> String {
+    match queue {
+        Some(queue) => format!("{subject} {queue}"),
+        None => subject.to_owned(),
     }
 }
 
@@ -272,6 +403,8 @@ pub struct ClientHandler {
     pending: Mutex<PendingDeliveries>,
     cache_capacity: usize,
     resources: Arc<Resources>,
+    account: Arc<str>,
+    cluster: Option<Arc<Cluster>>,
 }
 
 impl Clone for ClientHandler {
@@ -285,6 +418,8 @@ impl Clone for ClientHandler {
             pending: Mutex::new(PendingDeliveries::default()),
             resources: self.resources.clone(),
             cache_capacity: self.cache_capacity,
+            account: self.account.clone(),
+            cluster: self.cluster.clone(),
         }
     }
 }
@@ -298,9 +433,24 @@ impl ClientHandler {
         )
     }
 
+    #[cfg(test)]
     pub fn with_resources(resources: Arc<Resources>, capacity: usize) -> Self {
+        Self::for_account(resources, capacity, "$G", None)
+    }
+
+    pub fn for_account(
+        resources: Arc<Resources>,
+        capacity: usize,
+        account: &str,
+        cluster: Option<Arc<Cluster>>,
+    ) -> Self {
+        let account: Arc<str> = account.into();
         Self {
-            routing: Arc::new(RwLock::new(RoutingTable::new(resources.clone()))),
+            routing: Arc::new(RwLock::new(RoutingTable::new(
+                resources.clone(),
+                account.clone(),
+                cluster.clone(),
+            ))),
             generation: Arc::new(AtomicU64::new(0)),
             cache: Arc::new(DispatchCache::new(capacity)),
             last_dispatch: Mutex::new(None),
@@ -308,6 +458,8 @@ impl ClientHandler {
             pending: Mutex::new(PendingDeliveries::default()),
             resources,
             cache_capacity: capacity,
+            account,
+            cluster,
         }
     }
 
@@ -343,7 +495,8 @@ impl ClientHandler {
         let routing = self.routing.read().unwrap();
         let generation = self.generation.load(Ordering::Acquire);
         let mut plan = DispatchPlan::default();
-        let mut queues: AHashMap<&str, Vec<SubscriberDispatch>> = AHashMap::new();
+        let mut queues: AHashMap<&str, QueueDispatch> = AHashMap::new();
+        let mut routes_by_id: AHashMap<u64, usize> = AHashMap::new();
         for id in routing.index.get_subscribers(subject) {
             let sub = &routing.subscriptions[&id];
             // submap permits a zero-token trailing wildcard. NATS requires at
@@ -353,23 +506,41 @@ impl ClientHandler {
             {
                 continue;
             }
+            if sub.route {
+                let route = *routes_by_id.entry(sub.client_id).or_insert_with(|| {
+                    plan.routes.push(RouteDispatch {
+                        header: Bytes::from(format!("RMSG {} {subject} ", routing.account)),
+                        sender: sub.sender.clone(),
+                        plain: None,
+                        queues: Vec::new(),
+                    });
+                    plan.routes.len() - 1
+                });
+                let dispatch = &mut plan.routes[route];
+                match sub.queue.as_deref() {
+                    Some(queue) => {
+                        dispatch.queues.push((queue.to_owned(), sub.clone()));
+                        queues
+                            .entry(queue)
+                            .or_default()
+                            .remotes
+                            .push((route, dispatch.queues.len() - 1));
+                    }
+                    None => dispatch.plain = Some(sub.clone()),
+                }
+                continue;
+            }
             let dispatch = SubscriberDispatch {
                 subscription: sub.clone(),
                 header: protocol::format_msg_header_prefix(subject, &sub.sid),
             };
             if let Some(queue) = sub.queue.as_deref() {
-                queues.entry(queue).or_default().push(dispatch);
+                queues.entry(queue).or_default().members.push(dispatch);
             } else {
                 plan.broadcast.push(dispatch);
             }
         }
-        plan.queues = queues
-            .into_values()
-            .map(|members| QueueDispatch {
-                members,
-                next: AtomicUsize::new(0),
-            })
-            .collect();
+        plan.queues = queues.into_values().collect();
         let plan = Arc::new(plan);
         self.cache.insert(subject, generation, plan.clone());
         self.remember(subject, generation, &plan);
@@ -498,8 +669,67 @@ fn valid_subscription(subject: &str) -> bool {
 }
 
 impl NatsServerHandler for ClientHandler {
-    fn isolated(&self) -> Self {
-        Self::with_resources(self.resources.clone(), self.cache_capacity)
+    fn isolated(&self, account: &str) -> Self {
+        Self::for_account(
+            self.resources.clone(),
+            self.cache_capacity,
+            account,
+            self.cluster.clone(),
+        )
+    }
+    fn route_subscribe(
+        &self,
+        route_id: u64,
+        subject: &str,
+        queue: Option<&str>,
+        sender: &Sender,
+    ) -> ServerResult<()> {
+        if !valid_subscription(subject)
+            || queue.is_some_and(|q| !protocol::valid_publish_subject(q))
+        {
+            return Err(ServerError::InvalidProtocol(
+                "Invalid route subscription".into(),
+            ));
+        }
+        let sid = route_sid(subject, queue);
+        let mut routing = self.routing.write().unwrap();
+        // Repeated RS+ (weight updates) keep the existing entry.
+        if routing
+            .by_client
+            .get(&route_id)
+            .is_some_and(|sids| sids.contains_key(&sid))
+        {
+            return Ok(());
+        }
+        routing.insert(route_id, subject, queue, &sid, sender, true);
+        self.invalidate();
+        Ok(())
+    }
+    fn route_unsubscribe(&self, route_id: u64, subject: &str, queue: Option<&str>) {
+        let sid = route_sid(subject, queue);
+        let mut routing = self.routing.write().unwrap();
+        let Some(id) = routing
+            .by_client
+            .get(&route_id)
+            .and_then(|s| s.get(&sid))
+            .copied()
+        else {
+            return;
+        };
+        routing.remove(id);
+        self.invalidate();
+    }
+    fn send_interest(&self, sender: &Sender) {
+        // Held under the read lock so no concurrent RS- can be sent ahead of
+        // an already-stale RS+ from this snapshot.
+        let routing = self.routing.read().unwrap();
+        for (subject, queue) in routing.interest.keys() {
+            let frame =
+                crate::cluster::interest_frame(&routing.account, subject, queue.as_deref(), true);
+            if sender.try_send(ServerCommand::Send(frame)).is_err() {
+                return;
+            }
+        }
     }
     fn set_subscribe_permission(&self, client_id: u64, permission: Arc<Permission>) {
         self.routing
@@ -537,18 +767,21 @@ impl NatsServerHandler for ClientHandler {
         _sender: &Sender,
     ) -> ServerResult<()> {
         let plan = self.dispatches(subject);
+        // A message from a route stops here; its queue list is authoritative.
+        let forward = payload.routed.is_none() && !plan.routes.is_empty();
         if self.resources.metrics.pressured.load(Ordering::Acquire) != 0 {
             let recipient = plan
                 .broadcast
                 .iter()
                 .chain(plan.queues.iter().flat_map(|q| q.members.iter()))
-                .find(|d| {
+                .filter(|d| {
                     d.subscription.active.load(Ordering::Acquire)
                         && (d.subscription.client_id != client_id
                             || d.subscription.echo.load(Ordering::Relaxed))
-                        && d.subscription.sender.is_pressured()
                 })
-                .map(|d| &d.subscription.sender);
+                .map(|d| &d.subscription.sender)
+                .chain(plan.routes.iter().filter(|_| forward).map(|r| &r.sender))
+                .find(|sender| sender.is_pressured());
             if let Some(recipient) = recipient {
                 let timeout = {
                     let mut budget = self.stall_budget.lock().unwrap();
@@ -572,7 +805,7 @@ impl NatsServerHandler for ClientHandler {
         }
         let reply = reply_to.map(|s| Bytes::copy_from_slice(s.as_bytes()));
         let mut delivered = 0u64;
-        let batch = plan.broadcast.len() == 1 && plan.queues.is_empty();
+        let batch = plan.broadcast.len() == 1 && plan.queues.is_empty() && !forward;
         if !batch {
             // Direct admissions, including a no-responders reply to the
             // publisher itself, must not overtake this publisher's held deliveries.
@@ -581,20 +814,84 @@ impl NatsServerHandler for ClientHandler {
         for dispatch in &plan.broadcast {
             delivered += u64::from(self.deliver(dispatch, client_id, &reply, &payload, batch));
         }
+        // Queue groups each route must deliver to because no local member did.
+        let mut route_queues: Vec<Vec<&str>> = Vec::new();
         for queue in &plan.queues {
-            let start = queue.next.fetch_add(1, Ordering::Relaxed) % queue.members.len();
-            // Skip unsubscribed/closed/no-echo members, delivering once per group.
-            for offset in 0..queue.members.len() {
-                if self.deliver(
-                    &queue.members[(start + offset) % queue.members.len()],
-                    client_id,
-                    &reply,
-                    &payload,
-                    false,
-                ) {
-                    delivered += 1;
+            if let Some(routed) = &payload.routed {
+                // Only local members exist for a routed message, and only the
+                // groups the origin selected for this server receive it.
+                let Some(name) = queue
+                    .members
+                    .first()
+                    .and_then(|m| m.subscription.queue.as_deref())
+                else {
+                    continue;
+                };
+                if !routed.iter().any(|q| q.as_ref() == name.as_bytes()) {
+                    continue;
+                }
+            }
+            let mut taken = false;
+            if !queue.members.is_empty() {
+                let start = queue.next.fetch_add(1, Ordering::Relaxed) % queue.members.len();
+                // Skip unsubscribed/closed/no-echo members, delivering once per group.
+                for offset in 0..queue.members.len() {
+                    if self.deliver(
+                        &queue.members[(start + offset) % queue.members.len()],
+                        client_id,
+                        &reply,
+                        &payload,
+                        false,
+                    ) {
+                        delivered += 1;
+                        taken = true;
+                        break;
+                    }
+                }
+            }
+            if taken || !forward || queue.remotes.is_empty() {
+                continue;
+            }
+            // No local member: exactly one route delivers to this group.
+            let start = queue.next.fetch_add(1, Ordering::Relaxed) % queue.remotes.len();
+            for offset in 0..queue.remotes.len() {
+                let (route, index) = queue.remotes[(start + offset) % queue.remotes.len()];
+                let (name, sub) = &plan.routes[route].queues[index];
+                if sub.active.load(Ordering::Acquire) {
+                    route_queues.resize_with(plan.routes.len(), Vec::new);
+                    route_queues[route].push(name);
                     break;
                 }
+            }
+        }
+        if forward {
+            for (index, route) in plan.routes.iter().enumerate() {
+                let queues = route_queues.get(index).map_or(&[][..], Vec::as_slice);
+                let plain = route
+                    .plain
+                    .as_ref()
+                    .is_some_and(|sub| sub.active.load(Ordering::Acquire));
+                if !plain && queues.is_empty() {
+                    continue;
+                }
+                let reply_field = match (reply_to, queues.is_empty()) {
+                    (None, true) => None,
+                    (Some(_), true) => reply.clone(),
+                    (Some(reply), false) => {
+                        Some(Bytes::from(format!("+ {reply} {}", queues.join(" "))))
+                    }
+                    (None, false) => Some(Bytes::from(format!("| {}", queues.join(" ")))),
+                };
+                let sent = route
+                    .sender
+                    .try_send_with_pressure(ServerCommand::SendMessage {
+                        header_prefix: route.header.clone(),
+                        reply_to: reply_field,
+                        header_len: payload.header_len,
+                        payload_len: payload.body.len(),
+                        payload: payload.body.clone(),
+                    });
+                delivered += u64::from(sent.is_ok());
             }
         }
         if delivered == 0
@@ -677,41 +974,7 @@ impl NatsServerHandler for ClientHandler {
                 },
             });
         }
-        let id = routing.next_id;
-        routing.next_id += 1;
-        let echo = routing
-            .echo
-            .entry(client_id)
-            .or_insert_with(|| Arc::new(AtomicBool::new(true)))
-            .clone();
-        let headers = routing
-            .headers
-            .entry(client_id)
-            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
-            .clone();
-        let sub = Arc::new(Subscription {
-            id,
-            client_id,
-            sid: sid.into(),
-            subject: subject.into(),
-            queue: queue_group.map(str::to_owned),
-            sender: sender.clone(),
-            echo,
-            headers,
-            permission: routing.permissions.get(&client_id).cloned(),
-            active: AtomicBool::new(true),
-            delivered: AtomicU64::new(0),
-            limit: AtomicU64::new(u64::MAX),
-        });
-        routing.index.register_client(&id);
-        routing.index.subscribe(subject, &id);
-        routing.subscriptions.insert(id, sub);
-        self.resources.subscriptions.fetch_add(1, Ordering::Relaxed);
-        routing
-            .by_client
-            .entry(client_id)
-            .or_default()
-            .insert(sid.into(), id);
+        routing.insert(client_id, subject, queue_group, sid, sender, false);
         self.invalidate();
         Ok(())
     }
@@ -899,6 +1162,7 @@ mod tests {
             body: Bytes::new(),
             header_len: None,
             no_responders: true,
+            routed: None,
         };
         h.handle_pub(1, "missing", Some("inbox"), request, &tx)
             .await

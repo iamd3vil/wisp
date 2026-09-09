@@ -24,6 +24,8 @@ pub struct Metrics {
     pub slow: [AtomicU64; 4],
     pub reload_success: AtomicU64,
     pub reload_failure: AtomicU64,
+    pub routes: AtomicUsize,
+    pub routed_messages: AtomicU64,
     started: Instant,
     epoch: u64,
 }
@@ -49,6 +51,8 @@ impl Default for Metrics {
             slow: std::array::from_fn(|_| AtomicU64::new(0)),
             reload_success: AtomicU64::new(0),
             reload_failure: AtomicU64::new(0),
+            routes: AtomicUsize::new(0),
+            routed_messages: AtomicU64::new(0),
             started: Instant::now(),
             epoch: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -228,6 +232,17 @@ impl Metrics {
             "reload_success_total",
             "Successful configuration reloads.",
             reload_success
+        );
+        metric!(
+            "routes",
+            "gauge",
+            "Established cluster routes to other servers.",
+            self.routes.load(Ordering::Relaxed)
+        );
+        counter!(
+            "routed_messages_received_total",
+            "Messages received from cluster routes.",
+            routed_messages
         );
         counter!(
             "reload_failure_total",

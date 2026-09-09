@@ -1,0 +1,829 @@
+//! Full-mesh routes speaking the NATS route protocol (`RS+`, `RS-`, `RMSG`).
+//!
+//! Every server solicits its configured routes and accepts routes on the
+//! cluster listener. Interest propagates as `RS+`/`RS-` per account; messages
+//! travel exactly one hop as `RMSG`/`HRMSG`, so the mesh must be complete.
+//! Newly established routes are gossiped as `INFO` so peers dial each other.
+use crate::command::{Publication, ServerCommand};
+use crate::config::{ClusterConfig, route_host_port};
+use crate::error::{ServerError, ServerResult};
+use crate::handler::NatsServerHandler;
+use crate::heartbeat::Heartbeat;
+use crate::outbound::{self, CloseReason, Sender};
+use crate::protocol::{self, ConnectOptions, ServerInfo};
+use ahash::{AHashMap, AHashSet};
+use bytes::{Bytes, BytesMut};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use subtle::ConstantTimeEq;
+use tokio::net::{TcpListener, TcpStream};
+use tracing::{debug, info, warn};
+
+const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Discovered (gossiped) routes are retried this many times, then forgotten
+/// until a peer gossips them again.
+const IMPLICIT_ATTEMPTS: u32 = 3;
+
+/// Encode `RS+`/`RS-` for one interest transition.
+pub fn interest_frame(account: &str, subject: &str, queue: Option<&str>, added: bool) -> Bytes {
+    let mut frame = String::with_capacity(8 + account.len() + subject.len());
+    frame.push_str(if added { "RS+ " } else { "RS- " });
+    frame.push_str(account);
+    frame.push(' ');
+    frame.push_str(subject);
+    if let Some(queue) = queue {
+        frame.push(' ');
+        frame.push_str(queue);
+        if added {
+            frame.push_str(" 1");
+        }
+    }
+    frame.push_str("\r\n");
+    Bytes::from(frame)
+}
+
+/// Account handlers a route delivers into. `$G` is the default handler unless
+/// the security configuration names it explicitly.
+pub struct Accounts<H> {
+    default: Arc<H>,
+    named: RwLock<Arc<HashMap<String, Arc<H>>>>,
+}
+impl<H> Accounts<H> {
+    pub fn new(default: Arc<H>, named: Arc<HashMap<String, Arc<H>>>) -> Self {
+        Self {
+            default,
+            named: RwLock::new(named),
+        }
+    }
+    pub fn replace(&self, named: Arc<HashMap<String, Arc<H>>>) {
+        *self.named.write().unwrap() = named;
+    }
+    pub fn get(&self, name: &str) -> Option<Arc<H>> {
+        let named = self.named.read().unwrap();
+        match named.get(name) {
+            Some(handler) => Some(handler.clone()),
+            None if name == "$G" => Some(self.default.clone()),
+            None => None,
+        }
+    }
+    pub fn all(&self) -> Vec<Arc<H>> {
+        let named = self.named.read().unwrap();
+        let mut all: Vec<Arc<H>> = named.values().cloned().collect();
+        if !named.contains_key("$G") {
+            all.push(self.default.clone());
+        }
+        all
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct RouteSettings {
+    pub limits: outbound::Limits,
+    pub heartbeat: crate::heartbeat::Settings,
+    pub write_batch_bytes: usize,
+    pub max_control_line: usize,
+    pub max_payload: usize,
+}
+
+struct RouteEntry {
+    connection: u64,
+    sender: Sender,
+    url: String,
+    /// The dialer had the smaller server id. When two servers dial each other
+    /// the canonical connection survives on both sides.
+    canonical: bool,
+    client_urls: Vec<String>,
+}
+
+pub struct Cluster {
+    pub config: ClusterConfig,
+    pub server_id: String,
+    route_url: String,
+    client_url: Option<String>,
+    info: Bytes,
+    auth: Option<([u8; 32], [u8; 32])>,
+    routes: Mutex<AHashMap<String, RouteEntry>>,
+    dialing: Mutex<AHashSet<String>>,
+    next_connection: AtomicU64,
+    resources: Arc<crate::resources::Resources>,
+    /// Client URLs of the whole cluster, for `connect_urls` in client INFO.
+    membership: tokio::sync::watch::Sender<Arc<Vec<String>>>,
+}
+
+impl std::fmt::Debug for Cluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cluster")
+            .field("name", &self.config.name)
+            .field("server_id", &self.server_id)
+            .finish_non_exhaustive()
+    }
+}
+
+fn digest(s: &str) -> [u8; 32] {
+    Sha256::digest(s.as_bytes()).into()
+}
+fn normalize(url: &str) -> Option<String> {
+    route_host_port(url).map(|(host, port)| format!("{host}:{port}"))
+}
+
+impl Cluster {
+    pub fn new(
+        config: ClusterConfig,
+        server_info: &ServerInfo,
+        resources: Arc<crate::resources::Resources>,
+    ) -> ServerResult<Arc<Self>> {
+        let route_url = format!("nats-route://{}/", config.advertised_route());
+        let client_url = match &config.client_advertise {
+            Some(url) => normalize(url),
+            None if server_info
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_unspecified()) =>
+            {
+                None
+            }
+            None => Some(format!("{}:{}", server_info.host, server_info.port)),
+        };
+        let auth = match (&config.user, &config.password) {
+            (Some(user), Some(password)) => Some((digest(user), digest(password))),
+            _ => None,
+        };
+        let mut info = server_info.clone();
+        info.host = config.host.clone();
+        info.port = config.port;
+        info.cluster = Some(config.name.clone());
+        info.ip = Some(route_url.clone());
+        info.client_connect_urls = client_url.clone().map(|url| vec![url]);
+        info.connect_urls = None;
+        info.auth_required = Some(auth.is_some());
+        info.tls_required = None;
+        info.tls_verify = None;
+        let (membership, _) =
+            tokio::sync::watch::channel(Arc::new(client_url.iter().cloned().collect::<Vec<_>>()));
+        Ok(Arc::new(Self {
+            server_id: server_info.server_id.clone(),
+            info: Bytes::from(info.to_wire_string()?),
+            route_url,
+            client_url,
+            auth,
+            config,
+            routes: Mutex::new(AHashMap::new()),
+            dialing: Mutex::new(AHashSet::new()),
+            next_connection: AtomicU64::new(1),
+            resources,
+            membership,
+        }))
+    }
+
+    /// Send a control frame to every established route.
+    pub fn broadcast(&self, frame: Bytes) {
+        for route in self.routes.lock().unwrap().values() {
+            let _ = route.sender.try_send(ServerCommand::Send(frame.clone()));
+        }
+    }
+
+    pub fn membership(&self) -> tokio::sync::watch::Receiver<Arc<Vec<String>>> {
+        self.membership.subscribe()
+    }
+
+    fn has_route(&self, server_id: &str) -> bool {
+        self.routes.lock().unwrap().contains_key(server_id)
+    }
+
+    fn register(&self, server_id: &str, entry: RouteEntry) -> Result<(), ()> {
+        let mut routes = self.routes.lock().unwrap();
+        if let Some(existing) = routes.get(server_id) {
+            if !(entry.canonical && !existing.canonical) {
+                return Err(());
+            }
+            existing.sender.close(CloseReason::Disconnected);
+            self.resources
+                .metrics
+                .routes
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+        routes.insert(server_id.to_owned(), entry);
+        self.resources
+            .metrics
+            .routes
+            .fetch_add(1, Ordering::Relaxed);
+        self.publish_membership(&routes);
+        Ok(())
+    }
+
+    fn unregister(&self, server_id: &str, connection: u64) {
+        let mut routes = self.routes.lock().unwrap();
+        if routes
+            .get(server_id)
+            .is_some_and(|r| r.connection == connection)
+        {
+            routes.remove(server_id);
+            self.resources
+                .metrics
+                .routes
+                .fetch_sub(1, Ordering::Relaxed);
+            self.publish_membership(&routes);
+        }
+    }
+
+    fn publish_membership(&self, routes: &AHashMap<String, RouteEntry>) {
+        let mut urls: Vec<String> = self.client_url.iter().cloned().collect();
+        for route in routes.values() {
+            urls.extend(route.client_urls.iter().cloned());
+        }
+        urls.sort();
+        urls.dedup();
+        self.membership.send_if_modified(|current| {
+            if **current == urls {
+                false
+            } else {
+                *current = Arc::new(urls);
+                true
+            }
+        });
+    }
+
+    fn gossip(&self, from: &str, frame: Bytes) {
+        for (id, route) in self.routes.lock().unwrap().iter() {
+            if id != from {
+                let _ = route.sender.try_send(ServerCommand::Send(frame.clone()));
+            }
+        }
+    }
+
+    /// Claim a URL for dialing; false when this server or a dialer owns it.
+    fn claim(&self, url: &str) -> bool {
+        let Some(key) = normalize(url) else {
+            return false;
+        };
+        if Some(&key) == normalize(&self.route_url).as_ref() {
+            return false;
+        }
+        if self
+            .routes
+            .lock()
+            .unwrap()
+            .values()
+            .any(|route| normalize(&route.url).as_ref() == Some(&key))
+        {
+            return false;
+        }
+        self.dialing.lock().unwrap().insert(key)
+    }
+    fn release(&self, url: &str) {
+        if let Some(key) = normalize(url) {
+            self.dialing.lock().unwrap().remove(&key);
+        }
+    }
+
+    fn authenticate(&self, options: &ConnectOptions) -> bool {
+        let Some((user, password)) = &self.auth else {
+            return true;
+        };
+        let supplied_user = digest(options.user.as_deref().unwrap_or(""));
+        let supplied_pass = digest(options.pass.as_deref().unwrap_or(""));
+        bool::from(user.ct_eq(&supplied_user) & password.ct_eq(&supplied_pass))
+    }
+
+    fn connect_frame(&self) -> Bytes {
+        let options = ConnectOptions {
+            verbose: false,
+            pedantic: false,
+            name: Some(self.server_id.clone()),
+            lang: Some("wisp".into()),
+            version: Some(crate::SERVER_VERSION.into()),
+            protocol: Some(1),
+            headers: Some(true),
+            user: self.config.user.clone(),
+            pass: self.config.password.clone(),
+            ..ConnectOptions::default()
+        };
+        Bytes::from(format!(
+            "CONNECT {}\r\n",
+            serde_json::to_string(&options).expect("serializable options")
+        ))
+    }
+}
+
+/// Accept routes and solicit configured ones until `shutdown` flips.
+pub async fn run<H: NatsServerHandler + Clone>(
+    cluster: Arc<Cluster>,
+    accounts: Arc<Accounts<H>>,
+    listener: TcpListener,
+    settings: RouteSettings,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut tasks = tokio::task::JoinSet::new();
+    for url in cluster.config.routes.clone() {
+        if cluster.claim(&url) {
+            tasks.spawn(dial(
+                cluster.clone(),
+                accounts.clone(),
+                url,
+                false,
+                settings,
+                shutdown.clone(),
+            ));
+        }
+    }
+    let mut shutdown_rx = shutdown.clone();
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break,
+            _ = tasks.join_next(), if !tasks.is_empty() => {}
+            accepted = listener.accept() => match accepted {
+                Ok((stream, addr)) => {
+                    debug!(%addr, "Accepted route connection");
+                    let (cluster, accounts, shutdown) = (cluster.clone(), accounts.clone(), shutdown.clone());
+                    tasks.spawn(async move {
+                        let _ = run_route(cluster, accounts, stream, None, settings, shutdown).await;
+                    });
+                }
+                Err(e) => warn!(error=%e, "Failed to accept route connection"),
+            },
+        }
+    }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+}
+
+async fn dial<H: NatsServerHandler + Clone>(
+    cluster: Arc<Cluster>,
+    accounts: Arc<Accounts<H>>,
+    url: String,
+    implicit: bool,
+    settings: RouteSettings,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let Some((host, port)) = route_host_port(&url) else {
+        return;
+    };
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        let connected =
+            tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await;
+        match connected {
+            Ok(Ok(stream)) => {
+                let outcome = run_route(
+                    cluster.clone(),
+                    accounts.clone(),
+                    stream,
+                    Some(url.clone()),
+                    settings,
+                    shutdown.clone(),
+                )
+                .await;
+                match outcome {
+                    Outcome::SelfRoute | Outcome::Shutdown => break,
+                    Outcome::Duplicate(remote) if implicit => {
+                        debug!(url, remote, "Discovered route already established");
+                        break;
+                    }
+                    Outcome::Duplicate(remote) => {
+                        // The other direction won; redial only once it is gone.
+                        while cluster.has_route(&remote) && !*shutdown.borrow() {
+                            tokio::time::sleep(RECONNECT_DELAY).await;
+                        }
+                        attempts = 0;
+                    }
+                    Outcome::Established => attempts = 0,
+                    Outcome::Failed => {}
+                }
+            }
+            Ok(Err(e)) => debug!(url, error=%e, "Route connection failed"),
+            Err(_) => debug!(url, "Route connection timed out"),
+        }
+        if *shutdown.borrow() || (implicit && attempts >= IMPLICIT_ATTEMPTS) {
+            break;
+        }
+        tokio::time::sleep(RECONNECT_DELAY).await;
+    }
+    cluster.release(&url);
+}
+
+enum Outcome {
+    /// The route registered and later closed; retry promptly.
+    Established,
+    /// Closed before registering.
+    Failed,
+    /// Another connection to this server id is canonical.
+    Duplicate(String),
+    SelfRoute,
+    Shutdown,
+}
+
+struct Registered {
+    server_id: String,
+    connection: u64,
+    /// Pseudo client id under which remote interest is registered.
+    route_id: u64,
+}
+
+/// Drive one route connection until it closes.
+async fn run_route<H: NatsServerHandler + Clone>(
+    cluster: Arc<Cluster>,
+    accounts: Arc<Accounts<H>>,
+    stream: TcpStream,
+    solicited: Option<String>,
+    settings: RouteSettings,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Outcome {
+    if stream.set_nodelay(true).is_err() {
+        return Outcome::Failed;
+    }
+    let connection = cluster.next_connection.fetch_add(1, Ordering::Relaxed);
+    let (read_half, write_half) = stream.into_split();
+    let (sender, mut receiver) = outbound::instrumented_channel(
+        u64::MAX - connection,
+        settings.limits,
+        cluster.resources.pending.clone(),
+        cluster.resources.metrics.clone(),
+    );
+    let mut writer_task = tokio::spawn(async move {
+        if let Err(e) =
+            crate::server::write_commands(write_half, &mut receiver, settings.write_batch_bytes)
+                .await
+        {
+            debug!(error=%e, "Route writer stopped");
+        }
+    });
+    let heartbeat = Heartbeat::default();
+    let mut session = Session {
+        cluster: cluster.clone(),
+        accounts: accounts.clone(),
+        sender: sender.clone(),
+        solicited,
+        settings,
+        connection,
+        reader: read_half,
+        buffer: BytesMut::with_capacity(64 * 1024),
+        publishers: AHashMap::new(),
+        registered: None,
+        remote_id: None,
+        authenticated: false,
+        heartbeat: &heartbeat,
+        shutdown: shutdown.clone(),
+    };
+    let mut interrupted = false;
+    let result = tokio::select! {
+        biased;
+        _ = shutdown.changed() => { interrupted = true; Ok(()) }
+        result = session.process() => result,
+        _ = &mut writer_task => Err(ServerError::ClientDisconnected),
+        _ = sender.closed() => Err(ServerError::ClientDisconnected),
+        result = heartbeat.run(settings.heartbeat, &sender) => result,
+    };
+    let outcome = match &result {
+        Err(ServerError::InvalidProtocol(message)) if message == "Duplicate Route" => {
+            Outcome::Duplicate(session.remote_id.clone().unwrap_or_default())
+        }
+        Err(ServerError::InvalidProtocol(message)) if message == "Route to self" => {
+            Outcome::SelfRoute
+        }
+        _ if interrupted => Outcome::Shutdown,
+        _ if session.registered.is_some() => Outcome::Established,
+        _ => Outcome::Failed,
+    };
+    if let Err(e) = &result
+        && !matches!(e, ServerError::ClientDisconnected | ServerError::Io(_))
+    {
+        session.flush();
+        let _ = sender.try_send(ServerCommand::SendImmediate(protocol::format_err(
+            e.wire_message(),
+        )));
+        let _ = tokio::time::timeout(Duration::from_millis(100), sender.drained()).await;
+    }
+    match &result {
+        Ok(()) => {}
+        Err(ServerError::ClientDisconnected) | Err(ServerError::Io(_)) => {
+            debug!(connection, "Route closed")
+        }
+        Err(e) => warn!(connection, error=%e, "Route connection error"),
+    }
+    session.close();
+    sender.close(CloseReason::Disconnected);
+    writer_task.abort();
+    outcome
+}
+
+struct Session<'a, H: NatsServerHandler + Clone> {
+    cluster: Arc<Cluster>,
+    accounts: Arc<Accounts<H>>,
+    sender: Sender,
+    solicited: Option<String>,
+    settings: RouteSettings,
+    connection: u64,
+    reader: tokio::net::tcp::OwnedReadHalf,
+    buffer: BytesMut,
+    /// Connection-local handler clones per account, for batching state.
+    publishers: AHashMap<String, H>,
+    registered: Option<Registered>,
+    remote_id: Option<String>,
+    authenticated: bool,
+    heartbeat: &'a Heartbeat,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+}
+
+impl<H: NatsServerHandler + Clone> Session<'_, H> {
+    fn flush(&self) {
+        for handler in self.publishers.values() {
+            handler.flush();
+        }
+    }
+
+    fn close(&mut self) {
+        self.flush();
+        if let Some(registered) = self.registered.take() {
+            self.cluster
+                .unregister(&registered.server_id, registered.connection);
+            for handler in self.accounts.all() {
+                handler.disconnect(registered.route_id);
+            }
+            info!(
+                remote = registered.server_id,
+                connection = self.connection,
+                "Route disconnected"
+            );
+        }
+    }
+
+    fn send(&self, frame: Bytes) -> ServerResult<()> {
+        self.sender
+            .try_send(ServerCommand::Send(frame))
+            .map_err(|_| ServerError::ClientDisconnected)
+    }
+
+    async fn process(&mut self) -> ServerResult<()> {
+        if self.solicited.is_some() {
+            self.send(self.cluster.connect_frame())?;
+        }
+        self.send(self.cluster.info.clone())?;
+        loop {
+            let line = crate::transport::read_line(
+                &mut self.reader,
+                &mut self.buffer,
+                self.settings.max_control_line,
+                || {
+                    for handler in self.publishers.values() {
+                        handler.flush();
+                    }
+                },
+            )
+            .await?;
+            let line = line.strip_suffix(b"\n").unwrap_or(&line);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let (command, args) = protocol::parse_command_line_bytes(line)?;
+            let args = std::str::from_utf8(args)
+                .map_err(|_| ServerError::InvalidProtocol("Invalid UTF-8 arguments".into()))?;
+            // An accepted route must authenticate before anything is acted on.
+            let requires_connect =
+                self.cluster.auth.is_some() && self.solicited.is_none() && !self.authenticated;
+            if requires_connect
+                && !command.eq_ignore_ascii_case(b"CONNECT")
+                && !command.eq_ignore_ascii_case(b"PING")
+                && !command.eq_ignore_ascii_case(b"PONG")
+            {
+                return Err(ServerError::InvalidProtocol(
+                    "Authorization Violation".into(),
+                ));
+            }
+            let routed_headers = command.eq_ignore_ascii_case(b"HRMSG");
+            if routed_headers || command.eq_ignore_ascii_case(b"RMSG") {
+                self.routed_message(args, routed_headers).await?;
+            } else if command.eq_ignore_ascii_case(b"RS+") {
+                self.flush();
+                let (account, subject, queue, weight) = protocol::parse_rs_plus_args(args)?;
+                let Some(route_id) = self.registered.as_ref().map(|r| r.route_id) else {
+                    return Err(ServerError::InvalidProtocol("Route not registered".into()));
+                };
+                if let Some(handler) = self.accounts.get(account) {
+                    if weight == 0 {
+                        handler.route_unsubscribe(route_id, subject, queue);
+                    } else {
+                        handler.route_subscribe(route_id, subject, queue, &self.sender)?;
+                    }
+                }
+            } else if command.eq_ignore_ascii_case(b"RS-") {
+                self.flush();
+                let (account, subject, queue) = protocol::parse_rs_minus_args(args)?;
+                if let Some(route_id) = self.registered.as_ref().map(|r| r.route_id)
+                    && let Some(handler) = self.accounts.get(account)
+                {
+                    handler.route_unsubscribe(route_id, subject, queue);
+                }
+            } else if command.eq_ignore_ascii_case(b"INFO") {
+                self.flush();
+                let info: ServerInfo = serde_json::from_str(args)
+                    .map_err(|_| ServerError::InvalidProtocol("Invalid route INFO".into()))?;
+                if self.registered.is_some() {
+                    self.discover(&info);
+                } else {
+                    // Gossip the peer's own INFO verbatim, re-terminated.
+                    let mut frame = BytesMut::with_capacity(line.len() + 2);
+                    frame.extend_from_slice(line);
+                    frame.extend_from_slice(b"\r\n");
+                    self.register(info, frame.freeze())?;
+                }
+            } else if command.eq_ignore_ascii_case(b"CONNECT") {
+                let options = protocol::parse_connect_args(args)?;
+                if !self.cluster.authenticate(&options) {
+                    return Err(ServerError::InvalidProtocol(
+                        "Authorization Violation".into(),
+                    ));
+                }
+                self.authenticated = true;
+            } else if command.eq_ignore_ascii_case(b"PING") {
+                self.flush();
+                self.sender
+                    .try_send(ServerCommand::SendImmediate(Bytes::from_static(
+                        b"PONG\r\n",
+                    )))
+                    .map_err(|_| ServerError::ClientDisconnected)?;
+            } else if command.eq_ignore_ascii_case(b"PONG") {
+                self.heartbeat.pong();
+            } else if command.eq_ignore_ascii_case(b"-ERR") {
+                let message = args.trim().trim_matches('\'');
+                if message == "Duplicate Route" {
+                    return Err(ServerError::InvalidProtocol("Duplicate Route".into()));
+                }
+                warn!(
+                    connection = self.connection,
+                    message, "Route peer reported an error"
+                );
+                return Err(ServerError::ClientDisconnected);
+            } else if !command.eq_ignore_ascii_case(b"+OK") {
+                return Err(ServerError::InvalidCommand(format!(
+                    "Unknown command: {}",
+                    String::from_utf8_lossy(command)
+                )));
+            }
+        }
+    }
+
+    fn register(&mut self, info: ServerInfo, frame: Bytes) -> ServerResult<()> {
+        self.remote_id = Some(info.server_id.clone());
+        if info.server_id == self.cluster.server_id {
+            return Err(ServerError::InvalidProtocol("Route to self".into()));
+        }
+        if info.cluster.as_deref() != Some(self.cluster.config.name.as_str()) {
+            return Err(ServerError::InvalidProtocol("Cluster name mismatch".into()));
+        }
+        let canonical = match &self.solicited {
+            Some(_) => self.cluster.server_id < info.server_id,
+            None => info.server_id < self.cluster.server_id,
+        };
+        let url = info
+            .ip
+            .clone()
+            .or_else(|| self.solicited.clone())
+            .unwrap_or_default();
+        let entry = RouteEntry {
+            connection: self.connection,
+            sender: self.sender.clone(),
+            url,
+            canonical,
+            client_urls: info.client_connect_urls.clone().unwrap_or_default(),
+        };
+        if self.cluster.register(&info.server_id, entry).is_err() {
+            return Err(ServerError::InvalidProtocol("Duplicate Route".into()));
+        }
+        let route_id = crate::server::generate_client_id();
+        self.registered = Some(Registered {
+            server_id: info.server_id.clone(),
+            connection: self.connection,
+            route_id,
+        });
+        info!(
+            remote = info.server_id,
+            remote_name = info.server_name,
+            solicited = self.solicited.is_some(),
+            connection = self.connection,
+            "Route established"
+        );
+        for handler in self.accounts.all() {
+            handler.send_interest(&self.sender);
+        }
+        self.cluster.gossip(&info.server_id, frame);
+        self.discover(&info);
+        Ok(())
+    }
+
+    /// Dial a server we learned about through gossip unless already reachable.
+    fn discover(&self, info: &ServerInfo) {
+        if info.server_id == self.cluster.server_id || self.cluster.has_route(&info.server_id) {
+            return;
+        }
+        let Some(url) = info.ip.clone() else {
+            return;
+        };
+        if self.cluster.claim(&url) {
+            debug!(url, remote = info.server_id, "Dialing discovered route");
+            let (cluster, accounts, settings) =
+                (self.cluster.clone(), self.accounts.clone(), self.settings);
+            tokio::spawn(dial(
+                cluster,
+                accounts,
+                url,
+                true,
+                settings,
+                self.shutdown.clone(),
+            ));
+        }
+    }
+
+    async fn routed_message(&mut self, args: &str, headers: bool) -> ServerResult<()> {
+        let parsed = protocol::parse_rmsg_args(args, headers)?;
+        if parsed.size > self.settings.max_payload {
+            return Err(ServerError::InvalidProtocol(
+                "Maximum Payload Violation".into(),
+            ));
+        }
+        let body =
+            crate::transport::read_payload(&mut self.reader, &mut self.buffer, parsed.size).await?;
+        if let Some(n) = parsed.header_len {
+            protocol::validate_headers(&body[..n])?;
+        }
+        let Some(route_id) = self.registered.as_ref().map(|r| r.route_id) else {
+            return Err(ServerError::InvalidProtocol("Route not registered".into()));
+        };
+        self.cluster
+            .resources
+            .metrics
+            .routed_messages
+            .fetch_add(1, Ordering::Relaxed);
+        if !self.publishers.contains_key(parsed.account) {
+            let Some(shared) = self.accounts.get(parsed.account) else {
+                debug!(
+                    account = parsed.account,
+                    "Dropping routed message for unknown account"
+                );
+                return Ok(());
+            };
+            self.publishers
+                .insert(parsed.account.to_owned(), (*shared).clone());
+        }
+        let handler = &self.publishers[parsed.account];
+        let publication = Publication {
+            body,
+            header_len: parsed.header_len,
+            no_responders: false,
+            routed: Some(
+                parsed
+                    .queues
+                    .iter()
+                    .map(|q| Bytes::copy_from_slice(q.as_bytes()))
+                    .collect(),
+            ),
+        };
+        handler
+            .handle_pub(
+                route_id,
+                parsed.subject,
+                parsed.reply,
+                publication,
+                &self.sender,
+            )
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interest_frames_match_the_route_protocol() {
+        assert_eq!(interest_frame("$G", "a.b", None, true), "RS+ $G a.b\r\n");
+        assert_eq!(interest_frame("$G", "a.b", None, false), "RS- $G a.b\r\n");
+        assert_eq!(
+            interest_frame("acc", "a", Some("q"), true),
+            "RS+ acc a q 1\r\n"
+        );
+        assert_eq!(
+            interest_frame("acc", "a", Some("q"), false),
+            "RS- acc a q\r\n"
+        );
+    }
+
+    #[test]
+    fn default_account_falls_back_unless_configured() {
+        let named: Arc<HashMap<String, Arc<u32>>> =
+            Arc::new([("acc".to_owned(), Arc::new(2))].into_iter().collect());
+        let accounts = Accounts::new(Arc::new(1), named);
+        assert_eq!(*accounts.get("$G").unwrap(), 1);
+        assert_eq!(*accounts.get("acc").unwrap(), 2);
+        assert!(accounts.get("other").is_none());
+        assert_eq!(accounts.all().len(), 2);
+        accounts.replace(Arc::new(
+            [("$G".to_owned(), Arc::new(3))].into_iter().collect(),
+        ));
+        assert_eq!(*accounts.get("$G").unwrap(), 3);
+        assert_eq!(accounts.all().len(), 1);
+    }
+}

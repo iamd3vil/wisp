@@ -80,6 +80,9 @@ pub struct ServerInfo {
     pub tls_verify: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connect_urls: Option<Vec<String>>,
+    /// Route INFO only: client addresses this server serves, gossiped to peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_connect_urls: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ws_connect_urls: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -381,6 +384,87 @@ pub fn parse_hpub_args(args: &str) -> ServerResult<(&str, Option<&str>, usize, u
     Ok((subject, reply, header, total))
 }
 
+/// Routed message arguments: `RMSG <account> <subject> [reply] <size>`, or
+/// with queue groups `RMSG <account> <subject> + <reply> <queue>... <size>`
+/// and `RMSG <account> <subject> | <queue>... <size>`. `HRMSG` adds the header
+/// length before the total, as HPUB does.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RoutedArgs<'a> {
+    pub account: &'a str,
+    pub subject: &'a str,
+    pub reply: Option<&'a str>,
+    pub queues: Vec<&'a str>,
+    pub header_len: Option<usize>,
+    pub size: usize,
+}
+
+pub fn parse_rmsg_args(args: &str, headers: bool) -> ServerResult<RoutedArgs<'_>> {
+    let error = || ServerError::InvalidProtocol("Invalid RMSG arguments".into());
+    let tokens: Vec<&str> = args.split_ascii_whitespace().collect();
+    let parse = |s: &str| s.parse::<usize>().map_err(|_| error());
+    let sizes = if headers { 2 } else { 1 };
+    if tokens.len() < 2 + sizes {
+        return Err(error());
+    }
+    let (middle, size_tokens) = tokens[2..].split_at(tokens.len() - 2 - sizes);
+    let (header_len, size) = if headers {
+        (Some(parse(size_tokens[0])?), parse(size_tokens[1])?)
+    } else {
+        (None, parse(size_tokens[0])?)
+    };
+    if header_len.is_some_and(|h| h < 12 || h > size) {
+        return Err(error());
+    }
+    let (reply, queues) = match middle {
+        [] => (None, Vec::new()),
+        [reply] => (Some(*reply), Vec::new()),
+        ["+", reply, queues @ ..] => (Some(*reply), queues.to_vec()),
+        ["|", queues @ ..] => (None, queues.to_vec()),
+        _ => return Err(error()),
+    };
+    if !valid_publish_subject(tokens[1])
+        || tokens[0].is_empty()
+        || reply.is_some_and(|r| !valid_publish_subject(r))
+        || queues.iter().any(|q| q.is_empty())
+    {
+        return Err(error());
+    }
+    Ok(RoutedArgs {
+        account: tokens[0],
+        subject: tokens[1],
+        reply,
+        queues,
+        header_len,
+        size,
+    })
+}
+
+/// `RS+ <account> <subject> [<queue> <weight>]`; a zero weight withdraws.
+/// Returns (account, subject, queue, weight).
+pub fn parse_rs_plus_args(args: &str) -> ServerResult<(&str, &str, Option<&str>, u32)> {
+    let tokens: Vec<&str> = args.split_ascii_whitespace().collect();
+    match tokens.as_slice() {
+        [account, subject] => Ok((account, subject, None, 1)),
+        [account, subject, queue, weight] => {
+            let weight = weight
+                .parse()
+                .map_err(|_| ServerError::InvalidProtocol("Invalid RS+ weight".into()))?;
+            Ok((account, subject, Some(queue), weight))
+        }
+        _ => Err(ServerError::InvalidProtocol("Invalid RS+ arguments".into())),
+    }
+}
+
+/// `RS- <account> <subject> [<queue>]`.
+pub fn parse_rs_minus_args(args: &str) -> ServerResult<(&str, &str, Option<&str>)> {
+    let tokens: Vec<&str> = args.split_ascii_whitespace().collect();
+    match tokens.as_slice() {
+        [account, subject] => Ok((account, subject, None)),
+        [account, subject, queue] => Ok((account, subject, Some(queue))),
+        _ => Err(ServerError::InvalidProtocol("Invalid RS- arguments".into())),
+    }
+}
+
 pub fn validate_headers(headers: &[u8]) -> ServerResult<()> {
     if !(headers.starts_with(b"NATS/1.0\r\n") || headers.starts_with(b"NATS/1.0 "))
         || !headers.ends_with(b"\r\n\r\n")
@@ -390,4 +474,60 @@ pub fn validate_headers(headers: &[u8]) -> ServerResult<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routed_message_arguments_follow_the_nats_reply_indicators() {
+        let plain = parse_rmsg_args("$G a.b 3", false).unwrap();
+        assert_eq!(
+            (plain.account, plain.subject, plain.reply, plain.size),
+            ("$G", "a.b", None, 3)
+        );
+        assert!(plain.queues.is_empty());
+        let reply = parse_rmsg_args("$G a.b inbox 3", false).unwrap();
+        assert_eq!((reply.reply, plain.header_len), (Some("inbox"), None));
+        let both = parse_rmsg_args("$G a.b + inbox q1 q2 3", false).unwrap();
+        assert_eq!(
+            (both.reply, both.queues.as_slice()),
+            (Some("inbox"), ["q1", "q2"].as_slice())
+        );
+        let queues = parse_rmsg_args("$G a.b | q1 3", false).unwrap();
+        assert_eq!(
+            (queues.reply, queues.queues.as_slice()),
+            (None, ["q1"].as_slice())
+        );
+        let headers = parse_rmsg_args("acc a | q1 12 20", true).unwrap();
+        assert_eq!(
+            (headers.header_len, headers.size, headers.queues.len()),
+            (Some(12), 20, 1)
+        );
+        for bad in [
+            "$G",
+            "$G a",
+            "$G a.* 3",
+            "$G a x inbox 3",
+            "$G a ? inbox q 3",
+        ] {
+            assert!(parse_rmsg_args(bad, false).is_err(), "{bad}");
+        }
+        assert!(parse_rmsg_args("$G a 30 12", true).is_err());
+        assert_eq!(
+            parse_rs_plus_args("$G a.b").unwrap(),
+            ("$G", "a.b", None, 1)
+        );
+        assert_eq!(
+            parse_rs_plus_args("$G a.b q 2").unwrap(),
+            ("$G", "a.b", Some("q"), 2)
+        );
+        assert!(parse_rs_plus_args("$G a.b q").is_err());
+        assert_eq!(
+            parse_rs_minus_args("$G a.b q").unwrap(),
+            ("$G", "a.b", Some("q"))
+        );
+        assert!(parse_rs_minus_args("$G").is_err());
+    }
 }

@@ -113,6 +113,9 @@ pub struct Publication {
     pub body: Bytes,
     pub header_len: Option<usize>,
     pub no_responders: bool,
+    /// Present when a route delivered this message. Routed messages never
+    /// travel a second hop, and only the listed queue groups receive them here.
+    pub routed: Option<Vec<Bytes>>,
 }
 impl From<Bytes> for Publication {
     fn from(body: Bytes) -> Self {

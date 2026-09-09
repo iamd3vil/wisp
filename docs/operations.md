@@ -84,6 +84,7 @@ reserved input, configured server budgets, readiness, and uptime. Counters cover
 admitted connections, resource rejections, authorized publications and body bytes,
 enqueued subscriber deliveries, successfully flushed protocol bytes, no-responder
 responses, permission/authentication errors, TLS failures, and stale clients.
+`wisp_routes` and `wisp_routed_messages_received_total` cover [clustering](clustering.md).
 `wisp_output_limit_disconnects_total{reason="..."}` uses four fixed reasons:
 `pending_bytes`, `pending_messages`, `write_deadline`, and `global_pending_bytes`.
 Reload outcomes increment `wisp_reload_success_total` or `wisp_reload_failure_total`.
@@ -146,8 +147,9 @@ reload preserves the previous runtime, logs an error, and increments the failure
 counter. Environment overrides continue to win on every reload; a running process
 cannot pick up environment changes made in another shell.
 
-- Client/monitor bind addresses, port, all `resources` limits, and dispatch-cache
-  capacity require a restart. Changing one rejects the whole reload.
+- Client/monitor bind addresses, port, all `resources` limits, dispatch-cache
+  capacity, and the `cluster` block require a restart. Changing one rejects the
+  whole reload.
 - Output limits, writer batching/deadlines, heartbeat, and authentication/TLS
   timeouts apply to newly accepted connections. Existing connections retain their
   snapshots. The shutdown grace period applies to the next shutdown.

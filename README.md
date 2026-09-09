@@ -21,10 +21,12 @@ subject validation are supported; omitted CONNECT flags default to `verbose:true
 and `pedantic:true`, matching NATS. Static token/user authentication, subject
 permissions, and account isolation are available through the
 [security configuration](docs/security.md). TLS 1.2/1.3 and optional mTLS use
-NATS-compatible connection negotiation. Wisp is not yet a full NATS Core
-replacement. Clustering is not implemented. JetStream and
-persistence are out of scope. Clustering is deferred until the single-server
-protocol, connection health, and security work is complete.
+NATS-compatible connection negotiation. Servers form a full mesh over the NATS
+route protocol with per-account interest propagation, cluster-wide queue groups,
+gossip discovery, and `connect_urls` for client failover; see
+[clustering](docs/clustering.md). Interoperability with `nats-server` routes is
+not verified, and route TLS is not implemented. Wisp is not yet a full NATS Core
+replacement. JetStream and persistence are out of scope.
 
 Configuration also supports a JSON file, validated SIGHUP reloads, certificate
 rotation, and bounded SIGTERM/SIGINT draining on Unix. See the
@@ -52,6 +54,11 @@ Configuration:
 | `WISP_WRITE_DEADLINE_MS` | `10000` | Maximum time to write one output batch |
 | `WISP_DISPATCH_CACHE_CAPACITY` | `100000` | Maximum cached subject plans per account |
 | `WISP_WRITEV_FLUSH_THRESHOLD_BYTES` | `65536` | Target batch byte limit; a single frame may exceed it |
+| `WISP_CLUSTER_NAME` | `wisp` | Cluster name; any `WISP_CLUSTER_*` variable enables clustering |
+| `WISP_CLUSTER_HOST` | `0.0.0.0` | Route listener bind IP |
+| `WISP_CLUSTER_PORT` | `6222` | Route listener port |
+| `WISP_CLUSTER_ROUTES` | unset | Comma-separated route URLs to solicit |
+| `WISP_CLUSTER_ADVERTISE` | `host:port` | Route address gossiped to peers |
 
 Publishers batch deliveries to a subject's single subscriber into one pre-encoded
 frame and admit it with one queue operation once 1024 messages or the 64 KiB
@@ -99,6 +106,7 @@ python3 tests/resource_integration.py
 python3 tests/monitoring_integration.py
 python3 tests/operations_integration.py
 python3 tests/multipublisher_integration.py
+python3 tests/cluster_integration.py  # Go client case requires Go
 ```
 
 The earlier [publish-path profiling report](profiling/compare/path-regression/REPORT.md)

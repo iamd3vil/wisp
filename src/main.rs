@@ -1,6 +1,7 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+mod cluster;
 mod command;
 mod config;
 mod dispatch_cache;
@@ -34,8 +35,6 @@ async fn main() -> ServerResult<()> {
 
     let runtime = std::sync::Arc::new(config::Runtime::load(config::Config::load()?)?);
     let resources = resources::Resources::new(runtime.config.resources);
-    let handler =
-        ClientHandler::with_resources(resources.clone(), runtime.config.dispatch_cache_capacity);
     // Define Server Info
     let server_info = ServerInfo {
         server_id: format!("{}_{}", SERVER_NAME, uuid::Uuid::new_v4()), // Unique ID
@@ -50,7 +49,8 @@ async fn main() -> ServerResult<()> {
         auth_required: Some(runtime.security.enabled()),
         tls_required: runtime.tls.as_ref().map(|_| true),
         tls_verify: runtime.tls.as_ref().map(|t| t.verify),
-        connect_urls: None, // Add cluster discovery URLs if needed
+        connect_urls: None, // Filled from cluster membership per connection
+        client_connect_urls: None,
         ws_connect_urls: None,
         ldm: None,
         git_commit: None,
@@ -60,13 +60,33 @@ async fn main() -> ServerResult<()> {
         ip: None,
         client_ip: None,
         nonce: None,
-        cluster: None,
+        cluster: runtime.config.cluster.as_ref().map(|c| c.name.clone()),
         domain: None,
     };
+    let cluster = match &runtime.config.cluster {
+        Some(config) => Some(cluster::Cluster::new(
+            config.clone(),
+            &server_info,
+            resources.clone(),
+        )?),
+        None => None,
+    };
+    let handler = ClientHandler::for_account(
+        resources.clone(),
+        runtime.config.dispatch_cache_capacity,
+        "$G",
+        cluster.clone(),
+    );
 
     // Create and run the server
-    let nats_server =
-        NatsServer::new(handler, server_info, runtime.clone(), resources.clone()).await?;
+    let nats_server = NatsServer::new(
+        handler,
+        server_info,
+        runtime.clone(),
+        resources.clone(),
+        cluster,
+    )
+    .await?;
     let monitor = if let Some(addr) = &runtime.config.monitor_addr {
         Some(monitoring::start(addr, resources.clone()).await?)
     } else {

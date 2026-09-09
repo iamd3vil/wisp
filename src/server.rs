@@ -1,4 +1,5 @@
 // src/server.rs
+use crate::cluster::{Accounts, Cluster};
 use crate::command::{Publication, ServerCommand}; // Import ServerCommand
 use crate::error::{ServerError, ServerResult};
 use crate::handler::NatsServerHandler;
@@ -11,8 +12,8 @@ use crate::transport::{Reader, Writer};
 use bytes::{Bytes, BytesMut};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tracing::{debug, error, info, warn};
 
@@ -20,13 +21,13 @@ lazy_static::lazy_static! {
     static ref NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 }
 
-fn generate_client_id() -> u64 {
+pub(crate) fn generate_client_id() -> u64 {
     NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Batch only work already queued, with a byte and command bound. Never wait on
 /// a timer for a partial batch: that adds milliseconds to idle request/reply.
-async fn write_commands<W: AsyncWriteExt + Unpin>(
+pub(crate) async fn write_commands<W: AsyncWriteExt + Unpin>(
     mut writer: W,
     rx: &mut Receiver,
     threshold: usize,
@@ -67,6 +68,8 @@ pub struct NatsServer<H: NatsServerHandler> {
     server_info: Arc<ServerInfo>,
     security: Arc<Security>,
     accounts: Arc<HashMap<String, Arc<H>>>,
+    directory: Arc<Accounts<H>>,
+    cluster: Option<(Arc<Cluster>, TcpListener)>,
     runtime: Arc<crate::config::Runtime>,
     resources: Arc<Resources>,
 }
@@ -77,22 +80,36 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         mut server_info: ServerInfo,
         runtime: Arc<crate::config::Runtime>,
         resources: Arc<Resources>,
+        cluster: Option<Arc<Cluster>>,
     ) -> ServerResult<Self> {
         let listener = TcpListener::bind(runtime.config.listen_addr()).await?;
         server_info.port = listener.local_addr()?.port();
         info!(address=%listener.local_addr()?, "NATS server listening");
+        let cluster = match cluster {
+            Some(cluster) => {
+                let routes = TcpListener::bind(cluster.config.listen_addr()).await?;
+                info!(address=%routes.local_addr()?, cluster=%cluster.config.name, "Cluster route listener");
+                Some((cluster, routes))
+            }
+            None => None,
+        };
         let security = runtime.security.clone();
-        let accounts = security
-            .accounts()
-            .map(|name| (name.to_owned(), Arc::new(handler.isolated())))
-            .collect();
+        let accounts: Arc<HashMap<String, Arc<H>>> = Arc::new(
+            security
+                .accounts()
+                .map(|name| (name.to_owned(), Arc::new(handler.isolated(name))))
+                .collect(),
+        );
+        let handler = Arc::new(handler);
         Ok(NatsServer {
             resources,
             runtime,
             security,
-            accounts: Arc::new(accounts),
+            directory: Arc::new(Accounts::new(handler.clone(), accounts.clone())),
+            accounts,
+            cluster,
             listener,
-            handler: Arc::new(handler),
+            handler,
             server_info: Arc::new(server_info),
         })
     }
@@ -117,7 +134,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                     self.accounts
                         .get(name)
                         .cloned()
-                        .unwrap_or_else(|| Arc::new(self.handler.isolated())),
+                        .unwrap_or_else(|| Arc::new(self.handler.isolated(name))),
                 )
             })
             .collect();
@@ -128,6 +145,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         self.server_info = Arc::new(info);
         self.security = replacement.security.clone();
         self.accounts = Arc::new(accounts);
+        self.directory.replace(self.accounts.clone());
         self.runtime = Arc::new(replacement);
         Ok(revoke)
     }
@@ -140,6 +158,17 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
         let (revoke, revoke_rx) = tokio::sync::watch::channel(0u64);
         let mut connections = tokio::task::JoinSet::new();
+        let cluster = self.cluster.take().map(|(cluster, routes)| {
+            let settings = self.runtime.config.routes();
+            let task = tokio::spawn(crate::cluster::run(
+                cluster.clone(),
+                self.directory.clone(),
+                routes,
+                settings,
+                shutdown_rx.clone(),
+            ));
+            (cluster, task)
+        });
         self.resources.metrics.ready.store(true, Ordering::Release);
 
         loop {
@@ -186,7 +215,15 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                     debug!("Accepted connection from: {}", addr);
                     stream.set_nodelay(true)?;
                     let handler_clone = Arc::new((*self.handler).clone());
-                    let server_info_clone = Arc::clone(&self.server_info);
+                    let mut membership = cluster.as_ref().map(|(c, _)| c.membership());
+                    let server_info_clone = match &membership {
+                        Some(membership) => {
+                            let mut info = (*self.server_info).clone();
+                            info.connect_urls = Some(membership.borrow().as_ref().clone());
+                            Arc::new(info)
+                        }
+                        None => Arc::clone(&self.server_info),
+                    };
                     let tls = self.runtime.tls.clone();
                     let config = self.runtime.config.clone();
                     let security = self.security.clone();
@@ -279,7 +316,9 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             writer_task.abort();
                             return;
                         }
+                        let protocol_one = Arc::new(AtomicBool::new(false));
                         let mut connection_logic = ClientConnectionLogic {
+                            protocol_one: protocol_one.clone(),
                             resources,
                             account_lease,
                             encrypted,
@@ -292,7 +331,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             reader: read_stream,
                             read_buffer: BytesMut::with_capacity(64 * 1024),
                             handler: handler_clone,
-                            server_info: server_info_clone,
+                            server_info: server_info_clone.clone(),
                             connect_options: None,
                             sender_to_writer: write_task_tx,
                         };
@@ -306,6 +345,25 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             _ = &mut writer_task => Err(ServerError::ClientDisconnected),
                             _ = connection_control.closed() => Err(ServerError::ClientDisconnected),
                             result = heartbeat.run(heartbeat_settings, &connection_control) => result,
+                            // Cluster membership changes reach protocol-1 clients as INFO updates.
+                            result = async {
+                                let membership = membership.as_mut().expect("guarded");
+                                loop {
+                                    if membership.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                    let urls = membership.borrow_and_update().clone();
+                                    if !protocol_one.load(Ordering::Acquire) {
+                                        continue;
+                                    }
+                                    let mut info = (*server_info_clone).clone();
+                                    info.connect_urls = Some(urls.as_ref().clone());
+                                    let wire = info.to_wire_string()?;
+                                    connection_control
+                                        .try_send(ServerCommand::Send(Bytes::from(wire)))
+                                        .map_err(|_| ServerError::ClientDisconnected)?;
+                                }
+                            }, if membership.is_some() => result,
                             _ = async {
                                 if tokio::time::timeout(std::time::Duration::from_millis(config.auth_timeout_ms), authenticated.notified()).await.is_ok() {
                                     std::future::pending::<()>().await;
@@ -396,6 +454,9 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         self.resources.metrics.ready.store(false, Ordering::Release);
         drop(self.listener);
         shutdown.send_replace(true);
+        if let Some((_, task)) = &cluster {
+            task.abort();
+        }
         info!(
             grace_ms = self.runtime.config.shutdown_grace_ms,
             "Draining connections"
@@ -424,6 +485,7 @@ impl Drop for AbortOnDrop {
 // Extracted logic for processing incoming commands for clarity
 struct ClientConnectionLogic<H: NatsServerHandler> {
     id: u64,
+    protocol_one: Arc<AtomicBool>,
     resources: Arc<Resources>,
     account_lease: Option<Lease>,
     reader: Reader,
@@ -470,53 +532,16 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
         )
     }
 
-    async fn fill_buffer(&mut self) -> ServerResult<()> {
-        self.handler.flush();
-        // Reserve a chunk rather than promoting every individual payload into
-        // its own allocation. read_buf initializes only bytes read from TCP.
-        self.read_buffer.reserve(64 * 1024);
-        if self.reader.read_buf(&mut self.read_buffer).await? == 0 {
-            return Err(ServerError::ClientDisconnected);
-        }
-        Ok(())
-    }
-
     async fn read_line(&mut self) -> ServerResult<Bytes> {
         let max_control_line = self.resources.settings.max_control_line;
-        loop {
-            if let Some(end) = memchr::memchr(b'\n', &self.read_buffer) {
-                if end >= max_control_line {
-                    return Err(ServerError::InvalidProtocol("Control line too long".into()));
-                }
-                return Ok(self.read_buffer.split_to(end + 1).freeze());
-            }
-            if self.read_buffer.len() >= max_control_line {
-                return Err(ServerError::InvalidProtocol("Control line too long".into()));
-            }
-            self.fill_buffer().await?;
-        }
-    }
-
-    async fn read_pub_payload(
-        reader: &mut Reader,
-        buffer: &mut BytesMut,
-        size: usize,
-    ) -> ServerResult<Bytes> {
-        let total = size + 2; // The caller validates max_payload before reserving.
-        while buffer.len() < total {
-            buffer.reserve(64 * 1024);
-            if reader.read_buf(buffer).await? == 0 {
-                return Err(ServerError::ClientDisconnected);
-            }
-        }
-        let mut payload = buffer.split_to(total).freeze();
-        if &payload[size..] != b"\r\n" {
-            return Err(ServerError::InvalidProtocol(
-                "PUB payload not followed by CRLF".into(),
-            ));
-        }
-        payload.truncate(size);
-        Ok(payload)
+        let handler = &self.handler;
+        crate::transport::read_line(
+            &mut self.reader,
+            &mut self.read_buffer,
+            max_control_line,
+            || handler.flush(),
+        )
+        .await
     }
 
     /// Processes incoming commands from the client's reader half.
@@ -607,7 +632,8 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
         if self.read_buffer.len() < size + 2 {
             self.handler.flush();
         }
-        let body = Self::read_pub_payload(&mut self.reader, &mut self.read_buffer, size).await?;
+        let body =
+            crate::transport::read_payload(&mut self.reader, &mut self.read_buffer, size).await?;
         if self
             .identity
             .as_ref()
@@ -635,6 +661,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
             body,
             header_len,
             no_responders: options.is_some_and(|o| o.no_responders == Some(true)),
+            routed: None,
         };
         self.handler
             .handle_pub(self.id, subject, reply, payload, &self.sender_to_writer)
@@ -701,6 +728,9 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                 .handle_connect(self.id, &options, &self.sender_to_writer)
                 .await?;
             self.authenticated.notify_one();
+            if options.protocol == Some(1) {
+                self.protocol_one.store(true, Ordering::Release);
+            }
             self.connect_options = Some(options); // Store options after successful handling
         } else if protocol::command_matches(command_bytes, b"PUB") {
             // Fallback PUB path (fast path in process_incoming handles most PUBs)
@@ -780,7 +810,7 @@ mod tests {
     use std::io;
     use std::pin::Pin;
     use std::task::{Context, Poll};
-    use tokio::io::AsyncWrite;
+    use tokio::io::{AsyncReadExt, AsyncWrite};
 
     #[derive(Clone, Default)]
     struct RecordingWriter(

@@ -26,7 +26,95 @@ pub struct Config {
     pub dispatch_cache_capacity: usize,
     pub shutdown_grace_ms: u64,
     pub resources: resources::Settings,
+    pub cluster: Option<ClusterConfig>,
 }
+
+/// Full-mesh routes speaking the NATS route protocol. Absent means standalone.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClusterConfig {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    /// Route URLs to solicit: `nats-route://host:port` or `host:port`.
+    pub routes: Vec<String>,
+    /// Route address other servers are told to dial; defaults to host:port.
+    pub advertise: Option<String>,
+    /// Client address advertised to peers for their clients' `connect_urls`.
+    pub client_advertise: Option<String>,
+    pub user: Option<String>,
+    pub password: Option<String>,
+}
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            name: "wisp".into(),
+            host: "0.0.0.0".into(),
+            port: 6222,
+            routes: Vec::new(),
+            advertise: None,
+            client_advertise: None,
+            user: None,
+            password: None,
+        }
+    }
+}
+impl ClusterConfig {
+    pub fn listen_addr(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(self.host.parse().expect("validated host"), self.port)
+    }
+    /// Address peers should dial to reach this server's route listener.
+    pub fn advertised_route(&self) -> String {
+        self.advertise
+            .clone()
+            .unwrap_or_else(|| format!("{}:{}", self.host, self.port))
+    }
+    fn validate(&self) -> ServerResult<()> {
+        if self.name.is_empty() || self.name.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(invalid("cluster.name must be a non-empty token"));
+        }
+        if self.host.parse::<std::net::IpAddr>().is_err() {
+            return Err(invalid("cluster.host must be an IP address"));
+        }
+        if self.port == 0 {
+            return Err(invalid("cluster.port must be positive"));
+        }
+        if self.user.is_some() != self.password.is_some()
+            || self.user.as_ref().is_some_and(|u| u.is_empty())
+            || self.password.as_ref().is_some_and(|p| p.is_empty())
+        {
+            return Err(invalid(
+                "cluster.user and cluster.password must be set together and non-empty",
+            ));
+        }
+        for url in self
+            .routes
+            .iter()
+            .chain(&self.advertise)
+            .chain(&self.client_advertise)
+        {
+            if route_host_port(url).is_none() {
+                return Err(invalid(format!("Invalid route address '{url}'")));
+            }
+        }
+        Ok(())
+    }
+}
+/// Accept `nats-route://host:port`, `nats://host:port`, or `host:port`.
+pub fn route_host_port(url: &str) -> Option<(&str, u16)> {
+    let rest = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .trim_end_matches('/');
+    let (host, port) = rest.rsplit_once(':')?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let port: u16 = port.parse().ok()?;
+    (!host.is_empty() && port != 0).then_some((host, port))
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -50,6 +138,7 @@ impl Default for Config {
             dispatch_cache_capacity: 100_000,
             shutdown_grace_ms: 5000,
             resources: resources::Settings::default(),
+            cluster: None,
         }
     }
 }
@@ -146,6 +235,43 @@ impl Config {
         );
         number!(c.resources.max_payload, "WISP_MAX_PAYLOAD");
         number!(c.resources.max_control_line, "WISP_MAX_CONTROL_LINE");
+        // Any cluster variable enables clustering with defaults for the rest.
+        let cluster_env = [
+            "WISP_CLUSTER_NAME",
+            "WISP_CLUSTER_HOST",
+            "WISP_CLUSTER_PORT",
+            "WISP_CLUSTER_ROUTES",
+            "WISP_CLUSTER_ADVERTISE",
+        ];
+        if cluster_env
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+        {
+            let cluster = c.cluster.get_or_insert_with(ClusterConfig::default);
+            let text = |name: &'static str| match std::env::var(name) {
+                Ok(v) => Ok(Some(v)),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(_) => Err(invalid(format!("{name} must contain valid text"))),
+            };
+            if let Some(v) = text("WISP_CLUSTER_NAME")? {
+                cluster.name = v;
+            }
+            if let Some(v) = text("WISP_CLUSTER_HOST")? {
+                cluster.host = v;
+            }
+            if let Some(v) = text("WISP_CLUSTER_ADVERTISE")? {
+                cluster.advertise = Some(v);
+            }
+            if let Some(v) = text("WISP_CLUSTER_ROUTES")? {
+                cluster.routes = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+            }
+            number!(cluster.port, "WISP_CLUSTER_PORT");
+        }
         c.validate()?;
         Ok(c)
     }
@@ -192,6 +318,9 @@ impl Config {
                 "Limits and durations must be positive and within range",
             ));
         }
+        if let Some(cluster) = &self.cluster {
+            cluster.validate()?;
+        }
         Ok(())
     }
     pub fn check_reload(&self, previous: &Self) -> ServerResult<()> {
@@ -200,9 +329,10 @@ impl Config {
             || self.monitor_addr != previous.monitor_addr
             || self.resources != previous.resources
             || self.dispatch_cache_capacity != previous.dispatch_cache_capacity
+            || self.cluster != previous.cluster
         {
             return Err(invalid(
-                "Listener, resource and cache changes require a restart",
+                "Listener, resource, cache and cluster changes require a restart",
             ));
         }
         Ok(())
@@ -212,6 +342,15 @@ impl Config {
             max_bytes: self.max_pending_bytes,
             max_messages: self.max_pending_messages,
             write_deadline: Duration::from_millis(self.write_deadline_ms),
+        }
+    }
+    pub fn routes(&self) -> crate::cluster::RouteSettings {
+        crate::cluster::RouteSettings {
+            limits: self.outbound(),
+            heartbeat: self.heartbeat(),
+            write_batch_bytes: self.write_batch_bytes,
+            max_control_line: self.resources.max_control_line,
+            max_payload: self.resources.max_payload,
         }
     }
     pub fn heartbeat(&self) -> heartbeat::Settings {
@@ -273,5 +412,28 @@ mod tests {
             ..Config::default()
         };
         assert!(c.validate().is_err());
+    }
+    #[test]
+    fn cluster_addresses_and_credentials_are_validated() {
+        assert_eq!(
+            route_host_port("nats-route://10.0.0.2:6222/"),
+            Some(("10.0.0.2", 6222))
+        );
+        assert_eq!(route_host_port("[::1]:6222"), Some(("::1", 6222)));
+        assert_eq!(route_host_port("host"), None);
+        assert_eq!(route_host_port("host:0"), None);
+        let mut cluster = ClusterConfig {
+            routes: vec!["nats-route://127.0.0.1:6222".into()],
+            ..ClusterConfig::default()
+        };
+        assert!(cluster.validate().is_ok());
+        cluster.routes.push("nowhere".into());
+        assert!(cluster.validate().is_err());
+        cluster.routes.pop();
+        cluster.user = Some("route".into());
+        assert!(cluster.validate().is_err());
+        cluster.password = Some("secret".into());
+        assert!(cluster.validate().is_ok());
+        assert!(serde_json::from_str::<Config>(r#"{"cluster":{"name":"c","bogus":1}}"#).is_err());
     }
 }

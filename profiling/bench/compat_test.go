@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -87,4 +88,52 @@ func TestWispClientErrors(t *testing.T) {
 		t.Fatalf("expected typed no-responders error, got %v", err)
 	}
 
+}
+
+// The Python cluster fixture supplies two servers of one mesh, A then B.
+func TestWispClusterRequestReply(t *testing.T) {
+	urls := os.Getenv("WISP_TEST_URLS")
+	if urls == "" {
+		t.Skip("run through tests/cluster_integration.py")
+	}
+	a, b, _ := strings.Cut(urls, ",")
+	responder, err := nats.Connect(b, nats.NoReconnect(), nats.Timeout(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer responder.Close()
+	if _, err := responder.QueueSubscribe("svc", "workers", func(m *nats.Msg) {
+		_ = m.Respond(append([]byte("echo:"), m.Data...))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := responder.FlushTimeout(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	requester, err := nats.Connect(a, nats.NoReconnect(), nats.Timeout(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer requester.Close()
+	// Interest reaches the other server asynchronously; retry briefly.
+	var reply *nats.Msg
+	for attempt := 0; attempt < 20; attempt++ {
+		reply, err = requester.Request("svc", []byte("hello"), 250*time.Millisecond)
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(reply.Data) != "echo:hello" {
+		t.Fatalf("unexpected reply %q", reply.Data)
+	}
+	if _, err := requester.Request("nobody.home", nil, 250*time.Millisecond); !errors.Is(err, nats.ErrNoResponders) {
+		t.Fatalf("expected no responders, got %v", err)
+	}
+	discovered := requester.DiscoveredServers()
+	if len(discovered) != 1 || !strings.HasSuffix(discovered[0], strings.TrimPrefix(b, "nats://")) {
+		t.Fatalf("expected %s among discovered servers, got %v", b, discovered)
+	}
 }

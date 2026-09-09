@@ -71,6 +71,64 @@ impl TlsSettings {
     }
 }
 
+/// Split one control line (including its terminator) from `buffer`, reading
+/// more input as needed. `refill` runs before every blocking read so callers
+/// can flush batched work first.
+pub async fn read_line<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buffer: &mut bytes::BytesMut,
+    max_control_line: usize,
+    mut refill: impl FnMut(),
+) -> crate::error::ServerResult<bytes::Bytes> {
+    use tokio::io::AsyncReadExt;
+    loop {
+        if let Some(end) = memchr::memchr(b'\n', buffer) {
+            if end >= max_control_line {
+                return Err(crate::error::ServerError::InvalidProtocol(
+                    "Control line too long".into(),
+                ));
+            }
+            return Ok(buffer.split_to(end + 1).freeze());
+        }
+        if buffer.len() >= max_control_line {
+            return Err(crate::error::ServerError::InvalidProtocol(
+                "Control line too long".into(),
+            ));
+        }
+        refill();
+        // Reserve a chunk rather than promoting every individual payload into
+        // its own allocation. read_buf initializes only bytes read from TCP.
+        buffer.reserve(64 * 1024);
+        if reader.read_buf(buffer).await? == 0 {
+            return Err(crate::error::ServerError::ClientDisconnected);
+        }
+    }
+}
+
+/// Read a `size`-byte body followed by CRLF; the body shares the read buffer.
+pub async fn read_payload<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buffer: &mut bytes::BytesMut,
+    size: usize,
+) -> crate::error::ServerResult<bytes::Bytes> {
+    use tokio::io::AsyncReadExt;
+    let total = size + 2; // The caller validates max_payload before reserving.
+    while buffer.len() < total {
+        buffer.reserve(64 * 1024);
+        if reader.read_buf(buffer).await? == 0 {
+            return Err(crate::error::ServerError::ClientDisconnected);
+        }
+    }
+    let mut payload = buffer.split_to(total).freeze();
+    if &payload[size..] != b"\r\n" {
+        return Err(crate::error::ServerError::InvalidProtocol(
+            "PUB payload not followed by CRLF".into(),
+        ));
+    }
+    payload.truncate(size);
+    Ok(payload)
+}
+
 // Preserve owned TCP halves for plaintext connections; only TLS needs generic split.
 pub enum Reader {
     Plain(OwnedReadHalf),
