@@ -55,10 +55,14 @@ route was accepted.
 
 - Plain subscriptions: a message published on any server reaches every matching
   subscriber on every server exactly once.
-- Queue groups: a local member is preferred. When the publishing server has no
-  member of a group, it selects one remote server round-robin, and that server
-  delivers to exactly one of its own members. Members on other servers are not
-  offered the message.
+- Queue groups: a publication selects one member across the whole cluster, as
+  nats-server does. Local members count one each and each route counts the
+  weight it advertised in `RS+` (its number of members), so a group with one
+  member here and two behind a route sends two thirds of the traffic over that
+  route. Wisp rotates through the weighted candidates where nats-server starts
+  at a random one; the long-run distribution is the same. A message that arrives
+  over a route is delivered only to local members of the groups the origin
+  selected, so it never crosses a second hop.
 - Requests and replies work across servers, including `no_responders` 503
   responses when no server has interest in the subject.
 - Accounts are isolated across the mesh. Interest and messages carry the account
@@ -70,8 +74,9 @@ route was accepted.
   clients as it does for local publications.
 
 Interest is exchanged as `RS+ <account> <subject> [<queue> <weight>]` and
-`RS- <account> <subject> [<queue>]`, sent only when the first local subscription
-appears or the last one disappears. A newly established route receives a snapshot
+`RS- <account> <subject> [<queue>]`. Plain subjects are announced when the first
+local subscription appears and withdrawn when the last one goes; queue groups
+also re-announce their weight on every membership change. A newly established route receives a snapshot
 of all current interest. Messages are `RMSG <account> <subject> [reply] <size>`,
 with `+ <reply> <queue>...` or `| <queue>...` when queue groups are selected, and
 `HMSG <account> <subject> [reply] <header_len> <total>` for messages with headers.

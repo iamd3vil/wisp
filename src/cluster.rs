@@ -29,18 +29,20 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// until a peer gossips them again.
 const IMPLICIT_ATTEMPTS: u32 = 3;
 
-/// Encode `RS+`/`RS-` for one interest transition.
-pub fn interest_frame(account: &str, subject: &str, queue: Option<&str>, added: bool) -> Bytes {
-    let mut frame = String::with_capacity(8 + account.len() + subject.len());
-    frame.push_str(if added { "RS+ " } else { "RS- " });
+/// Encode interest for one subject: `RS-` when `count` is zero, otherwise
+/// `RS+` with the queue weight for queue groups.
+pub fn interest_frame(account: &str, subject: &str, queue: Option<&str>, count: usize) -> Bytes {
+    let mut frame = String::with_capacity(12 + account.len() + subject.len());
+    frame.push_str(if count > 0 { "RS+ " } else { "RS- " });
     frame.push_str(account);
     frame.push(' ');
     frame.push_str(subject);
     if let Some(queue) = queue {
         frame.push(' ');
         frame.push_str(queue);
-        if added {
-            frame.push_str(" 1");
+        if count > 0 {
+            frame.push(' ');
+            frame.push_str(itoa::Buffer::new().format(count));
         }
     }
     frame.push_str("\r\n");
@@ -607,7 +609,7 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
                     if weight == 0 {
                         handler.route_unsubscribe(route_id, subject, queue);
                     } else {
-                        handler.route_subscribe(route_id, subject, queue, &self.sender)?;
+                        handler.route_subscribe(route_id, subject, queue, weight, &self.sender)?;
                     }
                 }
             } else if command.eq_ignore_ascii_case(b"RS-") {
@@ -812,16 +814,13 @@ mod tests {
 
     #[test]
     fn interest_frames_match_the_route_protocol() {
-        assert_eq!(interest_frame("$G", "a.b", None, true), "RS+ $G a.b\r\n");
-        assert_eq!(interest_frame("$G", "a.b", None, false), "RS- $G a.b\r\n");
+        assert_eq!(interest_frame("$G", "a.b", None, 1), "RS+ $G a.b\r\n");
+        assert_eq!(interest_frame("$G", "a.b", None, 0), "RS- $G a.b\r\n");
         assert_eq!(
-            interest_frame("acc", "a", Some("q"), true),
+            interest_frame("acc", "a", Some("q"), 1),
             "RS+ acc a q 1\r\n"
         );
-        assert_eq!(
-            interest_frame("acc", "a", Some("q"), false),
-            "RS- acc a q\r\n"
-        );
+        assert_eq!(interest_frame("acc", "a", Some("q"), 0), "RS- acc a q\r\n");
     }
 
     #[test]

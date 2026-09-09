@@ -9,7 +9,7 @@ use crate::security::Permission;
 use ahash::AHashMap;
 use bytes::Bytes;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Trait defining the callbacks for handling NATS client commands.
@@ -30,6 +30,7 @@ pub trait NatsServerHandler: Send + Sync + 'static {
         route_id: u64,
         subject: &str,
         queue: Option<&str>,
+        weight: u32,
         sender: &Sender,
     ) -> ServerResult<()>;
     /// Remote interest withdrawn by a route (`RS-`).
@@ -109,6 +110,9 @@ struct Subscription {
     permission: Option<Arc<Permission>>,
     /// Interest learned from a route rather than a local client.
     route: bool,
+    /// Queue members behind a route subscription, as advertised by `RS+`.
+    /// Local subscriptions weigh one.
+    weight: AtomicU32,
     active: AtomicBool,
     delivered: AtomicU64,
     limit: AtomicU64,
@@ -141,7 +145,8 @@ struct QueueDispatch {
     /// Local members; a routed message reaches a group only through these.
     members: Vec<SubscriberDispatch>,
     /// Routes with members of this group as (route, queue) indices into the
-    /// plan's routes. Used only when no local member takes the message.
+    /// plan's routes. Each counts its advertised weight when a local
+    /// publication selects one member across the cluster.
     remotes: Vec<(usize, usize)>,
     next: AtomicUsize,
 }
@@ -224,33 +229,36 @@ impl RoutingTable {
         true
     }
 
-    /// Track local interest and tell routes about transitions. Called under
-    /// the write lock so interest updates reach every route in table order.
+    /// Track local interest and tell routes. Plain subjects report only the
+    /// transitions to and from zero; queue groups report every count change as
+    /// their weight, as nats-server does. Called under the write lock so
+    /// interest updates reach every route in table order.
     fn interest_changed(&mut self, subject: &str, queue: Option<&str>, added: bool) {
         let key = (subject.to_owned(), queue.map(str::to_owned));
-        let transition = if added {
+        let count = if added {
             let count = self.interest.entry(key).or_insert(0);
             *count += 1;
-            *count == 1
+            *count
         } else {
             match self.interest.get_mut(&key) {
                 Some(count) if *count > 1 => {
                     *count -= 1;
-                    false
+                    *count
                 }
                 Some(_) => {
                     self.interest.remove(&key);
-                    true
+                    0
                 }
-                None => false,
+                None => return,
             }
         };
-        if transition && let Some(cluster) = &self.cluster {
+        let report = queue.is_some() || count == 0 || (added && count == 1);
+        if report && let Some(cluster) = &self.cluster {
             cluster.broadcast(crate::cluster::interest_frame(
                 &self.account,
                 subject,
                 queue,
-                added,
+                count,
             ));
         }
     }
@@ -287,6 +295,7 @@ impl RoutingTable {
             headers,
             permission: self.permissions.get(&client_id).cloned(),
             route,
+            weight: AtomicU32::new(1),
             active: AtomicBool::new(true),
             delivered: AtomicU64::new(0),
             limit: AtomicU64::new(u64::MAX),
@@ -689,6 +698,7 @@ impl NatsServerHandler for ClientHandler {
         route_id: u64,
         subject: &str,
         queue: Option<&str>,
+        weight: u32,
         sender: &Sender,
     ) -> ServerResult<()> {
         if !valid_subscription(subject)
@@ -700,15 +710,18 @@ impl NatsServerHandler for ClientHandler {
         }
         let sid = route_sid(subject, queue);
         let mut routing = self.routing.write().unwrap();
-        // Repeated RS+ (weight updates) keep the existing entry.
-        if routing
-            .by_client
-            .get(&route_id)
-            .is_some_and(|sids| sids.contains_key(&sid))
-        {
+        // A repeated RS+ updates the queue weight of the existing entry.
+        // Plans read the weight at dispatch time, so no invalidation is needed.
+        if let Some(id) = routing.by_client.get(&route_id).and_then(|s| s.get(&sid)) {
+            routing.subscriptions[id]
+                .weight
+                .store(weight, Ordering::Relaxed);
             return Ok(());
         }
         routing.insert(route_id, subject, queue, &sid, sender, true);
+        routing.subscriptions[&(routing.next_id - 1)]
+            .weight
+            .store(weight, Ordering::Relaxed);
         self.invalidate();
         Ok(())
     }
@@ -730,9 +743,9 @@ impl NatsServerHandler for ClientHandler {
         // Held under the read lock so no concurrent RS- can be sent ahead of
         // an already-stale RS+ from this snapshot.
         let routing = self.routing.read().unwrap();
-        for (subject, queue) in routing.interest.keys() {
+        for ((subject, queue), count) in &routing.interest {
             let frame =
-                crate::cluster::interest_frame(&routing.account, subject, queue.as_deref(), true);
+                crate::cluster::interest_frame(&routing.account, subject, queue.as_deref(), *count);
             if sender.try_send(ServerCommand::Send(frame)).is_err() {
                 return;
             }
@@ -821,7 +834,7 @@ impl NatsServerHandler for ClientHandler {
         for dispatch in &plan.broadcast {
             delivered += u64::from(self.deliver(dispatch, client_id, &reply, &payload, batch));
         }
-        // Queue groups each route must deliver to because no local member did.
+        // Queue groups each route was selected to deliver to.
         let mut route_queues: Vec<Vec<&str>> = Vec::new();
         for queue in &plan.queues {
             if let Some(routed) = &payload.routed {
@@ -838,35 +851,51 @@ impl NatsServerHandler for ClientHandler {
                     continue;
                 }
             }
-            let mut taken = false;
-            if !queue.members.is_empty() {
-                let start = queue.next.fetch_add(1, Ordering::Relaxed) % queue.members.len();
-                // Skip unsubscribed/closed/no-echo members, delivering once per group.
-                for offset in 0..queue.members.len() {
-                    if self.deliver(
-                        &queue.members[(start + offset) % queue.members.len()],
-                        client_id,
-                        &reply,
-                        &payload,
-                        false,
-                    ) {
-                        delivered += 1;
-                        taken = true;
-                        break;
-                    }
+            // One candidate list across the cluster: local members count one
+            // each and a route counts its advertised weight, as nats-server
+            // shadows remote queue members by weight. Rotate through it;
+            // a local member that cannot take the message yields to the next.
+            let locals = queue.members.len();
+            let weight = |route: usize, index: usize| {
+                let (_, sub) = &plan.routes[route].queues[index];
+                if sub.active.load(Ordering::Acquire) {
+                    sub.weight.load(Ordering::Relaxed) as usize
+                } else {
+                    0
                 }
-            }
-            if taken || !forward || queue.remotes.is_empty() {
+            };
+            let remote_total: usize = if forward {
+                queue.remotes.iter().map(|&(r, i)| weight(r, i)).sum()
+            } else {
+                0
+            };
+            let total = locals + remote_total;
+            if total == 0 {
                 continue;
             }
-            // No local member: exactly one route delivers to this group.
-            let start = queue.next.fetch_add(1, Ordering::Relaxed) % queue.remotes.len();
-            for offset in 0..queue.remotes.len() {
-                let (route, index) = queue.remotes[(start + offset) % queue.remotes.len()];
-                let (name, sub) = &plan.routes[route].queues[index];
-                if sub.active.load(Ordering::Acquire) {
+            let start = queue.next.fetch_add(1, Ordering::Relaxed) % total;
+            for offset in 0..total {
+                let slot = (start + offset) % total;
+                if slot < locals {
+                    if self.deliver(&queue.members[slot], client_id, &reply, &payload, false) {
+                        delivered += 1;
+                        break;
+                    }
+                    continue;
+                }
+                let mut remaining = slot - locals;
+                let chosen = queue.remotes.iter().find(|&&(r, i)| {
+                    let w = weight(r, i);
+                    if remaining < w {
+                        true
+                    } else {
+                        remaining -= w;
+                        false
+                    }
+                });
+                if let Some(&(route, index)) = chosen {
                     route_queues.resize_with(plan.routes.len(), Vec::new);
-                    route_queues[route].push(name);
+                    route_queues[route].push(plan.routes[route].queues[index].0.as_str());
                     break;
                 }
             }
@@ -1392,6 +1421,50 @@ mod tests {
             budget.record_pause(std::time::Duration::from_micros(100));
         }
         assert!(budget.pause_duration().is_none());
+    }
+
+    #[tokio::test]
+    async fn queue_groups_weigh_route_members_like_nats_and_stop_routed_messages() {
+        let h = ClientHandler::new();
+        let (local, mut local_rx) = crate::outbound::test_channel(64);
+        let (route, mut route_rx) = crate::outbound::test_channel(64);
+        let (publisher, _publisher_rx) = crate::outbound::test_channel(64);
+        h.handle_sub(1, "work", Some("workers"), "1", &local)
+            .await
+            .unwrap();
+        h.route_subscribe(7, "work", Some("workers"), 2, &route)
+            .unwrap();
+        for _ in 0..6 {
+            publish(&h, "work", &publisher).await;
+        }
+        // One local weight unit against two behind the route.
+        assert_eq!(drain(&mut local_rx).len(), 2);
+        let routed = drain(&mut route_rx);
+        assert_eq!(routed.len(), 4);
+        assert!(routed.iter().all(|h| h.as_ref() == b"RMSG $G work "));
+        // A weight update takes effect without a new plan.
+        h.route_subscribe(7, "work", Some("workers"), 1, &route)
+            .unwrap();
+        for _ in 0..6 {
+            publish(&h, "work", &publisher).await;
+        }
+        assert_eq!(drain(&mut local_rx).len(), 3);
+        assert_eq!(drain(&mut route_rx).len(), 3);
+        // A routed message reaches only listed local groups and no route.
+        for (queues, expected) in [(vec![Bytes::from_static(b"workers")], 1), (vec![], 0)] {
+            let message = Publication {
+                body: Bytes::from_static(b"x"),
+                header_len: None,
+                no_responders: false,
+                routed: Some(queues),
+            };
+            h.handle_pub(7, "work", None, message, &route)
+                .await
+                .unwrap();
+            h.flush();
+            assert_eq!(drain(&mut local_rx).len(), expected);
+            assert!(drain(&mut route_rx).is_empty());
+        }
     }
 
     #[tokio::test]

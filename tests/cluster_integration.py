@@ -189,20 +189,23 @@ class ClusterTests(unittest.TestCase):
             frames = self.expect(s, 20)
             self.assertEqual([body for _, body in frames], [f'{i:02d}'.encode() for i in range(20)])
 
-    def test_queue_groups_prefer_local_members_and_deliver_once_remotely(self):
+    def test_queue_groups_spread_across_the_cluster_by_weight(self):
         a, b, c = self.stack.enter_context(cluster(3))
         local = self.peer(a); remote_b = self.peer(b); remote_c = self.peer(c)
         for p in (local, remote_b, remote_c):
             p.send(b'SUB work workers 1\r\n'); p.flush()
+        # A second member on C doubles that server's advertised weight.
+        remote_c.send(b'SUB work workers 2\r\n'); remote_c.flush()
         watcher = self.peer(c); watcher.send(b'SUB work 9\r\n'); watcher.flush()
         pub_a = self.peer(a); self.settle(pub_a)
-        for i in range(10):
+        for i in range(40):
             pub_a.send(b'PUB work 1\r\nx\r\n')
-        pub_a.flush()
-        self.expect(local, 10)
-        # Remote plain interest is still served alongside the local queue member.
-        self.expect(watcher, 10)
-        self.expect(remote_b, 0); self.expect(remote_c, 0)
+        # Every message reaches exactly one member; the plain subscriber sees all.
+        self.expect(watcher, 40)
+        counts = [len(local.flush()), len(remote_b.flush()), len(remote_c.flush())]
+        self.assertEqual(sum(counts), 40, counts)
+        # Four weight units rotate: one local, one on B, two on C.
+        self.assertEqual(counts, [10, 10, 20])
         local.send(b'UNSUB 1\r\n'); local.flush()
         self.settle(pub_a)
         for i in range(30):
@@ -210,8 +213,7 @@ class ClusterTests(unittest.TestCase):
         pub_a.flush()
         self.expect(watcher, 30)
         counts = [len(remote_b.flush()), len(remote_c.flush())]
-        self.assertEqual(sum(counts), 30)
-        self.assertTrue(all(counts), counts)  # Round-robin spreads across routes.
+        self.assertEqual(counts, [10, 20])
         self.expect(local, 0)
 
     def test_interest_withdrawal_and_no_responders_span_the_cluster(self):
@@ -305,15 +307,19 @@ class ClusterTests(unittest.TestCase):
                 ([b'MSG', b'from.wisp', b'1', b'reply.b', b'2'], b'yo'),
                 ([b'HMSG', b'from.wisp', b'1', str(len(headers)).encode(), str(len(headers)+2).encode()], headers + b'yo'),
             ])
-            # Queue groups: Wisp prefers its local member; nats-server spreads
-            # across local and routed members. Either way exactly one delivery.
-            for _ in range(5):
+            # Queue groups: both servers spread across local and routed members
+            # by weight, and each message reaches exactly one member.
+            for _ in range(10):
                 on_wisp.send(b'PUB work 1\r\nx\r\n')
-            self.expect(on_wisp, 5); self.expect(on_nats, 0)
-            for _ in range(5):
+            time.sleep(.3)
+            counts = [len(on_wisp.flush()), len(on_nats.flush())]
+            self.assertEqual(counts, [5, 5])
+            for _ in range(10):
                 on_nats.send(b'PUB work 1\r\nx\r\n')
             time.sleep(.3)
-            self.assertEqual(len(on_nats.flush()) + len(on_wisp.flush()), 5)
+            counts = [len(on_nats.flush()), len(on_wisp.flush())]
+            self.assertEqual(sum(counts), 10, counts)
+            self.assertTrue(all(counts), counts)
             # Withdrawal crosses too: a remote-only queue member takes everything.
             on_wisp.send(b'UNSUB 2\r\n'); on_wisp.flush(); self.settle(on_wisp)
             for _ in range(5):
