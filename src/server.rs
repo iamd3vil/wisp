@@ -630,16 +630,22 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                 "Maximum Payload Violation".into(),
             ));
         }
-        let _input_lease = self.resources.input.borrow_lease(size).ok_or_else(|| {
-            self.resources
-                .metrics
-                .input_limit
-                .fetch_add(1, Ordering::Relaxed);
-            ServerError::InvalidProtocol("Server Input Buffer Limit Exceeded".into())
-        })?;
-        if self.read_buffer.len() < size + 2 {
+        // A body already in the read buffer needs no further memory. Reserve
+        // only when the connection must wait for more input, so publishers do
+        // not all write the server-wide counter for every message.
+        let _input_lease = if self.read_buffer.len() < size + 2 {
+            let lease = self.resources.input.borrow_lease(size).ok_or_else(|| {
+                self.resources
+                    .metrics
+                    .input_limit
+                    .fetch_add(1, Ordering::Relaxed);
+                ServerError::InvalidProtocol("Server Input Buffer Limit Exceeded".into())
+            })?;
             self.handler.flush();
-        }
+            Some(lease)
+        } else {
+            None
+        };
         let body =
             crate::transport::read_payload(&mut self.reader, &mut self.read_buffer, size).await?;
         if self

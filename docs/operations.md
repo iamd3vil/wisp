@@ -14,7 +14,7 @@ the whole server unless their name specifies a connection or account scope.
 | `WISP_MAX_PAYLOAD` | 1048576 | Maximum PUB payload or HPUB combined headers/body, advertised in INFO |
 | `WISP_MAX_CONTROL_LINE` | 4096 | Maximum command line bytes, including line ending |
 | `WISP_MAX_TOTAL_PENDING_BYTES` | 1073741824 | Aggregate pending outbound protocol bytes across connections |
-| `WISP_MAX_TOTAL_INPUT_BYTES` | 268435456 | Aggregate reserved PUB/HPUB bodies currently being read or dispatched |
+| `WISP_MAX_TOTAL_INPUT_BYTES` | 268435456 | Aggregate reserved PUB/HPUB bodies that must wait for more input, held until dispatched |
 
 Connection capacity is released on disconnect, including failed handshakes and
 authentication. Subscription limits are checked together under the account routing
@@ -49,8 +49,10 @@ the message limit remains the memory bound for those paths.
 At exhaustion, admission closes the receiving connection that cannot reserve space;
 it does not search for the largest slow consumer. This can affect a healthy peer
 when other connections exhaust the server budget. Input capacity is reserved before
-reading a declared body and released on completion or cancellation; failure closes
-the publishing connection before accepting its body. These budgets complement the
+reading a declared body that is not already buffered and released on completion
+or cancellation; failure closes the publishing connection before accepting its
+body. A body that arrived with its control line uses no further memory and is
+not reserved, which keeps the shared counter off the per-message path. These budgets complement the
 existing per-connection output caps and write deadlines.
 
 These are protocol-work budgets, not strict RSS limits. Kernel/TLS buffers,
