@@ -416,27 +416,46 @@ impl StallBudget {
 const BATCH_MESSAGES: usize = 1024;
 const BATCH_BYTES: usize = 64 * 1024;
 
-/// Deliveries to one recipient waiting for a flush point. Only subjects with a
-/// single plain subscriber batch: fan-out and queue groups admit directly, so a
-/// hot single-consumer queue costs one critical section per input chunk
-/// instead of one per message, without adding per-recipient bookkeeping.
+/// Deliveries to one recipient waiting for a flush point. Only subjects whose
+/// sole recipient is one plain subscriber or one route batch: fan-out and
+/// queue groups admit directly, so a hot single-consumer queue costs one
+/// critical section per input chunk instead of one per message, without
+/// adding per-recipient bookkeeping.
 #[derive(Debug, Default)]
 struct PendingDeliveries {
-    recipient: Option<Arc<Subscription>>,
+    recipient: Option<Recipient>,
     batch: crate::outbound::Batch,
 }
 
+#[derive(Debug)]
+enum Recipient {
+    Subscriber(Arc<Subscription>),
+    Route(Sender),
+}
+
+impl Recipient {
+    fn sender(&self) -> &Sender {
+        match self {
+            Self::Subscriber(sub) => &sub.sender,
+            Self::Route(sender) => sender,
+        }
+    }
+}
+
 impl PendingDeliveries {
-    /// Return the subscription to remove when the recipient rejected the batch.
-    fn flush(&mut self) -> Option<u64> {
-        let recipient = self.recipient.as_ref()?;
-        if self.batch.is_empty() {
-            return None;
+    /// Admit held deliveries. On rejection, return the subscription to remove
+    /// (`None` for a route, which closes itself).
+    fn flush(&mut self) -> Result<(), Option<u64>> {
+        let Some(recipient) = self.recipient.as_ref() else {
+            return Ok(());
+        };
+        if self.batch.is_empty() || recipient.sender().try_send_batch(&mut self.batch).is_ok() {
+            return Ok(());
         }
-        if recipient.sender.try_send_batch(&mut self.batch).is_ok() {
-            return None;
-        }
-        self.recipient.take().map(|sub| sub.id)
+        Err(match self.recipient.take() {
+            Some(Recipient::Subscriber(sub)) => Some(sub.id),
+            _ => None,
+        })
     }
 }
 
@@ -686,27 +705,58 @@ impl ClientHandler {
         sub: &Arc<Subscription>,
         push: impl FnOnce(&mut crate::outbound::Batch),
     ) -> bool {
+        self.enqueue_to(
+            |r| matches!(r, Recipient::Subscriber(held) if Arc::ptr_eq(held, sub)),
+            || Recipient::Subscriber(sub.clone()),
+            push,
+        )
+    }
+
+    /// Hold a forwarded message for a route that is the subject's only recipient.
+    fn enqueue_route(
+        &self,
+        sender: &Sender,
+        push: impl FnOnce(&mut crate::outbound::Batch),
+    ) -> bool {
+        self.enqueue_to(
+            |r| matches!(r, Recipient::Route(held) if held.same_channel(sender)),
+            || Recipient::Route(sender.clone()),
+            push,
+        )
+    }
+
+    fn enqueue_to(
+        &self,
+        is_current: impl FnOnce(&Recipient) -> bool,
+        recipient: impl FnOnce() -> Recipient,
+        push: impl FnOnce(&mut crate::outbound::Batch),
+    ) -> bool {
         let mut pending = self.pending.lock().unwrap();
-        if !pending
-            .recipient
-            .as_ref()
-            .is_some_and(|r| Arc::ptr_eq(r, sub))
-        {
-            if let Some(id) = pending.flush() {
+        if !pending.recipient.as_ref().is_some_and(is_current) {
+            if let Err(Some(id)) = pending.flush() {
                 self.remove(id);
             }
-            pending.recipient = Some(sub.clone());
+            pending.recipient = Some(recipient());
         }
         push(&mut pending.batch);
         if pending.batch.messages() < BATCH_MESSAGES && pending.batch.bytes() < BATCH_BYTES {
             return true;
         }
-        pending.flush().is_none()
+        match pending.flush() {
+            Ok(()) => true,
+            Err(id) => {
+                drop(pending);
+                if let Some(id) = id {
+                    self.remove(id);
+                }
+                false
+            }
+        }
     }
 
     fn flush_deliveries(&self) {
-        let id = self.pending.lock().unwrap().flush();
-        if let Some(id) = id {
+        let rejected = self.pending.lock().unwrap().flush();
+        if let Err(Some(id)) = rejected {
             self.remove(id);
         }
     }
@@ -883,7 +933,13 @@ impl NatsServerHandler for ClientHandler {
         }
         let reply = reply_to.map(|s| Bytes::copy_from_slice(s.as_bytes()));
         let mut delivered = 0u64;
-        let batch = plan.broadcast.len() == 1 && plan.queues.is_empty() && !forward;
+        // One local subscriber, or one route and nothing else, batches.
+        let route_batch = forward
+            && plan.broadcast.is_empty()
+            && plan.queues.is_empty()
+            && plan.routes.len() == 1;
+        let batch =
+            (plan.broadcast.len() == 1 && plan.queues.is_empty() && !forward) || route_batch;
         if !batch {
             // Direct admissions, including a no-responders reply to the
             // publisher itself, must not overtake this publisher's held deliveries.
@@ -977,20 +1033,34 @@ impl NatsServerHandler for ClientHandler {
                     (None, false) => Some(Bytes::from(format!("| {}", queues.join(" ")))),
                 };
                 let header_prefix = if payload.header_len.is_some() {
-                    route.header_with_headers.clone()
+                    &route.header_with_headers
                 } else {
-                    route.header.clone()
+                    &route.header
                 };
-                let sent = route
-                    .sender
-                    .try_send_with_pressure(ServerCommand::SendMessage {
-                        header_prefix,
-                        reply_to: reply_field,
-                        header_len: payload.header_len,
-                        payload_len: payload.body.len(),
-                        payload: payload.body.clone(),
-                    });
-                delivered += u64::from(sent.is_ok());
+                let sent = if route_batch {
+                    // Eight publishers forwarding to one route otherwise take
+                    // its queue lock once per message.
+                    self.enqueue_route(&route.sender, |frame| {
+                        frame.push_message(
+                            header_prefix,
+                            reply_field.as_deref(),
+                            payload.header_len,
+                            &payload.body,
+                        )
+                    })
+                } else {
+                    route
+                        .sender
+                        .try_send_with_pressure(ServerCommand::SendMessage {
+                            header_prefix: header_prefix.clone(),
+                            reply_to: reply_field,
+                            header_len: payload.header_len,
+                            payload_len: payload.body.len(),
+                            payload: payload.body.clone(),
+                        })
+                        .is_ok()
+                };
+                delivered += u64::from(sent);
             }
         }
         if delivered == 0
@@ -1162,8 +1232,9 @@ mod tests {
                         let end = rest.windows(2).position(|w| w == b"\r\n").unwrap();
                         let line = std::str::from_utf8(&rest[..end]).unwrap();
                         let parts: Vec<&str> = line.split(' ').collect();
-                        assert!(parts[0] == "MSG" || parts[0] == "HMSG", "{line}");
-                        headers.push(Bytes::from(format!("MSG {} {} ", parts[1], parts[2])));
+                        assert!(matches!(parts[0], "MSG" | "HMSG" | "RMSG"), "{line}");
+                        let verb = if parts[0] == "RMSG" { "RMSG" } else { "MSG" };
+                        headers.push(Bytes::from(format!("{verb} {} {} ", parts[1], parts[2])));
                         let payload: usize = parts.last().unwrap().parse().unwrap();
                         rest = &rest[end + 2 + payload + 2..];
                     }
@@ -1172,6 +1243,44 @@ mod tests {
                 Err(()) => return headers,
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_lone_route_recipient_batches_in_order_with_local_deliveries() {
+        let h = ClientHandler::new();
+        let (local, mut local_rx) = crate::outbound::test_channel(64);
+        let (route, mut route_rx) = crate::outbound::test_channel(64);
+        let (publisher, _publisher_rx) = crate::outbound::test_channel(64);
+        h.handle_sub(1, "here", None, "1", &local).await.unwrap();
+        h.route_subscribe(7, "there", None, 1, &route).unwrap();
+        let (h, publisher) = (&h, &publisher);
+        let raw = |subject: &'static str| async move {
+            h.handle_pub(
+                99,
+                subject,
+                None,
+                Bytes::from_static(b"x").into(),
+                publisher,
+            )
+            .await
+            .unwrap();
+        };
+        raw("there").await;
+        raw("there").await;
+        assert!(drain(&mut route_rx).is_empty()); // Held like a local recipient.
+        raw("here").await; // Switching recipients admits the route's frame first.
+        match route_rx.try_recv() {
+            Ok(ServerCommand::Frame { messages, .. }) => assert_eq!(messages, 2),
+            other => panic!("expected one frame, got {other:?}"),
+        }
+        h.flush();
+        assert_eq!(drain(&mut local_rx), [Bytes::from_static(b"MSG here 1 ")]);
+        raw("there").await;
+        h.flush();
+        assert_eq!(
+            drain(&mut route_rx),
+            [Bytes::from_static(b"RMSG $G there ")]
+        );
     }
 
     #[tokio::test]

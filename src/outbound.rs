@@ -309,6 +309,11 @@ impl Sender {
         self.0.close(reason);
     }
 
+    /// Whether both senders feed the same connection.
+    pub fn same_channel(&self, other: &Sender) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn is_pressured(&self) -> bool {
         self.0.pressured.load(Ordering::Acquire)
     }

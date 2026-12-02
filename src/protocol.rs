@@ -406,8 +406,23 @@ pub struct RoutedArgs<'a> {
 }
 
 pub fn parse_rmsg_args(args: &str, headers: bool) -> ServerResult<RoutedArgs<'_>> {
+    // Up to five tokens (account, subject, reply, two sizes) cover every
+    // routed message without queue names; split those without allocating.
+    let mut fixed = [""; 5];
+    let mut count = 0;
+    for token in args.split_ascii_whitespace() {
+        if count == fixed.len() {
+            let tokens: Vec<&str> = args.split_ascii_whitespace().collect();
+            return parse_rmsg_tokens(&tokens, headers);
+        }
+        fixed[count] = token;
+        count += 1;
+    }
+    parse_rmsg_tokens(&fixed[..count], headers)
+}
+
+fn parse_rmsg_tokens<'a>(tokens: &[&'a str], headers: bool) -> ServerResult<RoutedArgs<'a>> {
     let error = || ServerError::InvalidProtocol("Invalid RMSG arguments".into());
-    let tokens: Vec<&str> = args.split_ascii_whitespace().collect();
     let parse = |s: &str| s.parse::<usize>().map_err(|_| error());
     let sizes = if headers { 2 } else { 1 };
     if tokens.len() < 2 + sizes {

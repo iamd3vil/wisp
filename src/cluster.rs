@@ -43,6 +43,8 @@ fn reconnect_delay() -> Duration {
     RECONNECT_DELAY + Duration::from_millis(random % RECONNECT_JITTER_MS)
 }
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Route commands processed between cooperative yields.
+const YIELD_EVERY: usize = 1024;
 /// Discovered (gossiped) routes are retried this many times, then forgotten
 /// until a peer gossips them again.
 const IMPLICIT_ATTEMPTS: u32 = 3;
@@ -670,7 +672,18 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
             self.send(self.cluster.connect_frame())?;
         }
         self.send(self.cluster.info.clone())?;
+        let mut processed = 0;
         loop {
+            // As on client connections: hand held deliveries over and yield
+            // periodically. A writer this task wakes waits in its worker's
+            // LIFO slot, which other workers cannot steal, so a route that
+            // never runs dry would otherwise starve the writers it feeds.
+            processed += 1;
+            if processed == YIELD_EVERY {
+                processed = 0;
+                self.flush();
+                tokio::task::yield_now().await;
+            }
             let line = crate::transport::read_line(
                 &mut self.reader,
                 &mut self.buffer,
