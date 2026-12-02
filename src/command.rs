@@ -60,6 +60,14 @@ impl ServerCommand {
         }
     }
 
+    /// The wire bytes of a command that is already encoded, or the command.
+    pub fn into_encoded(self) -> Result<Bytes, Self> {
+        match self {
+            Self::Send(bytes) | Self::SendImmediate(bytes) | Self::Frame { bytes, .. } => Ok(bytes),
+            other => Err(other),
+        }
+    }
+
     /// Protocol messages this command carries.
     pub fn messages(&self) -> usize {
         match self {

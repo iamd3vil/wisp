@@ -35,13 +35,26 @@ pub(crate) async fn write_commands<W: AsyncWriteExt + Unpin>(
     let mut buf = Vec::with_capacity(threshold.min(1024 * 1024));
     let mut commands = Vec::new();
     while let Some((bytes, messages)) = rx.recv_batch(&mut commands, threshold).await {
+        // A batch that is one pre-encoded frame, the usual case under load,
+        // is written from its own buffer rather than copied into `buf`.
+        let single = match commands.pop() {
+            Some(command) if commands.is_empty() => {
+                command.into_encoded().map_err(|c| commands.push(c)).ok()
+            }
+            Some(command) => {
+                commands.push(command);
+                None
+            }
+            None => None,
+        };
         for command in commands.drain(..) {
             command.encode(&mut buf);
         }
+        let out: &[u8] = single.as_deref().unwrap_or(&buf);
         // A deadline covers the entire batch, including partial writes. On
         // timeout we close the connection; replaying a partial frame is unsafe.
         match tokio::time::timeout(rx.write_deadline(), async {
-            writer.write_all(&buf).await?;
+            writer.write_all(out).await?;
             writer.flush().await
         })
         .await

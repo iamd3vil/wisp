@@ -42,6 +42,10 @@ struct Queued {
     bytes: usize,
 }
 
+/// Allocation unit for producer frames: one full batch plus headroom for the
+/// message that crosses the 64 KiB flush threshold.
+const FRAME_CHUNK: usize = 72 * 1024;
+
 /// Deliveries a producer has accepted locally but not yet handed to a
 /// recipient, already encoded as one contiguous wire frame. One admission then
 /// moves the whole frame, so many publications share a single reservation,
@@ -68,6 +72,14 @@ impl Batch {
         header_len: Option<usize>,
         payload: &[u8],
     ) {
+        // Upper bound: H, prefix, reply and space, two sizes, CRLFs, payload.
+        let needed = header_prefix.len() + reply_to.map_or(0, |r| r.len() + 1) + 48 + payload.len();
+        if self.frame.capacity() - self.frame.len() < needed {
+            // Grow in whole chunks: frames split off a chunk keep sharing its
+            // remainder, where doubling from empty reallocated and copied the
+            // partial frame several times per batch.
+            self.frame.reserve(needed.max(FRAME_CHUNK));
+        }
         crate::command::encode_message(
             &mut self.frame,
             header_prefix,
