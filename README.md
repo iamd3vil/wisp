@@ -71,8 +71,8 @@ counted against the recipient's or the aggregate pending limits. The writer swap
 and assembles bounded batches. It flushes when the queue is empty
 or its batch limit is reached. It does not wait for an idle timer. Reader payloads
 share TCP input buffers. Pending output includes both queues and the current
-writer batch. At half of either pending limit, as in NATS, publishers may briefly pause before
-recipient admission:
+writer batch. At half of either pending limit, capped at 4 MiB or 32,768 messages,
+publishers may briefly pause before recipient admission:
 each wait ends when a selected recipient recovers, closes, or a 2 ms timer expires.
 A 10 ms allowance per 1024 publications is shared across all recipients and charged
 for actual elapsed waiting. Runtime scheduling can make a timeout overshoot.

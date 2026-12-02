@@ -40,10 +40,14 @@ it carries, and closes the recipient if it does not fit.
 
 Because a frame costs the recipient only its protocol bytes, a deep backlog no
 longer needs a queue entry per message. The default pending-message limit is
-therefore 524,288 per connection, and pressure starts at half of either limit as
-in NATS: for 64-byte payloads that gives about 262,000 messages of headroom above
-the pressure mark, sixteen times the earlier default, while the 64 MiB byte limit
-still bounds memory. Fan-out and
+therefore 524,288 per connection. Pressure starts at half of either limit, capped
+at 4 MiB or 32,768 messages, whichever is reached first. Under sustained overload
+the backlog settles at this mark, so the cap sets steady-state memory: with eight
+publishers outrunning one subscriber, the backlog holds about 3 MiB where half of
+the default limits held 22 MiB, at the same throughput. The limits above the mark
+are burst headroom for a consumer that pauses, about 490,000 64-byte messages by
+default, while the 64 MiB byte limit still bounds memory. NATS stalls producers
+at three quarters of its byte limit and has no message limit. Fan-out and
 queue-group deliveries still queue one entry (about 128 bytes) per message, so
 the message limit remains the memory bound for those paths.
 At exhaustion, admission closes the receiving connection that cannot reserve space;
@@ -185,8 +189,8 @@ before shutdown when delivery matters. There is no persistence or replay.
 
 ## Producer pressure waits
 
-At half of either per-connection output limit, publications may wait briefly before
-recipient admission. The allowance is reset before admitting work in a fresh window. A selected pressured recipient signals waiting
+At the pressure mark (half of either per-connection output limit, capped at 4 MiB
+or 32,768 messages), publications may wait briefly before recipient admission. The allowance is reset before admitting work in a fresh window. A selected pressured recipient signals waiting
 publishers when pending output falls below the high-water mark or the connection
 closes. Each wait has a maximum requested duration of 2 ms; actual elapsed waits
 consume a shared 10 ms allowance per publisher per 1024 publications. Early recovery

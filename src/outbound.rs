@@ -111,12 +111,20 @@ struct Inner {
     senders: AtomicUsize,
 }
 
+/// Ceilings for the pressure mark. Under sustained overload the backlog
+/// settles at the mark, so it sets steady-state memory; the caps above it are
+/// only burst headroom for a consumer that pauses. A few MiB keeps the writer
+/// supplied with full batches (no throughput change at 8M msgs/s down to about
+/// 1.5 MiB), where half of the default caps held 22 MiB per pressured recipient.
+const PRESSURE_BYTES: usize = 4 * 1024 * 1024;
+const PRESSURE_MESSAGES: usize = 32_768;
+
 impl State {
     fn pressured(&self, limits: Limits) -> bool {
-        // Half of either limit, as in NATS: the other half is burst headroom for
-        // a consumer that pauses while producers spend their stall allowance.
-        self.pending_bytes >= limits.max_bytes.div_ceil(2)
-            || self.pending_messages >= limits.max_messages.div_ceil(2)
+        // Half of either limit, capped so that a large limit buys headroom
+        // for stalls rather than a deeper standing backlog.
+        self.pending_bytes >= limits.max_bytes.div_ceil(2).min(PRESSURE_BYTES)
+            || self.pending_messages >= limits.max_messages.div_ceil(2).min(PRESSURE_MESSAGES)
     }
 }
 
@@ -516,6 +524,22 @@ mod tests {
 
     fn message(n: usize) -> ServerCommand {
         ServerCommand::Send(Bytes::from(vec![b'x'; n]))
+    }
+
+    #[test]
+    fn pressure_mark_is_capped_below_large_limits() {
+        let (tx, _rx) = test_channel(Limits::default().max_messages);
+        for _ in 1..PRESSURE_MESSAGES {
+            tx.try_send(message(1)).unwrap();
+        }
+        assert!(!tx.is_pressured());
+        assert!(tx.try_send_with_pressure(message(1)).unwrap());
+        let (tx, _rx) = test_channel(Limits::default().max_messages);
+        assert!(
+            !tx.try_send_with_pressure(message(PRESSURE_BYTES - 1))
+                .unwrap()
+        );
+        assert!(tx.try_send_with_pressure(message(1)).unwrap());
     }
 
     #[tokio::test]
