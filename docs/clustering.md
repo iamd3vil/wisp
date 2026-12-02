@@ -89,8 +89,9 @@ unpooled connection to it and, for its per-account (`$SYS`) route, logs
 `Not possible to have a dedicated route for account "$SYS"` once and stops
 trying. Wisp logs that refusal at debug level. Everything else follows NATS:
 the route CONNECT carries the cluster name and no `lang`, the first connection
-registered for a server ID wins and later ones are closed as duplicates, and
-gossip INFO uses the `ip` route URL. NATS-to-NATS routes in the same mesh keep
+registered for a NATS peer's server ID wins and later ones are closed as
+duplicates, and gossip INFO uses the `ip` route URL. Wisp's route INFO adds a
+`dialer_tiebreak` field, which nats-server ignores. NATS-to-NATS routes in the same mesh keep
 their pooling. `tests/cluster_integration.py` runs mixed meshes against a real
 `nats-server` when one is found on `PATH` or in `NATS_SERVER`.
 
@@ -100,13 +101,25 @@ gateways, and account import/export permissions on routes.
 
 ## Connection lifecycle
 
-Each configured route is redialled one second after it closes, indefinitely.
-Discovered routes are dialled up to three times and then forgotten until a peer
-gossips them again. When two servers dial each other, the first connection each
-side registers for that server ID survives and the later one is closed quietly as
-a duplicate, matching nats-server. A dialer whose connection was the duplicate
-waits until the surviving route is gone before dialling again. If the two sides
-happen to keep opposite connections, both close and both redial a second later.
+Each configured route is redialled one second (plus up to 100 ms of random
+jitter) after it closes, indefinitely, but not while a route to the same address
+is up. Discovered routes are dialled up to three times and then forgotten until
+a peer gossips them again.
+
+When two servers dial each other at once, each may register its own connection
+first. Between Wisp servers, which advertise `dialer_tiebreak`, both sides keep
+the connection dialed by the server with the smaller server ID, replacing a
+connection they registered first if necessary, so a mutual dial always ends with
+one route and no outage. The losing connection stops carrying interest at once,
+so nothing is forwarded on both, but it stays open for two seconds and still
+delivers what the peer sent on it: closing it immediately could reach a peer
+that has not yet registered the winner and drop its route in the meantime.
+
+With a nats-server peer the first connection each side registers survives and
+the later one is closed quietly as a duplicate, as nats-server does. If the two
+sides keep opposite connections, both close and both redial; the jitter, which
+nats-server also applies, makes a repeat collision unlikely. A dialer whose
+connection lost waits until the surviving route is gone before dialling again.
 
 A route that fails its heartbeat, exceeds its output limits, or misses its write
 deadline is closed like a slow client. Messages queued for it are discarded, and
@@ -124,8 +137,8 @@ not yet implemented.
 - `wisp_routes`: established routes to other servers.
 - `wisp_routed_messages_received_total`: messages received over routes.
 
-Route establishment, disconnection, and rejected duplicates are logged at INFO
-with the remote server ID.
+Route establishment and disconnection are logged at INFO with the remote server
+ID; duplicates and connections that lost a mutual dial are logged at debug.
 
 ## Validation
 

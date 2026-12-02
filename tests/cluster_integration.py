@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from compatibility_integration import Peer
@@ -257,6 +258,34 @@ class ClusterTests(unittest.TestCase):
             node.wait_routes(2)
         update = listener.read()
         self.assertEqual(sorted(json.loads(update[5:])['connect_urls']), expected)
+
+    def test_mutual_dial_keeps_one_route_without_dropping_it(self):
+        # Two servers that list each other and start together each dial the
+        # other; keeping each side's own connection used to drop both and
+        # repeat in lockstep. Several rounds, since the race is timing-bound.
+        for _ in range(5):
+            with tempfile.TemporaryDirectory() as folder:
+                a = Node(folder, 'a')
+                b = Node(folder, 'b', [a.route_port])
+                a.settings['cluster']['routes'] = [f'nats-route://127.0.0.1:{b.route_port}']
+                a.path.write_text(json.dumps(a.settings))
+                try:
+                    starters = [threading.Thread(target=n.start) for n in (a, b)]
+                    for t in starters: t.start()
+                    for t in starters: t.join()
+                    a.wait_routes(1, timeout=3); b.wait_routes(1, timeout=3)
+                    sub = Peer(b.port); sub.flush(); sub.send(b'SUB mutual 1\r\n'); sub.flush()
+                    pub = Peer(a.port); pub.flush(); self.settle(pub)
+                    pub.send(b'PUB mutual 1\r\nx\r\n'); pub.flush()
+                    self.assertEqual(self.expect(sub, 1), [([b'MSG', b'mutual', b'1', b'1'], b'x')])
+                    # Outlast a redial (1 s plus jitter) so a late duplicate shows.
+                    time.sleep(1.3)
+                    for node in (a, b):
+                        self.assertEqual(node.routes(), 1)
+                        self.assertNotIn('Route disconnected', node.logs())
+                    sub.close(); pub.close()
+                finally:
+                    a.close(); b.close()
 
     def test_routes_reconnect_and_resynchronise_interest(self):
         a, b = self.stack.enter_context(cluster(2))

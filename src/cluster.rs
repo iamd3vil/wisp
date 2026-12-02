@@ -16,7 +16,7 @@ use ahash::{AHashMap, AHashSet};
 use bytes::{Bytes, BytesMut};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -24,6 +24,24 @@ use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+/// How long the losing connection of a mutual dial stays open after the
+/// winner registers. Neither side closes it at once: the other side may not
+/// have registered the winner yet and would see its route drop. Until then
+/// the loser carries no interest, so nothing new is forwarded on it, but
+/// what the peer already sent on it is still delivered.
+const SUPERSEDED_GRACE: Duration = Duration::from_secs(2);
+/// Upper bound of the random delay added to every redial, as nats-server
+/// does, so two servers that lost a mutual dial do not collide again.
+const RECONNECT_JITTER_MS: u64 = 100;
+
+/// `RECONNECT_DELAY` plus up to `RECONNECT_JITTER_MS` of jitter.
+fn reconnect_delay() -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    RECONNECT_DELAY + Duration::from_millis(random % RECONNECT_JITTER_MS)
+}
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Discovered (gossiped) routes are retried this many times, then forgotten
 /// until a peer gossips them again.
@@ -94,9 +112,17 @@ pub struct RouteSettings {
 
 struct RouteEntry {
     connection: u64,
+    /// Pseudo client id under which this connection's remote interest is registered.
+    route_id: u64,
     sender: Sender,
     url: String,
     client_urls: Vec<String>,
+    /// This server dialed the connection.
+    solicited: bool,
+    /// The peer advertised `dialer_tiebreak`.
+    tiebreak: bool,
+    /// Set when a duplicate from the same peer replaced this connection.
+    superseded: Arc<AtomicBool>,
 }
 
 pub struct Cluster {
@@ -162,6 +188,7 @@ impl Cluster {
         info.auth_required = Some(auth.is_some());
         info.tls_required = None;
         info.tls_verify = None;
+        info.dialer_tiebreak = Some(true);
         let (membership, _) =
             tokio::sync::watch::channel(Arc::new(client_url.iter().cloned().collect::<Vec<_>>()));
         Ok(Arc::new(Self {
@@ -194,22 +221,49 @@ impl Cluster {
         self.routes.lock().unwrap().contains_key(server_id)
     }
 
-    /// The first connection registered for a server ID wins and later ones
-    /// are duplicates, as in nats-server's unpooled mode. Both sides of a
-    /// mutual dial therefore keep the same connection, and a dialer whose
-    /// connection lost waits for the survivor to close before dialing again.
-    fn register(&self, server_id: &str, entry: RouteEntry) -> Result<(), ()> {
+    /// Register a route, settling duplicates for the same server ID, and
+    /// return the connection it replaced, if any.
+    ///
+    /// When two servers dial each other at once, each may register its own
+    /// connection first. Keeping the first registered on both sides, as
+    /// nats-server's unpooled mode does, then rejects both connections, and
+    /// the two redial in step. Between peers that advertise `dialer_tiebreak`
+    /// both sides instead keep the connection dialed by the smaller server
+    /// ID, replacing a registered connection if needed, so a mutual dial
+    /// always leaves one route. With other peers the first registered
+    /// connection wins and reconnect jitter breaks repeated collisions. A
+    /// dialer whose connection lost waits for the survivor to close before
+    /// dialing again.
+    fn register(&self, server_id: &str, entry: RouteEntry) -> Result<Option<RouteEntry>, Rejected> {
         let mut routes = self.routes.lock().unwrap();
-        if routes.contains_key(server_id) {
-            return Err(());
-        }
+        let replaced = match routes.get(server_id) {
+            None => None,
+            Some(existing) if entry.tiebreak && existing.solicited != entry.solicited => {
+                if !self.dialed_by_smaller(server_id, entry.solicited) {
+                    return Err(Rejected::LostTiebreak);
+                }
+                routes.remove(server_id)
+            }
+            Some(_) => return Err(Rejected::Duplicate),
+        };
         routes.insert(server_id.to_owned(), entry);
-        self.resources
-            .metrics
-            .routes
-            .fetch_add(1, Ordering::Relaxed);
+        if replaced.is_none() {
+            self.resources
+                .metrics
+                .routes
+                .fetch_add(1, Ordering::Relaxed);
+        }
         self.publish_membership(&routes);
-        Ok(())
+        Ok(replaced)
+    }
+
+    /// Whether a connection to `server_id` was dialed by the smaller server ID.
+    fn dialed_by_smaller(&self, server_id: &str, solicited: bool) -> bool {
+        if solicited {
+            self.server_id.as_str() < server_id
+        } else {
+            server_id < self.server_id.as_str()
+        }
     }
 
     fn unregister(&self, server_id: &str, connection: u64) {
@@ -260,16 +314,19 @@ impl Cluster {
         if Some(&key) == normalize(&self.route_url).as_ref() {
             return false;
         }
-        if self
-            .routes
-            .lock()
-            .unwrap()
-            .values()
-            .any(|route| normalize(&route.url).as_ref() == Some(&key))
-        {
+        if self.has_route_to(&key) {
             return false;
         }
         self.dialing.lock().unwrap().insert(key)
+    }
+
+    /// Whether a registered route advertises the normalized address `key`.
+    fn has_route_to(&self, key: &str) -> bool {
+        self.routes
+            .lock()
+            .unwrap()
+            .values()
+            .any(|route| normalize(&route.url).as_deref() == Some(key))
     }
     fn release(&self, url: &str) {
         if let Some(key) = normalize(url) {
@@ -360,8 +417,23 @@ async fn dial<H: NatsServerHandler + Clone>(
     let Some((host, port)) = route_host_port(&url) else {
         return;
     };
+    let key = normalize(&url);
     let mut attempts = 0u32;
     loop {
+        // The peer may have dialed in while this loop waited to retry; a
+        // second connection would only be settled as a duplicate. A
+        // discovered route has served its purpose once the peer is reachable.
+        while key.as_deref().is_some_and(|key| cluster.has_route_to(key)) && !*shutdown.borrow() {
+            if implicit {
+                cluster.release(&url);
+                return;
+            }
+            tokio::time::sleep(reconnect_delay()).await;
+            attempts = 0;
+        }
+        if *shutdown.borrow() {
+            break;
+        }
         attempts += 1;
         let connected =
             tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await;
@@ -385,7 +457,7 @@ async fn dial<H: NatsServerHandler + Clone>(
                     Outcome::Duplicate(remote) => {
                         // The other direction won; redial only once it is gone.
                         while cluster.has_route(&remote) && !*shutdown.borrow() {
-                            tokio::time::sleep(RECONNECT_DELAY).await;
+                            tokio::time::sleep(reconnect_delay()).await;
                         }
                         attempts = 0;
                     }
@@ -399,9 +471,17 @@ async fn dial<H: NatsServerHandler + Clone>(
         if *shutdown.borrow() || (implicit && attempts >= IMPLICIT_ATTEMPTS) {
             break;
         }
-        tokio::time::sleep(RECONNECT_DELAY).await;
+        tokio::time::sleep(reconnect_delay()).await;
     }
     cluster.release(&url);
+}
+
+enum Rejected {
+    /// First registered wins (peers without `dialer_tiebreak`, or a second
+    /// connection in the same direction).
+    Duplicate,
+    /// The peer's connection won a mutual dial.
+    LostTiebreak,
 }
 
 enum Outcome {
@@ -409,7 +489,8 @@ enum Outcome {
     Established,
     /// Closed before registering.
     Failed,
-    /// Another connection to this server id was registered first.
+    /// Another connection to this server id was registered first, or
+    /// replaced this one after it registered.
     Duplicate(String),
     SelfRoute,
     Shutdown,
@@ -418,8 +499,6 @@ enum Outcome {
 struct Registered {
     server_id: String,
     connection: u64,
-    /// Pseudo client id under which remote interest is registered.
-    route_id: u64,
 }
 
 /// Drive one route connection until it closes.
@@ -451,6 +530,7 @@ async fn run_route<H: NatsServerHandler + Clone>(
         }
     });
     let heartbeat = Heartbeat::default();
+    let superseded = Arc::new(AtomicBool::new(false));
     let mut session = Session {
         cluster: cluster.clone(),
         accounts: accounts.clone(),
@@ -466,6 +546,8 @@ async fn run_route<H: NatsServerHandler + Clone>(
         authenticated: false,
         heartbeat: &heartbeat,
         shutdown: shutdown.clone(),
+        superseded: superseded.clone(),
+        route_id: crate::server::generate_client_id(),
     };
     let mut interrupted = false;
     let result = tokio::select! {
@@ -478,6 +560,9 @@ async fn run_route<H: NatsServerHandler + Clone>(
     };
     let outcome = match &result {
         Err(ServerError::InvalidProtocol(message)) if message == "Duplicate Route" => {
+            Outcome::Duplicate(session.remote_id.clone().unwrap_or_default())
+        }
+        _ if superseded.load(Ordering::Acquire) => {
             Outcome::Duplicate(session.remote_id.clone().unwrap_or_default())
         }
         Err(ServerError::InvalidProtocol(message)) if message == "Route to self" => {
@@ -530,6 +615,12 @@ struct Session<'a, H: NatsServerHandler + Clone> {
     authenticated: bool,
     heartbeat: &'a Heartbeat,
     shutdown: tokio::sync::watch::Receiver<bool>,
+    /// Set once the peer's connection won a mutual dial. A superseded
+    /// connection stays open for `SUPERSEDED_GRACE`, delivering what the peer
+    /// still sends on it, but accepts no interest, so nothing is forwarded on it.
+    superseded: Arc<AtomicBool>,
+    /// Pseudo client id for interest and publications from this connection.
+    route_id: u64,
 }
 
 impl<H: NatsServerHandler + Clone> Session<'_, H> {
@@ -541,17 +632,30 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
 
     fn close(&mut self) {
         self.flush();
+        if self.registered.is_none() && self.superseded.load(Ordering::Acquire) {
+            for handler in self.accounts.all() {
+                handler.disconnect(self.route_id);
+            }
+        }
         if let Some(registered) = self.registered.take() {
             self.cluster
                 .unregister(&registered.server_id, registered.connection);
             for handler in self.accounts.all() {
-                handler.disconnect(registered.route_id);
+                handler.disconnect(self.route_id);
             }
-            info!(
-                remote = registered.server_id,
-                connection = self.connection,
-                "Route disconnected"
-            );
+            if self.superseded.load(Ordering::Acquire) {
+                debug!(
+                    remote = registered.server_id,
+                    connection = self.connection,
+                    "Superseded route closed"
+                );
+            } else {
+                info!(
+                    remote = registered.server_id,
+                    connection = self.connection,
+                    "Route disconnected"
+                );
+            }
         }
     }
 
@@ -602,26 +706,44 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
             } else if command.eq_ignore_ascii_case(b"RS+") {
                 self.flush();
                 let (account, subject, queue, weight) = protocol::parse_rs_plus_args(args)?;
-                let Some(route_id) = self.registered.as_ref().map(|r| r.route_id) else {
+                if self.superseded.load(Ordering::Acquire) {
+                    continue;
+                }
+                if self.registered.is_none() {
                     return Err(ServerError::InvalidProtocol("Route not registered".into()));
-                };
+                }
                 if let Some(handler) = self.accounts.get(account) {
                     if weight == 0 {
-                        handler.route_unsubscribe(route_id, subject, queue);
+                        handler.route_unsubscribe(self.route_id, subject, queue);
                     } else {
-                        handler.route_subscribe(route_id, subject, queue, weight, &self.sender)?;
+                        handler.route_subscribe(
+                            self.route_id,
+                            subject,
+                            queue,
+                            weight,
+                            &self.sender,
+                        )?;
+                        // Superseded between the check and the subscription:
+                        // retiring this connection may already have removed
+                        // its interest, so remove what was just added.
+                        if self.superseded.load(Ordering::Acquire) {
+                            handler.disconnect(self.route_id);
+                        }
                     }
                 }
             } else if command.eq_ignore_ascii_case(b"RS-") {
                 self.flush();
                 let (account, subject, queue) = protocol::parse_rs_minus_args(args)?;
-                if let Some(route_id) = self.registered.as_ref().map(|r| r.route_id)
+                if self.registered.is_some()
                     && let Some(handler) = self.accounts.get(account)
                 {
-                    handler.route_unsubscribe(route_id, subject, queue);
+                    handler.route_unsubscribe(self.route_id, subject, queue);
                 }
             } else if command.eq_ignore_ascii_case(b"INFO") {
                 self.flush();
+                if self.superseded.load(Ordering::Acquire) {
+                    continue;
+                }
                 let info: ServerInfo = serde_json::from_str(args)
                     .map_err(|_| ServerError::InvalidProtocol("Invalid route INFO".into()))?;
                 if self.registered.is_some() {
@@ -701,18 +823,31 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
             .unwrap_or_default();
         let entry = RouteEntry {
             connection: self.connection,
+            route_id: self.route_id,
             sender: self.sender.clone(),
             url,
             client_urls: info.connect_urls.clone().unwrap_or_default(),
+            solicited: self.solicited.is_some(),
+            tiebreak: info.dialer_tiebreak == Some(true),
+            superseded: self.superseded.clone(),
         };
-        if self.cluster.register(&info.server_id, entry).is_err() {
-            return Err(ServerError::InvalidProtocol("Duplicate Route".into()));
-        }
-        let route_id = crate::server::generate_client_id();
+        let replaced = match self.cluster.register(&info.server_id, entry) {
+            Ok(replaced) => replaced,
+            Err(Rejected::LostTiebreak) => {
+                debug!(
+                    remote = info.server_id,
+                    connection = self.connection,
+                    "Mutual dial lost to the peer's connection"
+                );
+                self.superseded.store(true, Ordering::Release);
+                self.retire_later(self.sender.clone());
+                return Ok(());
+            }
+            Err(_) => return Err(ServerError::InvalidProtocol("Duplicate Route".into())),
+        };
         self.registered = Some(Registered {
             server_id: info.server_id.clone(),
             connection: self.connection,
-            route_id,
         });
         info!(
             remote = info.server_id,
@@ -721,12 +856,38 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
             connection = self.connection,
             "Route established"
         );
+        if let Some(old) = replaced {
+            self.retire(&info.server_id, old);
+        }
         for handler in self.accounts.all() {
             handler.send_interest(&self.sender);
         }
         self.cluster.gossip(&info.server_id, frame);
         self.discover(&info);
         Ok(())
+    }
+
+    /// Stop routing through a connection this one replaced. Its interest is
+    /// removed before this connection announces or accepts any, so no
+    /// publication is forwarded on both; it closes after `SUPERSEDED_GRACE`.
+    fn retire(&self, server_id: &str, old: RouteEntry) {
+        debug!(
+            remote = server_id,
+            connection = old.connection,
+            "Route replaced by the connection dialed by the smaller server ID"
+        );
+        old.superseded.store(true, Ordering::Release);
+        for handler in self.accounts.all() {
+            handler.disconnect(old.route_id);
+        }
+        self.retire_later(old.sender);
+    }
+
+    fn retire_later(&self, sender: Sender) {
+        tokio::spawn(async move {
+            tokio::time::sleep(SUPERSEDED_GRACE).await;
+            sender.close(CloseReason::Disconnected);
+        });
     }
 
     /// Dial a server we learned about through gossip unless already reachable.
@@ -764,9 +925,11 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
         if let Some(n) = parsed.header_len {
             protocol::validate_headers(&body[..n])?;
         }
-        let Some(route_id) = self.registered.as_ref().map(|r| r.route_id) else {
+        // A superseded connection still delivers what the peer sent on it.
+        if self.registered.is_none() && !self.superseded.load(Ordering::Acquire) {
             return Err(ServerError::InvalidProtocol("Route not registered".into()));
-        };
+        }
+        let route_id = self.route_id;
         self.cluster
             .resources
             .metrics

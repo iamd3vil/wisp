@@ -58,6 +58,7 @@ async fn main() -> ServerResult<()> {
         client_id: None,
         ip: None,
         client_ip: None,
+        dialer_tiebreak: None,
         nonce: None,
         cluster: runtime.config.cluster.as_ref().map(|c| c.name.clone()),
         domain: None,

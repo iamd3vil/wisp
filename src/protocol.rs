@@ -103,6 +103,11 @@ pub struct ServerInfo {
     pub cluster: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
+    /// Wisp extension in route INFO: this server settles a mutual dial by
+    /// keeping the connection dialed by the smaller server ID. nats-server
+    /// ignores the field and keeps whichever connection it registered first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialer_tiebreak: Option<bool>,
 }
 
 impl ServerInfo {
