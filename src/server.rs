@@ -558,9 +558,17 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
             let line = self.read_line().await?;
             let line = line.strip_suffix(b"\n").unwrap_or(&line);
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let (command, args) = protocol::parse_command_line_bytes(line)?;
-            let args = std::str::from_utf8(args)
-                .map_err(|_| ServerError::InvalidProtocol("Invalid UTF-8 arguments".into()))?;
+            // PUB dominates traffic: parse and validate its arguments once
+            // instead of also running the generic splitter over the line.
+            let fast_pub = Self::try_parse_pub_fast(line);
+            let (command, args) = if fast_pub.is_some() {
+                (&b"PUB"[..], "")
+            } else {
+                let (command, args) = protocol::parse_command_line_bytes(line)?;
+                let args = std::str::from_utf8(args)
+                    .map_err(|_| ServerError::InvalidProtocol("Invalid UTF-8 arguments".into()))?;
+                (command, args)
+            };
             if self.security.enabled()
                 && self.connect_options.is_none()
                 && !command.eq_ignore_ascii_case(b"CONNECT")
@@ -569,7 +577,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                     "Authorization Violation".into(),
                 ));
             }
-            let result = if let Some(parsed) = Self::try_parse_pub_fast(line) {
+            let result = if let Some(parsed) = fast_pub {
                 let (subject, reply, size) = parsed?;
                 self.publish(subject, reply, None, size).await
             } else {

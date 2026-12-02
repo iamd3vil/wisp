@@ -54,8 +54,27 @@ pub struct Batch {
 }
 
 impl Batch {
+    #[cfg(test)]
     pub fn push(&mut self, command: ServerCommand) {
         command.encode(&mut self.frame);
+        self.messages += 1;
+    }
+    /// Encode a message from borrowed parts, so batching never touches the
+    /// shared refcounts of a subscription header or an input chunk.
+    pub fn push_message(
+        &mut self,
+        header_prefix: &[u8],
+        reply_to: Option<&[u8]>,
+        header_len: Option<usize>,
+        payload: &[u8],
+    ) {
+        crate::command::encode_message(
+            &mut self.frame,
+            header_prefix,
+            reply_to,
+            header_len,
+            payload,
+        );
         self.messages += 1;
     }
     pub fn messages(&self) -> usize {

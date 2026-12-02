@@ -47,23 +47,14 @@ impl ServerCommand {
                 payload_len,
                 payload,
             } => {
-                if header_len.is_some() {
-                    buf.put_u8(b'H');
-                }
-                buf.put_slice(&header_prefix);
-                if let Some(ref reply) = reply_to {
-                    buf.put_slice(reply);
-                    buf.put_u8(b' ');
-                }
-                let mut size_buf = itoa::Buffer::new();
-                if let Some(n) = header_len {
-                    buf.put_slice(size_buf.format(n).as_bytes());
-                    buf.put_u8(b' ');
-                }
-                buf.put_slice(size_buf.format(payload_len).as_bytes());
-                buf.put_slice(b"\r\n");
-                buf.put_slice(&payload);
-                buf.put_slice(b"\r\n");
+                debug_assert_eq!(payload_len, payload.len());
+                encode_message(
+                    buf,
+                    &header_prefix,
+                    reply_to.as_deref(),
+                    header_len,
+                    &payload,
+                );
                 false
             }
         }
@@ -105,6 +96,35 @@ impl ServerCommand {
             }
         }
     }
+}
+
+/// Append one `MSG`/`HMSG` frame from borrowed parts. `header_prefix` is
+/// `MSG <subject> <sid> `; a present `header_len` makes it `HMSG`.
+#[inline]
+pub fn encode_message(
+    buf: &mut impl bytes::BufMut,
+    header_prefix: &[u8],
+    reply_to: Option<&[u8]>,
+    header_len: Option<usize>,
+    payload: &[u8],
+) {
+    if header_len.is_some() {
+        buf.put_u8(b'H');
+    }
+    buf.put_slice(header_prefix);
+    if let Some(reply) = reply_to {
+        buf.put_slice(reply);
+        buf.put_u8(b' ');
+    }
+    let mut size_buf = itoa::Buffer::new();
+    if let Some(n) = header_len {
+        buf.put_slice(size_buf.format(n).as_bytes());
+        buf.put_u8(b' ');
+    }
+    buf.put_slice(size_buf.format(payload.len()).as_bytes());
+    buf.put_slice(b"\r\n");
+    buf.put_slice(payload);
+    buf.put_slice(b"\r\n");
 }
 
 /// Header bytes and payload share the same input allocation.

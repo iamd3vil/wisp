@@ -322,6 +322,43 @@ fn route_sid(subject: &str, queue: Option<&str>) -> String {
     }
 }
 
+/// A dispatch plan taken out of the connection's last-subject slot. Every
+/// publisher to a subject shares one plan, so cloning its `Arc` per message
+/// would bounce the refcount's cache line between their cores; moving it out
+/// and back keeps the hot path free of shared writes. Dropping a lease taken
+/// from the slot returns the plan unless the slot moved on to another subject
+/// or generation; other leases drop normally, keeping the two-hit policy.
+struct PlanLease<'a> {
+    handler: &'a ClientHandler,
+    subject: &'a str,
+    generation: u64,
+    plan: Option<Arc<DispatchPlan>>,
+    from_slot: bool,
+}
+
+impl std::ops::Deref for PlanLease<'_> {
+    type Target = DispatchPlan;
+    fn deref(&self) -> &DispatchPlan {
+        self.plan.as_deref().expect("plan is present until drop")
+    }
+}
+
+impl Drop for PlanLease<'_> {
+    fn drop(&mut self) {
+        if !self.from_slot {
+            return;
+        }
+        let mut last = self.handler.last_dispatch.lock().unwrap();
+        if let Some(last) = last.as_mut()
+            && last.plan.is_none()
+            && last.generation == self.generation
+            && last.subject == self.subject
+        {
+            last.plan = self.plan.take();
+        }
+    }
+}
+
 #[derive(Debug)]
 struct LastDispatch {
     subject: String,
@@ -488,21 +525,28 @@ impl ClientHandler {
         }
     }
 
-    fn dispatches(&self, subject: &str) -> Arc<DispatchPlan> {
+    fn dispatches<'a>(&'a self, subject: &'a str) -> PlanLease<'a> {
+        let lease = |generation, plan, from_slot| PlanLease {
+            handler: self,
+            subject,
+            generation,
+            plan: Some(plan),
+            from_slot,
+        };
         let generation = self.generation.load(Ordering::Acquire);
         {
-            let last = self.last_dispatch.lock().unwrap();
-            if let Some(last) = last.as_ref()
+            let mut last = self.last_dispatch.lock().unwrap();
+            if let Some(last) = last.as_mut()
                 && last.generation == generation
                 && last.subject == subject
-                && let Some(plan) = &last.plan
+                && let Some(plan) = last.plan.take()
             {
-                return plan.clone();
+                return lease(generation, plan, true);
             }
         }
         if let Some(plan) = self.cache.get(subject, generation) {
             self.remember(subject, generation, &plan);
-            return plan;
+            return lease(generation, plan, false);
         }
         let routing = self.routing.read().unwrap();
         let generation = self.generation.load(Ordering::Acquire);
@@ -560,7 +604,7 @@ impl ClientHandler {
         let plan = Arc::new(plan);
         self.cache.insert(subject, generation, plan.clone());
         self.remember(subject, generation, &plan);
-        plan
+        lease(generation, plan, false)
     }
 
     fn remember(&self, subject: &str, generation: u64, plan: &Arc<DispatchPlan>) {
@@ -600,24 +644,34 @@ impl ClientHandler {
         let header_len = payload
             .header_len
             .filter(|_| sub.headers.load(Ordering::Relaxed));
-        let body = if header_len.is_none() {
-            payload.body.slice(payload.header_len.unwrap_or(0)..)
+        // A legacy recipient gets the payload without the header block.
+        let skip = if header_len.is_none() {
+            payload.header_len.unwrap_or(0)
         } else {
-            payload.body.clone()
-        };
-        let msg = ServerCommand::SendMessage {
-            header_prefix: dispatch.header.clone(),
-            reply_to: reply.clone(),
-            header_len,
-            payload_len: body.len(),
-            payload: body,
+            0
         };
         // Over-limit admission closes the entire subscriber connection. No
         // admission waits on queue space; bounded pressure waits happen beforehand.
         let sent = if batch {
-            self.enqueue(sub, msg)
+            self.enqueue(sub, |frame| {
+                frame.push_message(
+                    &dispatch.header,
+                    reply.as_deref(),
+                    header_len,
+                    &payload.body[skip..],
+                )
+            })
         } else {
-            sub.sender.try_send_with_pressure(msg).is_ok()
+            let body = payload.body.slice(skip..);
+            sub.sender
+                .try_send_with_pressure(ServerCommand::SendMessage {
+                    header_prefix: dispatch.header.clone(),
+                    reply_to: reply.clone(),
+                    header_len,
+                    payload_len: body.len(),
+                    payload: body,
+                })
+                .is_ok()
         };
         if last || !sent {
             self.remove(sub.id);
@@ -627,7 +681,11 @@ impl ClientHandler {
 
     /// Hold a delivery in this connection's batch; switching recipients or
     /// reaching the batch bound admits the held commands first.
-    fn enqueue(&self, sub: &Arc<Subscription>, msg: ServerCommand) -> bool {
+    fn enqueue(
+        &self,
+        sub: &Arc<Subscription>,
+        push: impl FnOnce(&mut crate::outbound::Batch),
+    ) -> bool {
         let mut pending = self.pending.lock().unwrap();
         if !pending
             .recipient
@@ -639,7 +697,7 @@ impl ClientHandler {
             }
             pending.recipient = Some(sub.clone());
         }
-        pending.batch.push(msg);
+        push(&mut pending.batch);
         if pending.batch.messages() < BATCH_MESSAGES && pending.batch.bytes() < BATCH_BYTES {
             return true;
         }
@@ -1290,6 +1348,37 @@ mod tests {
             matches!(&batch[0], ServerCommand::Frame { bytes, messages: 1 } if bytes.starts_with(b"MSG a 1 1\r\n"))
         );
         assert_eq!(h.resources.metrics.slow[1].load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn dispatch_plan_returns_to_its_slot_unless_a_nested_lookup_moved_it() {
+        let h = ClientHandler::new();
+        let (tx, _rx) = crate::outbound::test_channel(32);
+        h.handle_sub(1, "a", None, "1", &tx).await.unwrap();
+        h.handle_sub(1, "b", None, "2", &tx).await.unwrap();
+        let slot = |h: &ClientHandler| {
+            let last = h.last_dispatch.lock().unwrap();
+            let last = last.as_ref().unwrap();
+            (last.subject.clone(), last.plan.clone())
+        };
+        // Two hits fill the slot; the third lookup borrows the plan and the
+        // lease puts the same allocation back.
+        drop(h.dispatches("a"));
+        drop(h.dispatches("a"));
+        let (_, filled) = slot(&h);
+        let filled = filled.unwrap();
+        let lease = h.dispatches("a");
+        assert!(lease.from_slot);
+        assert!(slot(&h).1.is_none());
+        drop(lease);
+        assert!(Arc::ptr_eq(&slot(&h).1.unwrap(), &filled));
+        // A no-responders reply looks up another subject mid-publication.
+        let outer = h.dispatches("a");
+        drop(h.dispatches("b"));
+        drop(outer);
+        let (subject, plan) = slot(&h);
+        assert_eq!(subject, "b");
+        assert!(plan.is_none_or(|p| !Arc::ptr_eq(&p, &filled)));
     }
 
     #[tokio::test]
