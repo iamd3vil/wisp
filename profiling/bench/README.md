@@ -86,6 +86,21 @@ require an unused port 4222. Failed runs invalidate that run's throughput; retai
 and report them alongside successful samples. The [publish-path report](../compare/path-regression/REPORT.md)
 contains commit attribution, sampled CPU profiles and a paired optimization check.
 
+## Two-node cluster
+
+`run_cluster.py` starts two servers that list each other as routes, waits until
+both report the route, then publishes to node A while subscribers (and the RTT
+responder) connect to node B through the client's `-suburl` flag, so every
+message crosses one route. `TOPOLOGIES` lists node A-B pairs; mixed pairs such
+as `wisp-nats` and `nats-wisp` exercise interoperability as well as speed. The
+client waits 500 ms after subscribing whenever `-suburl` differs from `-url`,
+because interest crosses a route asynchronously. Ports 4222-4223, 6222-6223 and
+8222-8223 must be free; server CPU time is reported per node.
+
+```bash
+TOPOLOGIES=nats-nats,wisp-wisp,wisp-nats,nats-wisp BENCH_OUT=profiling/local/cluster python3 profiling/bench/run_cluster.py
+```
+
 ## Subscriber stall tolerance
 
 `stall_tolerance.py` starts one server on port 4333 (server CPUs `0-3,8-11`),

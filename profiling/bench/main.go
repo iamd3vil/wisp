@@ -26,11 +26,22 @@ func main() {
 	size := flag.Int("size", 64, "payload bytes")
 	topics := flag.Int("topics", 1, "distinct subjects matched by one wildcard subscription per subscriber")
 	mode := flag.String("mode", "throughput", "throughput or rtt")
+	suburl := flag.String("suburl", "", "server for subscribers and the RTT responder (default -url); another cluster node measures the route path")
 	flag.Parse()
+	if *suburl == "" {
+		suburl = url
+	}
+	// Subscription interest reaches other servers asynchronously; a flush
+	// on the subscriber's own connection does not order it.
+	settle := func() {
+		if *suburl != *url {
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
 	var errors atomic.Int64
 	closed := make(chan struct{}, 1)
-	connect := func() *nats.Conn {
-		nc, err := nats.Connect(*url, nats.NoReconnect(), nats.ClosedHandler(func(_ *nats.Conn) {
+	connectTo := func(server string) *nats.Conn {
+		nc, err := nats.Connect(server, nats.NoReconnect(), nats.ClosedHandler(func(_ *nats.Conn) {
 			select {
 			case closed <- struct{}{}:
 			default:
@@ -39,8 +50,10 @@ func main() {
 		check(err)
 		return nc
 	}
+	connect := func() *nats.Conn { return connectTo(*url) }
+	subConnect := func() *nats.Conn { return connectTo(*suburl) }
 	if *mode == "rtt" {
-		responder := connect()
+		responder := subConnect()
 		defer responder.Close()
 		_, err := responder.Subscribe("bench.echo", func(m *nats.Msg) { check(m.Respond(m.Data)) })
 		check(err)
@@ -51,6 +64,7 @@ func main() {
 		reply, err := requester.SubscribeSync("bench.reply")
 		check(err)
 		check(requester.FlushTimeout(5 * time.Second))
+		settle()
 		payload := make([]byte, *size)
 		samples := make([]float64, 0, *msgs)
 		for i := 0; i < *msgs+100; i++ {
@@ -84,7 +98,7 @@ func main() {
 	done := make(chan struct{}, *subs)
 	counts := make([]int64, *subs)
 	for i := 0; i < *subs; i++ {
-		nc := connect()
+		nc := subConnect()
 		defer nc.Close()
 		sub, err := nc.Subscribe(subject, func(m *nats.Msg) {
 			if len(m.Data) != *size {
@@ -100,6 +114,7 @@ func main() {
 		check(sub.SetPendingLimits(2_000_000, 512*1024*1024))
 		check(nc.FlushTimeout(5 * time.Second))
 	}
+	settle()
 	publishers := make([]*nats.Conn, *pubs)
 	for i := range publishers {
 		publishers[i] = connect()
