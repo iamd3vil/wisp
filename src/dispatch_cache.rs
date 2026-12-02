@@ -71,7 +71,7 @@ impl<T> DispatchCache<T> {
         // cache-sized working set hashes unevenly, despite free space elsewhere.
         if self
             .len
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |len| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |len| {
                 (len < self.capacity).then_some(len + 1)
             })
             .is_err()

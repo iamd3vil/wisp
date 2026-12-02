@@ -43,7 +43,7 @@ impl Budget {
     }
     pub fn reserve(&self, amount: usize) -> bool {
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
                 (amount <= self.max.saturating_sub(used)).then(|| used + amount)
             })
             .is_ok()
