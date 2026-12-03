@@ -121,6 +121,19 @@ sides keep opposite connections, both close and both redial; the jitter, which
 nats-server also applies, makes a repeat collision unlikely. A dialer whose
 connection lost waits until the surviving route is gone before dialling again.
 
+A route's reader does not pause for a pressured local subscriber the way a
+client publisher does: the route carries every subject from its peer, so one
+slow subscriber would hold up all traffic behind it. In a two-node test, one
+subscriber that stopped reading cut unrelated cross-node throughput from about
+6.8M to 0.57M msg/s when routes paused at the pressure mark. A route pauses (2 ms
+waits, 10 ms per 1024 messages, as for clients) only for a recipient within a
+quarter of either pending limit, a last chance before that recipient is
+disconnected as a slow consumer. nats-server never pauses route readers, so a
+subscriber that falls behind a fast route is disconnected sooner there. A
+subscriber fed by a route can therefore hold up to three quarters of its byte
+limit (48 MiB by default) before the route slows, where a client publisher
+pauses at the 4 MiB pressure mark.
+
 A route that fails its heartbeat, exceeds its output limits, or misses its write
 deadline is closed like a slow client. Messages queued for it are discarded, and
 the peer's interest is removed until it reconnects and resends its snapshot.

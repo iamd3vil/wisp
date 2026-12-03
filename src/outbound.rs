@@ -120,6 +120,7 @@ struct Inner {
     drained: Notify,
     relief: Notify,
     pressured: AtomicBool,
+    critical: AtomicBool,
     senders: AtomicUsize,
 }
 
@@ -138,6 +139,13 @@ impl State {
         self.pending_bytes >= limits.max_bytes.div_ceil(2).min(PRESSURE_BYTES)
             || self.pending_messages >= limits.max_messages.div_ceil(2).min(PRESSURE_MESSAGES)
     }
+
+    /// Within a quarter of either limit: the recipient is close to being
+    /// disconnected as a slow consumer. Routes pause only for this.
+    fn critical(&self, limits: Limits) -> bool {
+        self.pending_bytes >= limits.max_bytes - limits.max_bytes / 4
+            || self.pending_messages >= limits.max_messages - limits.max_messages / 4
+    }
 }
 
 impl Inner {
@@ -154,12 +162,25 @@ impl Inner {
         }
     }
 
+    /// Refreshes both marks from `state`; returns whether it is pressured.
+    fn update_marks(&self, state: &State) -> bool {
+        let pressured = state.pressured(self.limits);
+        self.set_pressure(pressured);
+        // Store only on transitions: producers and the writer share this line.
+        let critical = pressured && state.critical(self.limits);
+        if self.critical.load(Ordering::Relaxed) != critical {
+            self.critical.store(critical, Ordering::Release);
+        }
+        pressured
+    }
+
     // The queue must be detached while holding the admission lock, so no send
     // can race an overflow and re-open or exceed the closed connection's budget.
     fn mark_closed(&self, state: &mut State, reason: CloseReason) -> VecDeque<Queued> {
         self.budget.release(state.pending_bytes);
         state.closed = Some(reason);
         self.set_pressure(false);
+        self.critical.store(false, Ordering::Release);
         state.pending_bytes = 0;
         state.pending_messages = 0;
         std::mem::take(&mut state.queue)
@@ -303,8 +324,7 @@ impl Sender {
         enqueue(&mut state.queue);
         // Transfer the reservation to State until complete_batch or close.
         std::mem::forget(reservation.unwrap());
-        let pressured = state.pressured(self.0.limits);
-        self.0.set_pressure(pressured);
+        let pressured = self.0.update_marks(&state);
         drop(state);
         if wake {
             self.0.ready.notify_one();
@@ -328,6 +348,11 @@ impl Sender {
 
     pub fn is_pressured(&self) -> bool {
         self.0.pressured.load(Ordering::Acquire)
+    }
+
+    /// Whether the recipient is within a quarter of its pending limits.
+    pub fn is_critical(&self) -> bool {
+        self.0.critical.load(Ordering::Acquire)
     }
 
     /// The caller supplies the bounded timeout shared across all recipients.
@@ -438,9 +463,8 @@ impl Receiver {
             state.pending_bytes -= bytes;
             state.pending_messages -= messages;
             let drained = state.pending_messages == 0;
-            let now_pressured = state.pressured(self.inner.limits);
+            let now_pressured = self.inner.update_marks(&state);
             let relieved = pressured && !now_pressured;
-            self.inner.set_pressure(now_pressured);
             drop(state);
             if drained {
                 self.inner.drained.notify_waiters();
@@ -472,8 +496,7 @@ impl Receiver {
         self.inner.budget.release(queued.bytes);
         state.pending_bytes -= queued.bytes;
         state.pending_messages -= queued.command.messages();
-        let pressured = state.pressured(self.inner.limits);
-        self.inner.set_pressure(pressured);
+        let pressured = self.inner.update_marks(&state);
         if !pressured {
             self.inner.relief.notify_waiters();
         }
@@ -512,6 +535,7 @@ pub fn instrumented_channel(
         drained: Notify::new(),
         relief: Notify::new(),
         pressured: AtomicBool::new(false),
+        critical: AtomicBool::new(false),
         senders: AtomicUsize::new(1),
     });
     (
@@ -557,6 +581,25 @@ mod tests {
                 .unwrap()
         );
         assert!(tx.try_send_with_pressure(message(1)).unwrap());
+    }
+
+    #[test]
+    fn critical_mark_is_three_quarters_of_a_limit_and_clears_on_drain() {
+        let (tx, mut rx) = test_channel(8);
+        for _ in 0..5 {
+            tx.try_send(message(1)).unwrap();
+        }
+        assert!(tx.is_pressured() && !tx.is_critical());
+        tx.try_send(message(1)).unwrap();
+        assert!(tx.is_critical());
+        rx.try_recv().unwrap();
+        assert!(tx.is_pressured() && !tx.is_critical());
+        let (tx, _rx) = test_channel(Limits::default().max_messages);
+        let limit = Limits::default().max_bytes;
+        tx.try_send(message(limit - limit / 4 - 1)).unwrap();
+        assert!(!tx.is_critical());
+        tx.try_send(message(1)).unwrap();
+        assert!(tx.is_critical());
     }
 
     #[tokio::test]

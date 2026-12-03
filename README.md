@@ -76,6 +76,10 @@ publishers may briefly pause before recipient admission:
 each wait ends when a selected recipient recovers, closes, or a 2 ms timer expires.
 A 10 ms allowance per 1024 publications is shared across all recipients and charged
 for actual elapsed waiting. Runtime scheduling can make a timeout overshoot.
+Messages arriving over a cluster route pause only for a recipient within a quarter
+of either pending limit. A route carries every subject from its peer, so pausing
+it at the pressure mark would let one slow subscriber hold up all traffic behind
+it (nats-server never pauses routes).
 
 If admitting another frame would exceed either limit, or a batch write times out,
 Wisp disconnects that subscriber's entire connection and discards its pending

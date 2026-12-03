@@ -897,6 +897,12 @@ impl NatsServerHandler for ClientHandler {
         let plan = self.dispatches(subject);
         // A message from a route stops here; its queue list is authoritative.
         let forward = payload.routed.is_none() && !plan.routes.is_empty();
+        // A client publisher pauses for any pressured recipient. A route
+        // carries every subject from its peer, so a pause for one slow
+        // subscriber holds up all traffic behind it: routes pause only for a
+        // recipient within a quarter of its limits, a last chance before it
+        // is disconnected as a slow consumer (nats-server never pauses them).
+        let routed = payload.routed.is_some();
         if self.resources.metrics.pressured.load(Ordering::Acquire) != 0 {
             let recipient = plan
                 .broadcast
@@ -909,7 +915,13 @@ impl NatsServerHandler for ClientHandler {
                 })
                 .map(|d| &d.subscription.sender)
                 .chain(plan.routes.iter().filter(|_| forward).map(|r| &r.sender))
-                .find(|sender| sender.is_pressured());
+                .find(|sender| {
+                    if routed {
+                        sender.is_critical()
+                    } else {
+                        sender.is_pressured()
+                    }
+                });
             if let Some(recipient) = recipient {
                 let timeout = {
                     let mut budget = self.stall_budget.lock().unwrap();
@@ -1417,6 +1429,54 @@ mod tests {
         assert_eq!(drain(&mut receiver).len(), 1);
         h.flush();
         assert_eq!(drain(&mut receiver).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn routed_publications_pause_only_for_a_recipient_near_its_limit() {
+        let h = ClientHandler::new();
+        let (sender, _receiver) = crate::outbound::instrumented_channel(
+            1,
+            crate::outbound::Limits {
+                max_messages: 8,
+                ..Default::default()
+            },
+            h.resources.pending.clone(),
+            h.resources.metrics.clone(),
+        );
+        let (route, _route_rx) = crate::outbound::test_channel(32);
+        h.handle_sub(1, "a", None, "1", &sender).await.unwrap();
+        // Four of eight pending: pressured, but not near the limit.
+        for _ in 0..4 {
+            sender
+                .try_send(ServerCommand::Send(Bytes::from_static(b"x")))
+                .unwrap();
+        }
+        assert!(sender.is_pressured() && !sender.is_critical());
+        let stalled = |h: &ClientHandler| h.stall_budget.lock().unwrap().stalled;
+        let routed = Publication {
+            body: Bytes::from_static(b"r"),
+            routed: Some(Vec::new()),
+            ..Default::default()
+        };
+        h.handle_pub(7, "a", None, routed, &route).await.unwrap();
+        assert_eq!(stalled(&h), std::time::Duration::ZERO);
+        // A client publisher to the same recipient still pauses.
+        h.handle_pub(99, "a", None, Bytes::from_static(b"c").into(), &sender)
+            .await
+            .unwrap();
+        let client_pause = stalled(&h);
+        assert!(client_pause > std::time::Duration::ZERO);
+        // Both deliveries admitted make six of eight, within a quarter of the
+        // limit: now a routed publication pauses as well.
+        h.flush();
+        assert!(sender.is_critical());
+        let routed = Publication {
+            body: Bytes::from_static(b"r"),
+            routed: Some(Vec::new()),
+            ..Default::default()
+        };
+        h.handle_pub(7, "a", None, routed, &route).await.unwrap();
+        assert!(stalled(&h) > client_pause);
     }
 
     #[tokio::test]
