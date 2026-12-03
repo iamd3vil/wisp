@@ -154,6 +154,80 @@ class TlsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['errors'], 0)
 
+    def _issue_client_cert(self, name, subj, san=None):
+        def run(*args):
+            subprocess.run(['openssl', *args], cwd=self.root, check=True, capture_output=True)
+        run('req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
+            '-keyout', f'{name}.key', '-out', f'{name}.csr', '-subj', subj)
+        ext = 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
+        if san:
+            ext += f'subjectAltName={san}\n'
+        (self.root / f'{name}.ext').write_text(ext)
+        run('x509', '-req', '-in', f'{name}.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key',
+            '-CAcreateserial', '-out', f'{name}.pem', '-days', '1', '-extfile', f'{name}.ext')
+
+    def test_tls_verify_and_map_email_dns_subject_dn_and_2fa(self):
+        self._issue_client_cert('c_email', '/O=Acme/CN=alice', 'email:alice@example.com,DNS:worker.example.com')
+        self._issue_client_cert('c_dns', '/O=Acme/CN=bob', 'DNS:worker.example.com')
+        self._issue_client_cert('c_dn', '/C=US/O=Acme/OU=Ops/CN=db-reader')
+        self._issue_client_cert('c_reordered', '/O=Beta/CN=reordered')
+        self._issue_client_cert('c_twofa', '/CN=twofa', 'email:twofa@example.com')
+        self._issue_client_cert('c_unmapped', '/CN=stranger', 'DNS:stranger.example.com')
+
+        sec = {'users': [
+            {'user': 'alice@example.com', 'account': 'email-acc',
+             'publish': {'allow': ['email.>']}, 'subscribe': {'allow': ['email.>']}},
+            {'user': 'worker.example.com', 'account': 'dns-acc'},
+            {'user': 'CN=db-reader, OU=Ops, O=Acme, C=US', 'account': 'dn-acc',
+             'publish': {'allow': []}, 'subscribe': {'allow': ['db.>']}},
+            {'user': 'O=Beta, CN=reordered', 'account': 'dn-acc'},
+            {'user': 'twofa@example.com', 'password': 'extra-password', 'account': 'twofa-acc'},
+        ]}
+        port, _ = self.stack.enter_context(secured(
+            sec,
+            **self.env,
+            WISP_TLS_CLIENT_CA=self.root/'ca.pem',
+            WISP_TLS_VERIFY_AND_MAP='true',
+        ))
+
+        # Email SAN wins over DNS SAN and assigns account + permissions without password.
+        alice = self.peer(port, tls_context=self.context('c_email'))
+        self.assertTrue(alice.info['tls_verify'])
+        self.assertEqual(alice.flush(), [])
+        alice.send(b'SUB email.ok 1\r\n'); self.assertEqual(alice.flush(), [])
+        alice.send(b'SUB other 2\r\n'); self.assertIn(b'Permissions Violation', alice.flush()[0])
+
+        # DNS SAN maps to dns-acc, isolated from email-acc.
+        bob = self.peer(port, tls_context=self.context('c_dns'))
+        self.assertEqual(bob.flush(), [])
+        bob.send(b'SUB email.ok 1\r\n'); bob.flush()
+        alice.send(b'PUB email.ok 2\r\nhi\r\n')
+        self.assertEqual([f[1] for f in alice.flush()], [b'hi'])
+        self.assertEqual(bob.flush(), [])
+
+        # Subject DN (exact order + reordered RDNs) maps to dn-acc and shares traffic.
+        reader = self.peer(port, tls_context=self.context('c_dn'))
+        writer = self.peer(port, tls_context=self.context('c_reordered'))
+        self.assertEqual(reader.flush(), [])
+        self.assertEqual(writer.flush(), [])
+        reader.send(b'SUB db.rows 1\r\n'); self.assertEqual(reader.flush(), [])
+        reader.send(b'PUB db.rows 1\r\nx\r\n'); self.assertIn(b'Permissions Violation', reader.flush()[0])
+        writer.send(b'PUB db.rows 3\r\nrow\r\n'); writer.flush()
+        self.assertEqual([f[1] for f in reader.flush()], [b'row'])
+
+        # Cert-mapped user with password requires both cert and matching password.
+        no_pw = self.peer(port, tls_context=self.context('c_twofa'))
+        self.assertIn(b'Authorization Violation', no_pw.read())
+        self.assertEqual(no_pw.read(), b'')
+        with_pw = self.peer(port, tls_context=self.context('c_twofa'), **{'pass': 'extra-password'})
+        self.assertEqual(with_pw.flush(), [])
+
+        # Trusted CA cert that matches no configured user is rejected even with valid CONNECT user/pass.
+        unmapped = self.peer(port, tls_context=self.context('c_unmapped'),
+                             user='twofa@example.com', **{'pass': 'extra-password'})
+        self.assertIn(b'Authorization Violation', unmapped.read())
+        self.assertEqual(unmapped.read(), b'')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

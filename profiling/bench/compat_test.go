@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 	"os"
 	"strings"
@@ -135,5 +137,97 @@ func TestWispClusterRequestReply(t *testing.T) {
 	discovered := requester.DiscoveredServers()
 	if len(discovered) != 1 || !strings.HasSuffix(discovered[0], strings.TrimPrefix(b, "nats://")) {
 		t.Fatalf("expected %s among discovered servers, got %v", b, discovered)
+	}
+}
+
+// The Python fixture starts Wisp with an NKey responder (queue-scoped sub +
+// allow_responses) and a no_auth_user requester.
+func TestWispNkeyAndAuthParity(t *testing.T) {
+	url := os.Getenv("WISP_TEST_URL")
+	pubKey := os.Getenv("WISP_TEST_NKEY")
+	seedHex := os.Getenv("WISP_TEST_ED25519_SEED")
+	if url == "" || pubKey == "" || seedHex == "" {
+		t.Skip("run through tests/nats_client_integration.py")
+	}
+	seed, err := hex.DecodeString(seedHex)
+	if err != nil || len(seed) != ed25519.SeedSize {
+		t.Fatalf("invalid seed: %v", err)
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	wrongPriv := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+
+	// Wrong signature fails with typed authorization error.
+	bad, err := nats.Connect(url,
+		nats.Nkey(pubKey, func(nonce []byte) ([]byte, error) {
+			return ed25519.Sign(wrongPriv, nonce), nil
+		}),
+		nats.NoReconnect(), nats.Timeout(time.Second))
+	if bad != nil {
+		bad.Close()
+	}
+	if !errors.Is(err, nats.ErrAuthorization) {
+		t.Fatalf("expected typed auth error for wrong NKey sig, got %v", err)
+	}
+
+	// Valid NKey connects and enforces queue permissions + allow_responses.
+	svcErrs := make(chan error, 8)
+	svc, err := nats.Connect(url,
+		nats.Nkey(pubKey, func(nonce []byte) ([]byte, error) {
+			return ed25519.Sign(priv, nonce), nil
+		}),
+		nats.NoReconnect(), nats.Timeout(time.Second),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) { svcErrs <- err }))
+	if err != nil {
+		t.Fatalf("NKey connect failed: %v", err)
+	}
+	defer svc.Close()
+
+	// Disallowed plain sub and wrong queue produce permission errors.
+	for _, attempt := range []func() error{
+		func() error { _, err := svc.SubscribeSync("svc.req"); return err },
+		func() error { _, err := svc.QueueSubscribeSync("svc.req", "other"); return err },
+	} {
+		if err := attempt(); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.FlushTimeout(time.Second); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-svcErrs:
+			if !errors.Is(err, nats.ErrPermissionViolation) {
+				t.Fatalf("expected permission violation, got %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("missing permission violation")
+		}
+	}
+
+	// Allowed queue subscription receives request and replies via allow_responses.
+	if _, err := svc.QueueSubscribe("svc.req", "workers", func(m *nats.Msg) {
+		_ = m.Respond(append([]byte("ok:"), m.Data...))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.FlushTimeout(time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unauthenticated client uses no_auth_user and observes AuthRequired() == false.
+	anon, err := nats.Connect(url, nats.NoReconnect(), nats.Timeout(time.Second))
+	if err != nil {
+		t.Fatalf("no_auth_user connect failed: %v", err)
+	}
+	defer anon.Close()
+	if anon.AuthRequired() {
+		t.Fatal("expected AuthRequired() to be false with no_auth_user")
+	}
+
+	reply, err := anon.Request("svc.req", []byte("ping"), time.Second)
+	if err != nil {
+		t.Fatalf("request through allow_responses failed: %v", err)
+	}
+	if string(reply.Data) != "ok:ping" {
+		t.Fatalf("unexpected reply %q", reply.Data)
 	}
 }
