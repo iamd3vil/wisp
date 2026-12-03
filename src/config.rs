@@ -59,6 +59,7 @@ pub struct Config {
     #[serde(deserialize_with = "deserialize_path_list")]
     pub tls_crl: Vec<PathBuf>,
     pub tls_handshake_first: bool,
+    pub tls_verify_and_map: bool,
     pub tls_timeout_ms: u64,
     pub auth_timeout_ms: u64,
     pub ping_interval_ms: u64,
@@ -236,6 +237,7 @@ impl Default for Config {
             tls_client_ca: None,
             tls_crl: Vec::new(),
             tls_handshake_first: false,
+            tls_verify_and_map: false,
             tls_timeout_ms: 1000,
             auth_timeout_ms: 1000,
             ping_interval_ms: 120_000,
@@ -362,6 +364,7 @@ impl Config {
             Err(_) => return Err(invalid("WISP_TLS_CRL must contain valid text")),
         }
         boolean!(c.tls_handshake_first, "WISP_TLS_HANDSHAKE_FIRST");
+        boolean!(c.tls_verify_and_map, "WISP_TLS_VERIFY_AND_MAP");
         number!(c.port, "WISP_PORT");
         number!(c.tls_timeout_ms, "WISP_TLS_TIMEOUT_MS");
         number!(c.auth_timeout_ms, "WISP_AUTH_TIMEOUT_MS");
@@ -511,6 +514,9 @@ impl Config {
                 "Limits and durations must be positive and within range",
             ));
         }
+        if self.tls_verify_and_map && self.tls_client_ca.is_none() {
+            return Err(invalid("tls_verify_and_map requires tls_client_ca"));
+        }
         if let Some(cluster) = &self.cluster {
             cluster.validate()?;
         }
@@ -575,10 +581,19 @@ impl Runtime {
         let (security, security_hash) = if let Some(path) = &config.security_config {
             let bytes = std::fs::read(path)?;
             (
-                Security::from_bytes(&bytes, Format::of(path))?,
+                Security::from_bytes_with_options(
+                    &bytes,
+                    Format::of(path),
+                    config.tls_verify_and_map,
+                )?,
                 Some(Sha256::digest(&bytes).into()),
             )
         } else {
+            if config.tls_verify_and_map {
+                return Err(invalid(
+                    "tls_verify_and_map requires security_config with users",
+                ));
+            }
             (Security::default(), None)
         };
         let tls = TlsSettings::load(
@@ -623,6 +638,11 @@ mod tests {
         assert!(c.validate().is_err());
         let c = Config {
             host: "not an ip".into(),
+            ..Config::default()
+        };
+        assert!(c.validate().is_err());
+        let c = Config {
+            tls_verify_and_map: true,
             ..Config::default()
         };
         assert!(c.validate().is_err());
@@ -700,6 +720,7 @@ mod tests {
         "security_config": "security.toml",
         "tls_crl": ["a.crl", "b.crl"],
         "tls_handshake_first": true,
+        "tls_verify_and_map": true,
         "ping_max": 3,
         "max_pending_bytes": 33554432,
         "shutdown_grace_ms": 2500,
@@ -728,6 +749,7 @@ monitor_addr = "127.0.0.1:8222"
 security_config = "security.toml"
 tls_crl = ["a.crl", "b.crl"]
 tls_handshake_first = true
+tls_verify_and_map = true
 ping_max = 3
 max_pending_bytes = 33554432
 shutdown_grace_ms = 2500
@@ -761,6 +783,7 @@ tls_crl::
   - "a.crl"
   - "b.crl"
 tls_handshake_first: true
+tls_verify_and_map: true
 ping_max: 3
 max_pending_bytes: 33554432
 shutdown_grace_ms: 2500

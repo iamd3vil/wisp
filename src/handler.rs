@@ -6,7 +6,7 @@ use crate::monitor_state::{ConnStats, SubSnapshot, SublistStats};
 use crate::outbound::Sender;
 use crate::protocol::{self, ConnectOptions};
 use crate::resources::Resources;
-use crate::security::Permission;
+use crate::security::{ResponseTracker, SubscribePermission};
 use ahash::AHashMap;
 use bytes::Bytes;
 use std::future::Future;
@@ -23,7 +23,8 @@ pub trait NatsServerHandler: Send + Sync + 'static {
     fn isolated(&self, account: &str) -> Self
     where
         Self: Sized;
-    fn set_subscribe_permission(&self, client_id: u64, permission: Arc<Permission>);
+    fn set_subscribe_permission(&self, client_id: u64, permission: Arc<SubscribePermission>);
+    fn set_response_tracker(&self, client_id: u64, tracker: Arc<ResponseTracker>);
     /// Remote interest learned from a route (`RS+`). Deliveries to it are
     /// encoded as routed messages on `sender`.
     fn route_subscribe(
@@ -110,7 +111,8 @@ struct Subscription {
     sender: Sender,
     echo: Arc<AtomicBool>,
     headers: Arc<AtomicBool>,
-    permission: Option<Arc<Permission>>,
+    permission: Option<Arc<SubscribePermission>>,
+    response_tracker: Option<Arc<ResponseTracker>>,
     /// Interest learned from a route rather than a local client.
     route: bool,
     /// Queue members behind a route subscription, as advertised by `RS+`.
@@ -184,7 +186,8 @@ struct RoutingTable {
     by_client: AHashMap<u64, AHashMap<String, u64>>,
     echo: AHashMap<u64, Arc<AtomicBool>>,
     headers: AHashMap<u64, Arc<AtomicBool>>,
-    permissions: AHashMap<u64, Arc<Permission>>,
+    permissions: AHashMap<u64, Arc<SubscribePermission>>,
+    response_trackers: AHashMap<u64, Arc<ResponseTracker>>,
     resources: Arc<Resources>,
     account: Arc<str>,
     cluster: Option<Arc<Cluster>>,
@@ -214,6 +217,7 @@ impl RoutingTable {
             echo: AHashMap::new(),
             headers: AHashMap::new(),
             permissions: AHashMap::new(),
+            response_trackers: AHashMap::new(),
         }
     }
 
@@ -302,6 +306,11 @@ impl RoutingTable {
             echo,
             headers,
             permission: self.permissions.get(&client_id).cloned(),
+            response_tracker: if route {
+                None
+            } else {
+                self.response_trackers.get(&client_id).cloned()
+            },
             route,
             weight: AtomicU32::new(1),
             active: AtomicBool::new(true),
@@ -725,7 +734,10 @@ impl ClientHandler {
             // submap permits a zero-token trailing wildcard. NATS requires at
             // least one token after the prefix before a terminal `>` can match.
             if !subject_matches(&sub.subject, subject)
-                || sub.permission.as_ref().is_some_and(|p| !p.permits(subject))
+                || sub
+                    .permission
+                    .as_ref()
+                    .is_some_and(|p| !p.permits(subject, sub.queue.as_deref()))
             {
                 continue;
             }
@@ -839,6 +851,13 @@ impl ClientHandler {
                 })
                 .is_ok()
         };
+        if sent
+            && let Some(reply_bytes) = reply
+            && let Some(tracker) = &sub.response_tracker
+            && let Ok(reply_str) = std::str::from_utf8(reply_bytes)
+        {
+            tracker.record(reply_str);
+        }
         if last || !sent {
             self.remove(sub.id);
         }
@@ -1019,12 +1038,19 @@ impl NatsServerHandler for ClientHandler {
             }
         }
     }
-    fn set_subscribe_permission(&self, client_id: u64, permission: Arc<Permission>) {
+    fn set_subscribe_permission(&self, client_id: u64, permission: Arc<SubscribePermission>) {
         self.routing
             .write()
             .unwrap()
             .permissions
             .insert(client_id, permission);
+    }
+    fn set_response_tracker(&self, client_id: u64, tracker: Arc<ResponseTracker>) {
+        self.routing
+            .write()
+            .unwrap()
+            .response_trackers
+            .insert(client_id, tracker);
     }
     async fn handle_connect(
         &self,
@@ -1414,6 +1440,7 @@ impl NatsServerHandler for ClientHandler {
         routing.echo.remove(&client_id);
         routing.headers.remove(&client_id);
         routing.permissions.remove(&client_id);
+        routing.response_trackers.remove(&client_id);
     }
 }
 

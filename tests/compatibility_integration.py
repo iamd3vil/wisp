@@ -8,7 +8,7 @@ from slow_consumer_integration import server
 
 
 class Peer:
-    def __init__(self, port, tls_context=None, server_hostname="localhost", tls_first=False, **options):
+    def __init__(self, port, tls_context=None, server_hostname="localhost", tls_first=False, sign_nonce=None, **options):
         self.socket = socket.create_connection(('127.0.0.1', port), timeout=3)
         self.stream = None
         try:
@@ -24,6 +24,8 @@ class Peer:
                     self.stream = None
                     self.socket = tls_context.wrap_socket(self.socket, server_hostname=server_hostname)
                     self.stream = self.socket.makefile('rb')
+            if sign_nonce is not None:
+                options = dict(options, sig=sign_nonce(self.info['nonce']))
             self.send(b'CONNECT ' + json.dumps(dict(verbose=False, **options)).encode() + b'\r\n')
         except Exception:
             if self.stream is not None:

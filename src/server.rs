@@ -11,7 +11,7 @@ use crate::monitor_state::{
 use crate::outbound::{self, CloseReason, Receiver, Sender};
 use crate::protocol::{self, ConnectOptions, ServerInfo}; // Add ServerCommand
 use crate::resources::{Lease, Resources};
-use crate::security::{Identity, Security};
+use crate::security::{Identity, ResponseTracker, Security};
 use crate::transport::{Reader, Writer};
 use bytes::{Bytes, BytesMut};
 use std::collections::HashMap;
@@ -167,7 +167,8 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             || replacement.tls.as_ref().and_then(|t| t.client_ca_hash)
                 != self.runtime.tls.as_ref().and_then(|t| t.client_ca_hash)
             || replacement.tls.as_ref().and_then(|t| t.client_crl_hash)
-                != self.runtime.tls.as_ref().and_then(|t| t.client_crl_hash);
+                != self.runtime.tls.as_ref().and_then(|t| t.client_crl_hash)
+            || replacement.config.tls_verify_and_map != self.runtime.config.tls_verify_and_map;
         let accounts = replacement
             .security
             .accounts()
@@ -182,7 +183,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             })
             .collect();
         let mut info = (*self.server_info).clone();
-        info.auth_required = Some(replacement.security.enabled());
+        info.auth_required = Some(replacement.security.advertises_auth_required());
         info.tls_required = replacement.tls.as_ref().map(|_| true);
         info.tls_verify = replacement.tls.as_ref().map(|t| t.verify);
         if let Some(cluster) = &self.cluster {
@@ -300,14 +301,31 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             resources.metrics.elapsed_nanos(),
                         );
                         handler_clone.attach_stats(registration.stats());
+                        let nonce = if security.nonce_required() {
+                            let Some(nonce) = crate::nkey::generate_nonce() else {
+                                error!(client_id, "Failed to generate connection nonce");
+                                return;
+                            };
+                            Some(nonce)
+                        } else {
+                            None
+                        };
+                        let initial_info = if let Some(ref nonce) = nonce {
+                            let mut info = (*server_info_clone).clone();
+                            info.nonce = Some(nonce.clone());
+                            Arc::new(info)
+                        } else {
+                            server_info_clone.clone()
+                        };
 
                         let encrypted = tls.is_some();
                         let send_initial_info = tls.as_ref().is_none_or(|t| t.handshake_first);
-                        let (read_stream, write_stream) = if let Some(tls) = tls {
+                        let extract_cert = security.verify_and_map();
+                        let (read_stream, write_stream, peer_cert) = if let Some(tls) = tls {
                             let handshake = async {
                                 let mut stream = stream;
                                 if !tls.handshake_first {
-                                    let info = server_info_clone.to_wire_string()?;
+                                    let info = initial_info.to_wire_string()?;
                                     stream.write_all(info.as_bytes()).await?;
                                     resources
                                         .metrics
@@ -315,25 +333,34 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                                         .fetch_add(info.len() as u64, Ordering::Relaxed);
                                 }
                                 let stream = tls.acceptor.accept(stream).await?;
-                                let tls_version =
-                                    stream.get_ref().1.protocol_version().map(|v| match v {
-                                        tokio_rustls::rustls::ProtocolVersion::TLSv1_2 => {
-                                            "1.2".to_owned()
-                                        }
-                                        tokio_rustls::rustls::ProtocolVersion::TLSv1_3 => {
-                                            "1.3".to_owned()
-                                        }
-                                        other => format!("{other:?}"),
-                                    });
-                                let tls_cipher = stream
-                                    .get_ref()
-                                    .1
+                                let connection = stream.get_ref().1;
+                                let tls_version = connection.protocol_version().map(|v| match v {
+                                    tokio_rustls::rustls::ProtocolVersion::TLSv1_2 => {
+                                        "1.2".to_owned()
+                                    }
+                                    tokio_rustls::rustls::ProtocolVersion::TLSv1_3 => {
+                                        "1.3".to_owned()
+                                    }
+                                    other => format!("{other:?}"),
+                                });
+                                let tls_cipher = connection
                                     .negotiated_cipher_suite()
                                     .map(|s| format!("{:?}", s.suite()));
+                                let peer_cert = if extract_cert {
+                                    connection
+                                        .peer_certificates()
+                                        .and_then(|certs| certs.first())
+                                        .and_then(|c| {
+                                            crate::x509::ClientCertIdentity::from_der(c.as_ref())
+                                        })
+                                } else {
+                                    None
+                                };
                                 Ok::<_, ServerError>((
                                     tokio::io::split(stream),
                                     tls_version,
                                     tls_cipher,
+                                    peer_cert,
                                 ))
                             };
                             let handshake_result = tokio::select! {
@@ -349,9 +376,9 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                                 result = tokio::time::timeout(tls.timeout, handshake) => result,
                             };
                             match handshake_result {
-                                Ok(Ok(((r, w), tls_version, tls_cipher))) => {
+                                Ok(Ok(((r, w), tls_version, tls_cipher, peer_cert))) => {
                                     registration.set_tls(tls_version, tls_cipher);
-                                    (Reader::Tls(Box::new(r)), Writer::Tls(Box::new(w)))
+                                    (Reader::Tls(Box::new(r)), Writer::Tls(Box::new(w)), peer_cert)
                                 }
                                 _ => {
                                     debug!(client_id, "TLS handshake failed or timed out");
@@ -365,7 +392,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             }
                         } else {
                             let (r, w) = stream.into_split();
-                            (Reader::Plain(r), Writer::Plain(w))
+                            (Reader::Plain(r), Writer::Plain(w), None)
                         };
 
                         // Spawn a dedicated writer task
@@ -426,6 +453,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             security,
                             accounts,
                             identity: None,
+                            response_tracker: None,
                             authenticated: authenticated.clone(),
                             heartbeat: heartbeat.clone(),
                             id: client_id,
@@ -433,6 +461,9 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             read_buffer: BytesMut::with_capacity(64 * 1024),
                             handler: handler_clone,
                             server_info: server_info_clone.clone(),
+                            initial_info,
+                            nonce,
+                            peer_cert,
                             connect_options: None,
                             sender_to_writer: write_task_tx,
                             updater: registration.updater(),
@@ -622,11 +653,15 @@ struct ClientConnectionLogic<H: NatsServerHandler> {
     read_buffer: BytesMut,
     handler: Arc<H>,
     server_info: Arc<ServerInfo>,
+    initial_info: Arc<ServerInfo>,
+    nonce: Option<String>,
+    peer_cert: Option<crate::x509::ClientCertIdentity>,
     connect_options: Option<ConnectOptions>,
     heartbeat: Arc<Heartbeat>,
     security: Arc<Security>,
     accounts: Arc<HashMap<String, Arc<H>>>,
     identity: Option<Arc<Identity>>,
+    response_tracker: Option<Arc<ResponseTracker>>,
     authenticated: Arc<tokio::sync::Notify>,
     sender_to_writer: Sender,
     updater: ClientUpdater,
@@ -675,7 +710,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
     /// Processes incoming commands from the client's reader half.
     async fn process_incoming(&mut self) -> ServerResult<()> {
         if self.send_initial_info {
-            let info = self.server_info.to_wire_string()?;
+            let info = self.initial_info.to_wire_string()?;
             self.sender_to_writer
                 .send(ServerCommand::Send(Bytes::from(info)))
                 .await
@@ -776,11 +811,13 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
         };
         let body =
             crate::transport::read_payload(&mut self.reader, &mut self.read_buffer, size).await?;
-        if self
-            .identity
-            .as_ref()
-            .is_some_and(|i| !i.publish.permits(subject))
-        {
+        if self.identity.as_ref().is_some_and(|i| {
+            !i.publish.permits(subject)
+                && !self
+                    .response_tracker
+                    .as_ref()
+                    .is_some_and(|tracker| tracker.consume(subject))
+        }) {
             return Err(ServerError::InvalidArgument {
                 command: "PUB".into(),
                 argument: format!("Permissions Violation for Publish to {subject}"),
@@ -842,7 +879,10 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                     "Unsupported protocol version".into(),
                 ));
             }
-            let identity = self.security.authenticate(&options)?;
+            let identity = self
+                .security
+                .authenticate(&options, self.nonce.as_deref(), self.peer_cert.as_ref())
+                .await?;
             if self.account_lease.is_none() {
                 self.account_lease = Some(
                     self.resources
@@ -867,6 +907,11 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                 self.handler.attach_stats(self.updater.stats());
                 self.handler
                     .set_subscribe_permission(self.id, identity.subscribe.clone());
+                if let Some(policy) = identity.allow_responses {
+                    let tracker = Arc::new(ResponseTracker::new(policy, identity.publish.clone()));
+                    self.handler.set_response_tracker(self.id, tracker.clone());
+                    self.response_tracker = Some(tracker);
+                }
             }
             let account = identity
                 .as_ref()
@@ -902,11 +947,19 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
             if self
                 .identity
                 .as_ref()
-                .is_some_and(|i| !i.subscribe.permits(subject))
+                .is_some_and(|i| !i.subscribe.permits(subject, queue_group))
             {
+                let argument = match queue_group {
+                    Some(queue) => {
+                        format!(
+                            "Permissions Violation for Subscription to {subject} using queue {queue}"
+                        )
+                    }
+                    None => format!("Permissions Violation for Subscription to {subject}"),
+                };
                 return Err(ServerError::InvalidArgument {
                     command: "SUB".into(),
-                    argument: format!("Permissions Violation for Subscription to {subject}"),
+                    argument,
                 });
             }
             self.handler

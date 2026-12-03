@@ -12,12 +12,14 @@ mod heartbeat;
 mod metrics;
 mod monitor_state;
 mod monitoring;
+mod nkey;
 mod outbound;
 mod protocol;
 mod resources;
 mod security;
 mod server;
 mod transport;
+mod x509;
 
 use crate::error::ServerResult;
 use crate::handler::ClientHandler;
@@ -48,7 +50,7 @@ async fn main() -> ServerResult<()> {
         headers: true,
         max_payload: resources.settings.max_payload,
         proto: 1, // Protocol level 1
-        auth_required: Some(runtime.security.enabled()),
+        auth_required: Some(runtime.security.advertises_auth_required()),
         tls_required: runtime.tls.as_ref().map(|_| true),
         tls_verify: runtime.tls.as_ref().map(|t| t.verify),
         connect_urls: None, // Filled from cluster membership per connection
