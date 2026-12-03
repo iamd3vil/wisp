@@ -90,6 +90,7 @@ fn global_account() -> String {
 }
 
 pub struct Identity {
+    pub user: String,
     pub account: String,
     pub publish: Permission,
     pub subscribe: Arc<Permission>,
@@ -144,9 +145,10 @@ impl Security {
                 ));
             }
             security.users.push(User {
-                name: user.user,
+                name: user.user.clone(),
                 password: digest(&user.password),
                 identity: Arc::new(Identity {
+                    user: user.user,
                     account: user.account,
                     publish: user.publish,
                     subscribe: Arc::new(user.subscribe),

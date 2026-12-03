@@ -2,6 +2,7 @@ use crate::cluster::Cluster;
 use crate::command::{Publication, ServerCommand};
 use crate::dispatch_cache::DispatchCache;
 use crate::error::{ServerError, ServerResult};
+use crate::monitor_state::{ConnStats, SubSnapshot, SublistStats};
 use crate::outbound::Sender;
 use crate::protocol::{self, ConnectOptions};
 use crate::resources::Resources;
@@ -10,7 +11,7 @@ use ahash::AHashMap;
 use bytes::Bytes;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Trait defining the callbacks for handling NATS client commands.
 /// Implement this trait to define the server's behavior.
@@ -88,6 +89,8 @@ pub trait NatsServerHandler: Send + Sync + 'static {
         sender: &Sender,
     ) -> impl Future<Output = ServerResult<()>> + Send;
 
+    /// Attach per-connection inbound stats flushed alongside metrics batches.
+    fn attach_stats(&self, _stats: Arc<ConnStats>) {}
     /// Called when a client connection is closed (normally or due to error).
     fn disconnect(&self, client_id: u64);
     /// Hand any locally batched deliveries to their recipient and publish
@@ -188,6 +191,8 @@ struct RoutingTable {
     /// Local subscriptions per (subject, queue). Routes learn only the
     /// transitions to and from zero.
     interest: AHashMap<(String, Option<String>), usize>,
+    inserts: u64,
+    removes: u64,
 }
 
 impl RoutingTable {
@@ -197,6 +202,8 @@ impl RoutingTable {
             account,
             cluster,
             interest: AHashMap::new(),
+            inserts: 0,
+            removes: 0,
             next_id: 1,
             index: submap::SubMap::new()
                 .separator('.')
@@ -214,6 +221,7 @@ impl RoutingTable {
         let Some(sub) = self.subscriptions.remove(&id) else {
             return false;
         };
+        self.removes += 1;
         self.resources.subscriptions.fetch_sub(1, Ordering::Relaxed);
         sub.active.store(false, Ordering::Release);
         self.index.unregister_client(&id);
@@ -303,6 +311,7 @@ impl RoutingTable {
         self.index.register_client(&id);
         self.index.subscribe(subject, &id);
         self.subscriptions.insert(id, sub);
+        self.inserts += 1;
         self.resources.subscriptions.fetch_add(1, Ordering::Relaxed);
         self.by_client
             .entry(client_id)
@@ -374,9 +383,19 @@ struct StallBudget {
     metric_publications: u64,
     metric_bytes: u64,
     metric_deliveries: u64,
+    metric_delivery_bytes: u64,
+    metric_client_publications: u64,
+    metric_client_bytes: u64,
+    metric_client_deliveries: u64,
+    metric_client_delivery_bytes: u64,
 }
 impl StallBudget {
-    fn flush_metrics(&mut self, metrics: &crate::metrics::Metrics) {
+    fn flush_metrics(
+        &mut self,
+        metrics: &crate::metrics::Metrics,
+        matches: &AtomicU64,
+        conn_stats: Option<&ConnStats>,
+    ) {
         if self.metric_publications != 0 {
             metrics
                 .publications
@@ -387,9 +406,41 @@ impl StallBudget {
             metrics
                 .deliveries
                 .fetch_add(self.metric_deliveries, Ordering::Relaxed);
+            metrics
+                .delivery_bytes
+                .fetch_add(self.metric_delivery_bytes, Ordering::Relaxed);
+            if self.metric_client_publications != 0 {
+                metrics
+                    .client_publications
+                    .fetch_add(self.metric_client_publications, Ordering::Relaxed);
+                metrics
+                    .client_publication_bytes
+                    .fetch_add(self.metric_client_bytes, Ordering::Relaxed);
+            }
+            if self.metric_client_deliveries != 0 {
+                metrics
+                    .client_deliveries
+                    .fetch_add(self.metric_client_deliveries, Ordering::Relaxed);
+                metrics
+                    .client_delivery_bytes
+                    .fetch_add(self.metric_client_delivery_bytes, Ordering::Relaxed);
+            }
+            matches.fetch_add(self.metric_publications, Ordering::Relaxed);
+            if let Some(stats) = conn_stats {
+                stats.add_in(
+                    self.metric_publications,
+                    self.metric_bytes,
+                    metrics.elapsed_nanos(),
+                );
+            }
             self.metric_publications = 0;
             self.metric_bytes = 0;
             self.metric_deliveries = 0;
+            self.metric_delivery_bytes = 0;
+            self.metric_client_publications = 0;
+            self.metric_client_bytes = 0;
+            self.metric_client_deliveries = 0;
+            self.metric_client_delivery_bytes = 0;
         }
     }
 
@@ -464,11 +515,14 @@ pub struct ClientHandler {
     routing: Arc<RwLock<RoutingTable>>,
     generation: Arc<AtomicU64>,
     cache: Arc<DispatchCache<DispatchPlan>>,
+    matches: Arc<AtomicU64>,
+    cache_misses: Arc<AtomicU64>,
     // Each connection gets its own two-hit last-subject cache. Repeated
     // subjects avoid shared hash-table locks; changing subjects reuse storage.
     last_dispatch: Mutex<Option<LastDispatch>>,
     stall_budget: Mutex<StallBudget>,
     pending: Mutex<PendingDeliveries>,
+    conn_stats: OnceLock<Arc<ConnStats>>,
     cache_capacity: usize,
     resources: Arc<Resources>,
     account: Arc<str>,
@@ -481,9 +535,12 @@ impl Clone for ClientHandler {
             routing: self.routing.clone(),
             generation: self.generation.clone(),
             cache: self.cache.clone(),
+            matches: self.matches.clone(),
+            cache_misses: self.cache_misses.clone(),
             last_dispatch: Mutex::new(None),
             stall_budget: Mutex::new(StallBudget::default()),
             pending: Mutex::new(PendingDeliveries::default()),
+            conn_stats: OnceLock::new(),
             resources: self.resources.clone(),
             cache_capacity: self.cache_capacity,
             account: self.account.clone(),
@@ -521,13 +578,103 @@ impl ClientHandler {
             ))),
             generation: Arc::new(AtomicU64::new(0)),
             cache: Arc::new(DispatchCache::new(capacity)),
+            matches: Arc::new(AtomicU64::new(0)),
+            cache_misses: Arc::new(AtomicU64::new(0)),
             last_dispatch: Mutex::new(None),
             stall_budget: Mutex::new(StallBudget::default()),
             pending: Mutex::new(PendingDeliveries::default()),
+            conn_stats: OnceLock::new(),
             resources,
             cache_capacity: capacity,
             account,
             cluster,
+        }
+    }
+
+    pub fn client_sub_count(&self, client_id: u64) -> usize {
+        self.routing
+            .read()
+            .unwrap()
+            .by_client
+            .get(&client_id)
+            .map_or(0, |sids| sids.len())
+    }
+
+    pub fn client_subscriptions(&self, client_id: u64) -> Vec<SubSnapshot> {
+        let routing = self.routing.read().unwrap();
+        let Some(sids) = routing.by_client.get(&client_id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<SubSnapshot> = sids
+            .values()
+            .filter_map(|id| routing.subscriptions.get(id))
+            .map(|sub| sub_snapshot(&routing.account, sub, client_id))
+            .collect();
+        out.sort_by(|a, b| a.sid.cmp(&b.sid));
+        out
+    }
+
+    pub fn all_client_subscriptions(&self, test_subject: Option<&str>) -> Vec<SubSnapshot> {
+        let routing = self.routing.read().unwrap();
+        let mut out: Vec<SubSnapshot> = routing
+            .subscriptions
+            .values()
+            .filter(|sub| !sub.route)
+            .filter(|sub| test_subject.is_none_or(|subject| subject_matches(&sub.subject, subject)))
+            .map(|sub| sub_snapshot(&routing.account, sub, sub.client_id))
+            .collect();
+        out.sort_by(|a, b| a.cid.cmp(&b.cid).then_with(|| a.sid.cmp(&b.sid)));
+        out
+    }
+
+    pub fn route_subscriptions(&self, route_id: u64, rid: u64) -> Vec<SubSnapshot> {
+        let routing = self.routing.read().unwrap();
+        let Some(sids) = routing.by_client.get(&route_id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<SubSnapshot> = sids
+            .values()
+            .filter_map(|id| routing.subscriptions.get(id))
+            .map(|sub| {
+                let mut snap = sub_snapshot(&routing.account, sub, rid);
+                snap.sid = format!("R {} {}", routing.account, sub.sid);
+                snap
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.subject
+                .cmp(&b.subject)
+                .then_with(|| a.qgroup.cmp(&b.qgroup))
+        });
+        out
+    }
+
+    pub fn sublist_stats(&self) -> SublistStats {
+        let generation = self.generation.load(Ordering::Acquire);
+        let (num_subscriptions, num_inserts, num_removes) = {
+            let routing = self.routing.read().unwrap();
+            (
+                routing.subscriptions.len(),
+                routing.inserts,
+                routing.removes,
+            )
+        };
+        let (cache_entries_sampled, max_fanout, total_fanout) =
+            self.cache.fanout_stats(generation, |plan| {
+                plan.broadcast.len()
+                    + plan.queues.iter().map(|q| q.members.len()).sum::<usize>()
+                    + plan.routes.len()
+            });
+        SublistStats {
+            num_subscriptions,
+            num_cache: self.cache.len(),
+            num_inserts,
+            num_removes,
+            num_matches: self.matches.load(Ordering::Relaxed),
+            cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            cache_entries_sampled,
+            max_fanout,
+            total_fanout,
         }
     }
 
@@ -568,6 +715,7 @@ impl ClientHandler {
             return lease(generation, plan, false);
         }
         let routing = self.routing.read().unwrap();
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
         let generation = self.generation.load(Ordering::Acquire);
         let mut plan = DispatchPlan::default();
         let mut queues: AHashMap<&str, QueueDispatch> = AHashMap::new();
@@ -655,11 +803,9 @@ impl ClientHandler {
         reply: &Option<Bytes>,
         payload: &Publication,
         batch: bool,
-    ) -> bool {
+    ) -> Option<usize> {
         let sub = &dispatch.subscription;
-        let Some(last) = sub.reserve(publisher) else {
-            return false;
-        };
+        let last = sub.reserve(publisher)?;
         let header_len = payload
             .header_len
             .filter(|_| sub.headers.load(Ordering::Relaxed));
@@ -669,6 +815,7 @@ impl ClientHandler {
         } else {
             0
         };
+        let delivered_len = payload.body.len().saturating_sub(skip);
         // Over-limit admission closes the entire subscriber connection. No
         // admission waits on queue space; bounded pressure waits happen beforehand.
         let sent = if batch {
@@ -695,7 +842,7 @@ impl ClientHandler {
         if last || !sent {
             self.remove(sub.id);
         }
-        sent
+        sent.then_some(delivered_len)
     }
 
     /// Hold a delivery in this connection's batch; switching recipients or
@@ -762,7 +909,20 @@ impl ClientHandler {
     }
 }
 
-fn subject_matches(pattern: &str, subject: &str) -> bool {
+fn sub_snapshot(account: &str, sub: &Subscription, cid: u64) -> SubSnapshot {
+    let limit = sub.limit.load(Ordering::Relaxed);
+    SubSnapshot {
+        account: account.to_owned(),
+        subject: sub.subject.clone(),
+        qgroup: sub.queue.clone(),
+        sid: sub.sid.clone(),
+        msgs: sub.delivered.load(Ordering::Relaxed),
+        max: (limit != u64::MAX).then_some(limit),
+        cid,
+    }
+}
+
+pub(crate) fn subject_matches(pattern: &str, subject: &str) -> bool {
     let mut p = pattern.split('.');
     let mut s = subject.split('.');
     loop {
@@ -927,7 +1087,11 @@ impl NatsServerHandler for ClientHandler {
                     let mut budget = self.stall_budget.lock().unwrap();
                     let timeout = budget.pause_duration();
                     if timeout.is_some() {
-                        budget.flush_metrics(&self.resources.metrics);
+                        budget.flush_metrics(
+                            &self.resources.metrics,
+                            &self.matches,
+                            self.conn_stats.get().map(Arc::as_ref),
+                        );
                     }
                     timeout
                 };
@@ -945,6 +1109,9 @@ impl NatsServerHandler for ClientHandler {
         }
         let reply = reply_to.map(|s| Bytes::copy_from_slice(s.as_bytes()));
         let mut delivered = 0u64;
+        let mut delivered_bytes = 0u64;
+        let mut client_delivered = 0u64;
+        let mut client_delivered_bytes = 0u64;
         // One local subscriber, or one route and nothing else, batches.
         let route_batch = forward
             && plan.broadcast.is_empty()
@@ -958,7 +1125,12 @@ impl NatsServerHandler for ClientHandler {
             self.flush_deliveries();
         }
         for dispatch in &plan.broadcast {
-            delivered += u64::from(self.deliver(dispatch, client_id, &reply, &payload, batch));
+            if let Some(bytes) = self.deliver(dispatch, client_id, &reply, &payload, batch) {
+                delivered += 1;
+                delivered_bytes += bytes as u64;
+                client_delivered += 1;
+                client_delivered_bytes += bytes as u64;
+            }
         }
         // Queue groups each route was selected to deliver to.
         let mut route_queues: Vec<Vec<&str>> = Vec::new();
@@ -1003,8 +1175,13 @@ impl NatsServerHandler for ClientHandler {
             for offset in 0..total {
                 let slot = (start + offset) % total;
                 if slot < locals {
-                    if self.deliver(&queue.members[slot], client_id, &reply, &payload, false) {
+                    if let Some(bytes) =
+                        self.deliver(&queue.members[slot], client_id, &reply, &payload, false)
+                    {
                         delivered += 1;
+                        delivered_bytes += bytes as u64;
+                        client_delivered += 1;
+                        client_delivered_bytes += bytes as u64;
                         break;
                     }
                     continue;
@@ -1072,7 +1249,10 @@ impl NatsServerHandler for ClientHandler {
                         })
                         .is_ok()
                 };
-                delivered += u64::from(sent);
+                if sent {
+                    delivered += 1;
+                    delivered_bytes += payload.body.len() as u64;
+                }
             }
         }
         if delivered == 0
@@ -1106,12 +1286,24 @@ impl NatsServerHandler for ClientHandler {
         }
         {
             let mut budget = self.stall_budget.lock().unwrap();
+            let body_len = payload.body.len() as u64;
             budget.metric_publications += 1;
-            budget.metric_bytes += payload.body.len() as u64;
+            budget.metric_bytes += body_len;
             budget.metric_deliveries += delivered;
+            budget.metric_delivery_bytes += delivered_bytes;
+            if !routed {
+                budget.metric_client_publications += 1;
+                budget.metric_client_bytes += body_len;
+            }
+            budget.metric_client_deliveries += client_delivered;
+            budget.metric_client_delivery_bytes += client_delivered_bytes;
             budget.finish_publication();
             if budget.metric_publications >= 1024 {
-                budget.flush_metrics(&self.resources.metrics);
+                budget.flush_metrics(
+                    &self.resources.metrics,
+                    &self.matches,
+                    self.conn_stats.get().map(Arc::as_ref),
+                );
             }
         }
         Ok(())
@@ -1196,12 +1388,17 @@ impl NatsServerHandler for ClientHandler {
         Ok(())
     }
 
+    fn attach_stats(&self, stats: Arc<ConnStats>) {
+        let _ = self.conn_stats.set(stats);
+    }
+
     fn flush(&self) {
         self.flush_deliveries();
-        self.stall_budget
-            .lock()
-            .unwrap()
-            .flush_metrics(&self.resources.metrics);
+        self.stall_budget.lock().unwrap().flush_metrics(
+            &self.resources.metrics,
+            &self.matches,
+            self.conn_stats.get().map(Arc::as_ref),
+        );
     }
 
     fn disconnect(&self, client_id: u64) {
@@ -1514,7 +1711,7 @@ mod tests {
             Some(1)
         );
         assert!(
-            matches!(&batch[0], ServerCommand::Frame { bytes, messages: 1 } if bytes.starts_with(b"MSG a 1 1\r\n"))
+            matches!(&batch[0], ServerCommand::Frame { bytes, messages: 1, .. } if bytes.starts_with(b"MSG a 1 1\r\n"))
         );
         assert_eq!(h.resources.metrics.slow[1].load(Ordering::Relaxed), 0);
     }

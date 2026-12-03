@@ -55,13 +55,16 @@ const FRAME_CHUNK: usize = 72 * 1024;
 pub struct Batch {
     frame: bytes::BytesMut,
     messages: usize,
+    payload_bytes: usize,
 }
 
 impl Batch {
     #[cfg(test)]
     pub fn push(&mut self, command: ServerCommand) {
+        let (_, payload) = command.delivery_stats();
         command.encode(&mut self.frame);
         self.messages += 1;
+        self.payload_bytes += payload as usize;
     }
     /// Encode a message from borrowed parts, so batching never touches the
     /// shared refcounts of a subscription header or an input chunk.
@@ -88,6 +91,7 @@ impl Batch {
             payload,
         );
         self.messages += 1;
+        self.payload_bytes += payload.len();
     }
     pub fn messages(&self) -> usize {
         self.messages
@@ -111,6 +115,7 @@ struct State {
 #[derive(Debug)]
 struct Inner {
     client_id: u64,
+    is_route: bool,
     limits: Limits,
     budget: Arc<Budget>,
     metrics: Arc<crate::metrics::Metrics>,
@@ -122,6 +127,10 @@ struct Inner {
     pressured: AtomicBool,
     critical: AtomicBool,
     senders: AtomicUsize,
+    // Single-writer counters updated only by the connection's writer task.
+    out_msgs: AtomicU64,
+    out_bytes: AtomicU64,
+    last_write_ns: AtomicU64,
 }
 
 /// Ceilings for the pressure mark. Under sustained overload the backlog
@@ -200,6 +209,9 @@ impl Inner {
         };
         if let Some(index) = index {
             self.metrics.slow[index].fetch_add(1, Ordering::Relaxed);
+            if self.is_route {
+                self.metrics.slow_routes.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if reason != CloseReason::Disconnected {
             let total = SLOW_CONSUMERS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -271,9 +283,11 @@ impl Sender {
         }
         let bytes = batch.frame.len();
         let messages = std::mem::take(&mut batch.messages);
+        let payload_bytes = std::mem::take(&mut batch.payload_bytes);
         let command = ServerCommand::Frame {
             bytes: batch.frame.split().freeze(),
             messages,
+            payload_bytes,
         };
         self.admit(bytes, messages, |queue| {
             queue.push_back(Queued { command, bytes })
@@ -383,6 +397,26 @@ impl Sender {
         }
     }
 
+    pub fn pending_bytes(&self) -> usize {
+        self.0.state.lock().unwrap().pending_bytes
+    }
+
+    pub fn out_msgs(&self) -> u64 {
+        self.0.out_msgs.load(Ordering::Relaxed)
+    }
+
+    pub fn out_bytes(&self) -> u64 {
+        self.0.out_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn last_write_ns(&self) -> u64 {
+        self.0.last_write_ns.load(Ordering::Relaxed)
+    }
+
+    pub fn close_reason(&self) -> Option<CloseReason> {
+        self.0.state.lock().unwrap().closed
+    }
+
     pub async fn closed(&self) {
         loop {
             let notified = self.0.closed.notified();
@@ -401,6 +435,8 @@ pub struct Receiver {
     inner: Arc<Inner>,
     // These commands still count toward pending bytes/messages until written.
     queue: VecDeque<Queued>,
+    inflight_msgs: u64,
+    inflight_bytes: u64,
 }
 impl Drop for Receiver {
     fn drop(&mut self) {
@@ -435,15 +471,21 @@ impl Receiver {
             }
             if !self.queue.is_empty() {
                 let (mut bytes, mut messages) = (0, 0);
+                let (mut delivered_msgs, mut delivered_bytes) = (0u64, 0u64);
                 while let Some(queued) = self.queue.pop_front() {
                     let immediate = matches!(queued.command, ServerCommand::SendImmediate(_));
                     bytes += queued.bytes;
                     messages += queued.command.messages();
+                    let (dm, db) = queued.command.delivery_stats();
+                    delivered_msgs += dm;
+                    delivered_bytes += db;
                     commands.push(queued.command);
                     if bytes >= threshold || messages >= 1024 || immediate {
                         break;
                     }
                 }
+                self.inflight_msgs = delivered_msgs;
+                self.inflight_bytes = delivered_bytes;
                 return Some((bytes, messages));
             }
             // Single receiver, notify_one retains a permit across this gap.
@@ -451,11 +493,22 @@ impl Receiver {
         }
     }
 
-    pub fn complete_batch(&self, bytes: usize, messages: usize) {
+    pub fn complete_batch(&mut self, bytes: usize, messages: usize) {
         self.inner
             .metrics
             .output_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
+        let delivered_msgs = std::mem::take(&mut self.inflight_msgs);
+        let delivered_bytes = std::mem::take(&mut self.inflight_bytes);
+        if delivered_msgs > 0 {
+            let out_msgs = self.inner.out_msgs.load(Ordering::Relaxed) + delivered_msgs;
+            self.inner.out_msgs.store(out_msgs, Ordering::Relaxed);
+            let out_bytes = self.inner.out_bytes.load(Ordering::Relaxed) + delivered_bytes;
+            self.inner.out_bytes.store(out_bytes, Ordering::Relaxed);
+            self.inner
+                .last_write_ns
+                .store(self.inner.metrics.elapsed_nanos(), Ordering::Relaxed);
+        }
         let mut state = self.inner.state.lock().unwrap();
         if state.closed.is_none() {
             let pressured = state.pressured(self.inner.limits);
@@ -523,9 +576,27 @@ pub fn instrumented_channel(
     budget: Arc<Budget>,
     metrics: Arc<crate::metrics::Metrics>,
 ) -> (Sender, Receiver) {
+    instrumented_channel_inner(client_id, false, limits, budget, metrics)
+}
+pub fn instrumented_route_channel(
+    client_id: u64,
+    limits: Limits,
+    budget: Arc<Budget>,
+    metrics: Arc<crate::metrics::Metrics>,
+) -> (Sender, Receiver) {
+    instrumented_channel_inner(client_id, true, limits, budget, metrics)
+}
+fn instrumented_channel_inner(
+    client_id: u64,
+    is_route: bool,
+    limits: Limits,
+    budget: Arc<Budget>,
+    metrics: Arc<crate::metrics::Metrics>,
+) -> (Sender, Receiver) {
     assert!(limits.max_bytes > 0 && limits.max_messages > 0 && !limits.write_deadline.is_zero());
     let inner = Arc::new(Inner {
         client_id,
+        is_route,
         limits,
         budget,
         metrics,
@@ -537,12 +608,17 @@ pub fn instrumented_channel(
         pressured: AtomicBool::new(false),
         critical: AtomicBool::new(false),
         senders: AtomicUsize::new(1),
+        out_msgs: AtomicU64::new(0),
+        out_bytes: AtomicU64::new(0),
+        last_write_ns: AtomicU64::new(0),
     });
     (
         Sender(inner.clone()),
         Receiver {
             inner,
             queue: VecDeque::new(),
+            inflight_msgs: 0,
+            inflight_bytes: 0,
         },
     )
 }
@@ -666,7 +742,9 @@ mod tests {
             .iter()
             .map(|c| match c {
                 ServerCommand::Send(b) => (b.as_ref(), 1),
-                ServerCommand::Frame { bytes, messages } => (bytes.as_ref(), *messages),
+                ServerCommand::Frame {
+                    bytes, messages, ..
+                } => (bytes.as_ref(), *messages),
                 _ => unreachable!(),
             })
             .collect();
@@ -856,5 +934,14 @@ mod tests {
         a.try_send(message(10)).unwrap();
         drop(ar);
         assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn queued_stays_within_128_bytes() {
+        assert!(
+            std::mem::size_of::<Queued>() <= 128,
+            "Queued grew to {} bytes",
+            std::mem::size_of::<Queued>()
+        );
     }
 }

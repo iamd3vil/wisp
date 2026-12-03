@@ -40,6 +40,33 @@ impl<T> DispatchCache<T> {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
+    }
+
+    pub fn fanout_stats(
+        &self,
+        generation: u64,
+        fanout: impl Fn(&T) -> usize,
+    ) -> (usize, usize, u64) {
+        let mut count = 0usize;
+        let mut max_fanout = 0usize;
+        let mut total_fanout = 0u64;
+        for shard in &self.shards {
+            let shard = shard.lock().unwrap();
+            if shard.generation != generation {
+                continue;
+            }
+            for value in shard.entries.values() {
+                let f = fanout(value);
+                count += 1;
+                max_fanout = max_fanout.max(f);
+                total_fanout += f as u64;
+            }
+        }
+        (count, max_fanout, total_fanout)
+    }
+
     fn shard(&self, subject: &str) -> &Mutex<Shard<T>> {
         &self.shards[self.hash.hash_one(subject) as usize % self.shards.len()]
     }
