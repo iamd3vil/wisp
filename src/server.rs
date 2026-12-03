@@ -137,7 +137,8 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         let revoke = replacement.security_hash != self.runtime.security_hash
             || replacement.tls.is_some() != self.runtime.tls.is_some()
             || replacement.tls.as_ref().and_then(|t| t.client_ca_hash)
-                != self.runtime.tls.as_ref().and_then(|t| t.client_ca_hash);
+                != self.runtime.tls.as_ref().and_then(|t| t.client_ca_hash)
+            || replacement.config.tls_verify_and_map != self.runtime.config.tls_verify_and_map;
         let accounts = replacement
             .security
             .accounts()
@@ -269,7 +270,8 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                         };
 
                         let encrypted = tls.is_some();
-                        let (read_stream, write_stream) = if let Some(tls) = tls {
+                        let extract_cert = security.verify_and_map();
+                        let (read_stream, write_stream, peer_cert) = if let Some(tls) = tls {
                             let handshake = async {
                                 let mut stream = stream;
                                 let info = initial_info.to_wire_string()?;
@@ -279,7 +281,20 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                                     .output_bytes
                                     .fetch_add(info.len() as u64, Ordering::Relaxed);
                                 let stream = tls.acceptor.accept(stream).await?;
-                                Ok::<_, ServerError>(tokio::io::split(stream))
+                                let peer_cert = if extract_cert {
+                                    stream
+                                        .get_ref()
+                                        .1
+                                        .peer_certificates()
+                                        .and_then(|certs| certs.first())
+                                        .and_then(|c| {
+                                            crate::x509::ClientCertIdentity::from_der(c.as_ref())
+                                        })
+                                } else {
+                                    None
+                                };
+                                let (r, w) = tokio::io::split(stream);
+                                Ok::<_, ServerError>((r, w, peer_cert))
                             };
                             let handshake_result = tokio::select! {
                                 biased;
@@ -288,8 +303,8 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                                 result = tokio::time::timeout(tls.timeout, handshake) => result,
                             };
                             match handshake_result {
-                                Ok(Ok((r, w))) => {
-                                    (Reader::Tls(Box::new(r)), Writer::Tls(Box::new(w)))
+                                Ok(Ok((r, w, peer_cert))) => {
+                                    (Reader::Tls(Box::new(r)), Writer::Tls(Box::new(w)), peer_cert)
                                 }
                                 _ => {
                                     debug!(client_id, "TLS handshake failed or timed out");
@@ -299,7 +314,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             }
                         } else {
                             let (r, w) = stream.into_split();
-                            (Reader::Plain(r), Writer::Plain(w))
+                            (Reader::Plain(r), Writer::Plain(w), None)
                         };
 
                         // Spawn a dedicated writer task
@@ -363,6 +378,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             server_info: server_info_clone.clone(),
                             initial_info,
                             nonce,
+                            peer_cert,
                             connect_options: None,
                             sender_to_writer: write_task_tx,
                         };
@@ -528,6 +544,7 @@ struct ClientConnectionLogic<H: NatsServerHandler> {
     server_info: Arc<ServerInfo>,
     initial_info: Arc<ServerInfo>,
     nonce: Option<String>,
+    peer_cert: Option<crate::x509::ClientCertIdentity>,
     connect_options: Option<ConnectOptions>,
     heartbeat: Arc<Heartbeat>,
     security: Arc<Security>,
@@ -746,7 +763,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
             }
             let identity = self
                 .security
-                .authenticate(&options, self.nonce.as_deref())
+                .authenticate(&options, self.nonce.as_deref(), self.peer_cert.as_ref())
                 .await?;
             if self.account_lease.is_none() {
                 self.account_lease = Some(

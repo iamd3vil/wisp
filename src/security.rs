@@ -3,6 +3,7 @@ use crate::config_format::Format;
 use crate::error::{ServerError, ServerResult};
 use crate::nkey;
 use crate::protocol::ConnectOptions;
+use crate::x509::{self, ClientCertIdentity, DistinguishedName};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -135,6 +136,7 @@ fn is_bcrypt_hash(value: &str) -> bool {
 }
 struct User {
     name: String,
+    dn: Option<DistinguishedName>,
     password: Option<Secret>,
     identity: Arc<Identity>,
 }
@@ -149,6 +151,7 @@ pub struct Security {
     users: Vec<User>,
     nkeys: Vec<NkeyUser>,
     no_auth_identity: Option<Arc<Identity>>,
+    verify_and_map: bool,
 }
 fn digest(s: &str) -> [u8; 32] {
     Sha256::digest(s.as_bytes()).into()
@@ -164,13 +167,21 @@ fn has_credentials(options: &ConnectOptions) -> bool {
         || options.sig.as_deref().is_some_and(|s| !s.is_empty())
 }
 impl Security {
+    #[cfg(test)]
     pub fn from_bytes(bytes: &[u8], format: Format) -> ServerResult<Self> {
+        Self::from_bytes_with_options(bytes, format, false)
+    }
+    pub fn from_bytes_with_options(
+        bytes: &[u8],
+        format: Format,
+        verify_and_map: bool,
+    ) -> ServerResult<Self> {
         let config: FileConfig = format
             .parse(bytes)
             .ok_or_else(|| ServerError::InvalidProtocol("Invalid security configuration".into()))?;
-        Self::from_config(config)
+        Self::from_config(config, verify_and_map)
     }
-    fn from_config(config: FileConfig) -> ServerResult<Self> {
+    fn from_config(config: FileConfig, verify_and_map: bool) -> ServerResult<Self> {
         if config.token.is_some() == !config.users.is_empty() {
             return Err(ServerError::InvalidProtocol(
                 "Configure exactly one of token or users".into(),
@@ -185,8 +196,16 @@ impl Security {
         }
         let mut names = HashSet::new();
         let mut nkeys = HashSet::new();
-        let mut security = Self::default();
+        let mut security = Self {
+            verify_and_map,
+            ..Self::default()
+        };
         if let Some(token) = config.token {
+            if verify_and_map {
+                return Err(ServerError::InvalidProtocol(
+                    "tls_verify_and_map requires configured users".into(),
+                ));
+            }
             security.token = Some(Secret::from_configured(&token)?);
         }
         for user in config.users {
@@ -230,15 +249,21 @@ impl Security {
                                 "Invalid user or permission configuration".into(),
                             )
                         })?),
-                        None if Some(name.as_str()) == config.no_auth_user.as_deref() => None,
+                        None if verify_and_map
+                            || Some(name.as_str()) == config.no_auth_user.as_deref() =>
+                        {
+                            None
+                        }
                         None => {
                             return Err(ServerError::InvalidProtocol(
                                 "Invalid user or permission configuration".into(),
                             ));
                         }
                     };
+                    let dn = verify_and_map.then(|| x509::parse_dn(&name)).flatten();
                     security.users.push(User {
                         name,
+                        dn,
                         password: secret,
                         identity,
                     });
@@ -249,6 +274,11 @@ impl Security {
                     ));
                 }
             }
+        }
+        if verify_and_map && security.users.is_empty() {
+            return Err(ServerError::InvalidProtocol(
+                "tls_verify_and_map requires configured users".into(),
+            ));
         }
         if let Some(ref name) = config.no_auth_user {
             let identity = security
@@ -279,16 +309,60 @@ impl Security {
     pub fn nonce_required(&self) -> bool {
         !self.nkeys.is_empty()
     }
+    pub fn verify_and_map(&self) -> bool {
+        self.verify_and_map
+    }
     pub fn accounts(&self) -> impl Iterator<Item = &str> {
         self.users
             .iter()
             .map(|u| u.identity.account.as_str())
             .chain(self.nkeys.iter().map(|u| u.identity.account.as_str()))
     }
+    fn match_cert_user(&self, cert: &ClientCertIdentity) -> Option<&User> {
+        // Priority matches nats-server checkClientTLSCertSubject:
+        // SAN Email -> SAN DNS -> SAN URI -> Subject DN (exact order) ->
+        // Subject DN (reordered RDNs) -> Subject RFC 4514 string.
+        for email in &cert.emails {
+            if let Some(u) = self.users.iter().find(|u| u.name == *email) {
+                return Some(u);
+            }
+        }
+        for dns in &cert.dns_names {
+            if let Some(u) = self.users.iter().find(|u| u.name == *dns) {
+                return Some(u);
+            }
+        }
+        for uri in &cert.uris {
+            if let Some(u) = self.users.iter().find(|u| u.name == *uri) {
+                return Some(u);
+            }
+        }
+        if let Some(cert_dn) = &cert.subject_dn {
+            if let Some(u) = self
+                .users
+                .iter()
+                .find(|u| u.dn.as_ref().is_some_and(|d| d.equal(cert_dn)))
+            {
+                return Some(u);
+            }
+            if let Some(u) = self
+                .users
+                .iter()
+                .find(|u| u.dn.as_ref().is_some_and(|d| d.rdns_match(cert_dn)))
+            {
+                return Some(u);
+            }
+        }
+        if !cert.subject_rfc4514.is_empty() {
+            return self.users.iter().find(|u| u.name == cert.subject_rfc4514);
+        }
+        None
+    }
     pub async fn authenticate(
         &self,
         options: &ConnectOptions,
         nonce: Option<&str>,
+        peer_cert: Option<&ClientCertIdentity>,
     ) -> ServerResult<Option<Arc<Identity>>> {
         if !self.enabled() {
             return Ok(None);
@@ -300,11 +374,6 @@ impl Security {
             } else {
                 Err(failure())
             };
-        }
-        if !has_credentials(options)
-            && let Some(identity) = &self.no_auth_identity
-        {
-            return Ok(Some(identity.clone()));
         }
         if let Some(supplied_nkey) = options.nkey.as_deref().filter(|s| !s.is_empty()) {
             let Some(user) = self.nkeys.iter().find(|u| u.nkey == supplied_nkey) else {
@@ -321,6 +390,36 @@ impl Security {
             } else {
                 Err(failure())
             };
+        }
+        if self.verify_and_map {
+            let Some(cert) = peer_cert else {
+                return Err(failure());
+            };
+            let Some(user) = self.match_cert_user(cert) else {
+                return Err(failure());
+            };
+            let supplied = options.pass.as_deref().unwrap_or("");
+            return match &user.password {
+                Some(secret) => {
+                    if secret.verify(supplied).await {
+                        Ok(Some(user.identity.clone()))
+                    } else {
+                        Err(failure())
+                    }
+                }
+                None => {
+                    if supplied.is_empty() {
+                        Ok(Some(user.identity.clone()))
+                    } else {
+                        Err(failure())
+                    }
+                }
+            };
+        }
+        if !has_credentials(options)
+            && let Some(identity) = &self.no_auth_identity
+        {
+            return Ok(Some(identity.clone()));
         }
         let supplied = options.pass.as_deref().unwrap_or("");
         let user = self
@@ -394,7 +493,7 @@ mod tests {
             r#"{"token":"x","users":[{"user":"u","password":"p"}]}"#,
             r#"{"users":[{"user":"u","password":"p","subscribe":{"allow":["a.>.b"]}}]}"#,
         ] {
-            assert!(Security::from_config(serde_json::from_str(json).unwrap()).is_err());
+            assert!(Security::from_config(serde_json::from_str(json).unwrap(), false).is_err());
         }
     }
 
@@ -498,7 +597,7 @@ password = "p2"
             ..Default::default()
         };
         let identity = security
-            .authenticate(&good, Some(&nonce))
+            .authenticate(&good, Some(&nonce), None)
             .await
             .unwrap()
             .expect("nkey identity");
@@ -514,18 +613,19 @@ password = "p2"
                         nkey: Some(pub_nkey.clone()),
                         ..Default::default()
                     },
-                    Some(&nonce)
+                    Some(&nonce),
+                    None
                 )
                 .await
                 .is_err()
         );
         assert!(
             security
-                .authenticate(&good, Some("wrong-nonce"))
+                .authenticate(&good, Some("wrong-nonce"), None)
                 .await
                 .is_err()
         );
-        assert!(security.authenticate(&good, None).await.is_err());
+        assert!(security.authenticate(&good, None, None).await.is_err());
 
         // Password user in the same config still works.
         let pw_opts = ConnectOptions {
@@ -535,7 +635,7 @@ password = "p2"
         };
         assert_eq!(
             security
-                .authenticate(&pw_opts, Some(&nonce))
+                .authenticate(&pw_opts, Some(&nonce), None)
                 .await
                 .unwrap()
                 .unwrap()
@@ -592,6 +692,7 @@ password = "p2"
                         ..Default::default()
                     },
                     None,
+                    None,
                 )
                 .await
                 .unwrap()
@@ -605,6 +706,7 @@ password = "p2"
                             pass: Some("wrong".into()),
                             ..Default::default()
                         },
+                        None,
                         None,
                     )
                     .await
@@ -629,6 +731,7 @@ password = "p2"
                         ..Default::default()
                     },
                     None,
+                    None,
                 )
                 .await
                 .is_ok()
@@ -640,6 +743,7 @@ password = "p2"
                         auth_token: Some("wrong".into()),
                         ..Default::default()
                     },
+                    None,
                     None,
                 )
                 .await
@@ -701,7 +805,7 @@ users::
 
         // No credentials -> treated as guest.
         let guest = security
-            .authenticate(&ConnectOptions::default(), None)
+            .authenticate(&ConnectOptions::default(), None, None)
             .await
             .unwrap()
             .unwrap();
@@ -717,6 +821,7 @@ users::
                     pass: Some("pw".into()),
                     ..Default::default()
                 },
+                None,
                 None,
             )
             .await
@@ -746,7 +851,7 @@ users::
                 ..Default::default()
             },
         ] {
-            assert!(security.authenticate(&bad, None).await.is_err());
+            assert!(security.authenticate(&bad, None, None).await.is_err());
         }
 
         // Invalid no_auth_user configurations fail startup.
@@ -761,5 +866,169 @@ users::
                 "{bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn verify_and_map_follows_nats_matching_priority_and_password_rules() {
+        let json = r#"{"users": [
+            {"user": "alice@example.com", "account": "email-acc"},
+            {"user": "svc.example.com", "account": "dns-acc"},
+            {"user": "spiffe://example.com/app", "account": "uri-acc"},
+            {"user": "CN=worker, O=Acme", "account": "dn-acc"},
+            {"user": "O=Beta, CN=reordered", "account": "reordered-acc"},
+            {"user": "twofa@example.com", "password": "secret", "account": "twofa-acc"}
+        ]}"#;
+        let security =
+            Security::from_bytes_with_options(json.as_bytes(), Format::Json, true).unwrap();
+
+        // Priority: email wins over DNS and Subject DN when multiple match.
+        let multi = ClientCertIdentity {
+            emails: vec!["alice@example.com".into()],
+            dns_names: vec!["svc.example.com".into()],
+            uris: vec!["spiffe://example.com/app".into()],
+            subject_dn: x509::parse_dn("CN=worker,O=Acme"),
+            subject_rfc4514: "CN=worker,O=Acme".into(),
+        };
+        assert_eq!(
+            security
+                .authenticate(&ConnectOptions::default(), None, Some(&multi))
+                .await
+                .unwrap()
+                .unwrap()
+                .account,
+            "email-acc"
+        );
+
+        // DNS matches when email does not.
+        let dns_only = ClientCertIdentity {
+            emails: vec!["unmatched@example.com".into()],
+            dns_names: vec!["svc.example.com".into()],
+            uris: vec![],
+            subject_dn: x509::parse_dn("CN=worker,O=Acme"),
+            subject_rfc4514: "CN=worker,O=Acme".into(),
+        };
+        assert_eq!(
+            security
+                .authenticate(&ConnectOptions::default(), None, Some(&dns_only))
+                .await
+                .unwrap()
+                .unwrap()
+                .account,
+            "dns-acc"
+        );
+
+        // Subject DN exact-order match (case-insensitive attr type, whitespace-tolerant).
+        let dn_only = ClientCertIdentity {
+            emails: vec![],
+            dns_names: vec![],
+            uris: vec![],
+            subject_dn: x509::parse_dn("cn=worker,o=Acme"),
+            subject_rfc4514: "CN=worker,O=Acme".into(),
+        };
+        assert_eq!(
+            security
+                .authenticate(&ConnectOptions::default(), None, Some(&dn_only))
+                .await
+                .unwrap()
+                .unwrap()
+                .account,
+            "dn-acc"
+        );
+
+        // Reordered RDNs match via second pass.
+        let reordered = ClientCertIdentity {
+            emails: vec![],
+            dns_names: vec![],
+            uris: vec![],
+            subject_dn: x509::parse_dn("CN=reordered,O=Beta"),
+            subject_rfc4514: "CN=reordered,O=Beta".into(),
+        };
+        assert_eq!(
+            security
+                .authenticate(&ConnectOptions::default(), None, Some(&reordered))
+                .await
+                .unwrap()
+                .unwrap()
+                .account,
+            "reordered-acc"
+        );
+
+        // User with configured password requires matching password in addition to cert.
+        let twofa_cert = ClientCertIdentity {
+            emails: vec!["twofa@example.com".into()],
+            dns_names: vec![],
+            uris: vec![],
+            subject_dn: None,
+            subject_rfc4514: String::new(),
+        };
+        assert!(
+            security
+                .authenticate(&ConnectOptions::default(), None, Some(&twofa_cert))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            security
+                .authenticate(
+                    &ConnectOptions {
+                        pass: Some("secret".into()),
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&twofa_cert),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .account,
+            "twofa-acc"
+        );
+
+        // Passwordless cert user rejects non-empty password, and unmapped cert fails even if CONNECT names a valid user.
+        assert!(
+            security
+                .authenticate(
+                    &ConnectOptions {
+                        pass: Some("unexpected".into()),
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&multi),
+                )
+                .await
+                .is_err()
+        );
+        let unknown_cert = ClientCertIdentity {
+            emails: vec!["nobody@example.com".into()],
+            dns_names: vec![],
+            uris: vec![],
+            subject_dn: x509::parse_dn("CN=nobody"),
+            subject_rfc4514: "CN=nobody".into(),
+        };
+        assert!(
+            security
+                .authenticate(
+                    &ConnectOptions {
+                        user: Some("twofa@example.com".into()),
+                        pass: Some("secret".into()),
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&unknown_cert),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            security
+                .authenticate(&ConnectOptions::default(), None, None)
+                .await
+                .is_err()
+        );
+
+        // Token-only config is rejected when verify_and_map is enabled.
+        assert!(
+            Security::from_bytes_with_options(br#"{"token":"x"}"#, Format::Json, true).is_err()
+        );
     }
 }

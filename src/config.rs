@@ -17,6 +17,7 @@ pub struct Config {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub tls_client_ca: Option<PathBuf>,
+    pub tls_verify_and_map: bool,
     pub tls_timeout_ms: u64,
     pub auth_timeout_ms: u64,
     pub ping_interval_ms: u64,
@@ -127,6 +128,7 @@ impl Default for Config {
             tls_cert: None,
             tls_key: None,
             tls_client_ca: None,
+            tls_verify_and_map: false,
             tls_timeout_ms: 1000,
             auth_timeout_ms: 1000,
             ping_interval_ms: 120_000,
@@ -208,6 +210,19 @@ impl Config {
         optional!(c.tls_cert, "WISP_TLS_CERT");
         optional!(c.tls_key, "WISP_TLS_KEY");
         optional!(c.tls_client_ca, "WISP_TLS_CLIENT_CA");
+        match std::env::var("WISP_TLS_VERIFY_AND_MAP") {
+            Ok(v) => {
+                c.tls_verify_and_map = match v.to_ascii_lowercase().as_str() {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => return Err(invalid("WISP_TLS_VERIFY_AND_MAP must be true or false")),
+                };
+            }
+            Err(std::env::VarError::NotPresent) => {}
+            Err(_) => {
+                return Err(invalid("WISP_TLS_VERIFY_AND_MAP must contain valid text"));
+            }
+        }
         number!(c.port, "WISP_PORT");
         number!(c.tls_timeout_ms, "WISP_TLS_TIMEOUT_MS");
         number!(c.auth_timeout_ms, "WISP_AUTH_TIMEOUT_MS");
@@ -322,6 +337,9 @@ impl Config {
                 "Limits and durations must be positive and within range",
             ));
         }
+        if self.tls_verify_and_map && self.tls_client_ca.is_none() {
+            return Err(invalid("tls_verify_and_map requires tls_client_ca"));
+        }
         if let Some(cluster) = &self.cluster {
             cluster.validate()?;
         }
@@ -380,10 +398,19 @@ impl Runtime {
         let (security, security_hash) = if let Some(path) = &config.security_config {
             let bytes = std::fs::read(path)?;
             (
-                Security::from_bytes(&bytes, Format::of(path))?,
+                Security::from_bytes_with_options(
+                    &bytes,
+                    Format::of(path),
+                    config.tls_verify_and_map,
+                )?,
                 Some(Sha256::digest(&bytes).into()),
             )
         } else {
+            if config.tls_verify_and_map {
+                return Err(invalid(
+                    "tls_verify_and_map requires security_config with users",
+                ));
+            }
             (Security::default(), None)
         };
         let tls = TlsSettings::load(
@@ -413,6 +440,11 @@ mod tests {
         assert!(c.validate().is_err());
         let c = Config {
             host: "not an ip".into(),
+            ..Config::default()
+        };
+        assert!(c.validate().is_err());
+        let c = Config {
+            tls_verify_and_map: true,
             ..Config::default()
         };
         assert!(c.validate().is_err());
@@ -446,6 +478,7 @@ mod tests {
         "port": 4333,
         "monitor_addr": "127.0.0.1:8222",
         "security_config": "security.toml",
+        "tls_verify_and_map": true,
         "ping_max": 3,
         "max_pending_bytes": 33554432,
         "shutdown_grace_ms": 2500,
@@ -463,6 +496,7 @@ host = "127.0.0.1"
 port = 4333
 monitor_addr = "127.0.0.1:8222"
 security_config = "security.toml"
+tls_verify_and_map = true
 ping_max = 3
 max_pending_bytes = 33554432
 shutdown_grace_ms = 2500
@@ -483,6 +517,7 @@ host: "127.0.0.1"
 port: 4333
 monitor_addr: "127.0.0.1:8222"
 security_config: "security.toml"
+tls_verify_and_map: true
 ping_max: 3
 max_pending_bytes: 33554432
 shutdown_grace_ms: 2500

@@ -18,6 +18,7 @@ mod resources;
 mod security;
 mod server;
 mod transport;
+mod x509;
 
 use crate::error::ServerResult;
 use crate::handler::ClientHandler;
