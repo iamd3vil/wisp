@@ -5,13 +5,18 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
+import socket
+import ssl
 import subprocess
 import tempfile
 import time
 import unittest
 from compatibility_integration import Peer
-from monitoring_integration import free_port, get, samples
+from monitoring_integration import free_port, get, samples, wait_sample
+from operations_integration import replace
 from protocol_integration import ROOT
+from tls_integration import init_ca, issue_cert
 
 BIN = os.environ.get('WISP_BIN', str(ROOT / 'target/release/wisp'))
 NATS_SERVER = os.environ.get('NATS_SERVER') or shutil.which('nats-server') or (
@@ -19,10 +24,11 @@ NATS_SERVER = os.environ.get('NATS_SERVER') or shutil.which('nats-server') or (
 
 
 class WispNode:
-    def __init__(self, folder, name, *, leaf_port=None, cluster=None, leafnodes=None, security=None):
+    def __init__(self, folder, name, *, leaf_port=None, cluster=None, leafnodes=None, security=None, extra_env=None):
         self.name = name
         self.port, self.http = free_port(), free_port()
         self.leaf_port = leaf_port
+        self.extra_env = dict(extra_env or {})
         self.path = Path(folder) / f'{name}.json'
         settings = dict(
             host='127.0.0.1',
@@ -48,6 +54,8 @@ class WispNode:
     def start(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith('WISP_')}
         env['WISP_CONFIG'] = str(self.path)
+        for k, v in self.extra_env.items():
+            env[k] = str(v)
         self.process = subprocess.Popen([BIN], env=env, stdout=self.log, stderr=subprocess.STDOUT)
         for _ in range(300):
             if self.process.poll() is not None:
@@ -945,6 +953,695 @@ cluster {{ name: hubs; listen: 127.0.0.1:{r2}; routes = ["nats-route://127.0.0.1
             c_leaf.flush()
             self.assertEqual(self.expect(c_h2, 1), [([b'MSG', b'to.nh2', b'1', b'5'], b'world')])
             self.expect(c_h2, 0)
+
+
+class LeafTlsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cert_dir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.cert_dir.cleanup)
+        cls.root = Path(cls.cert_dir.name)
+        run = init_ca(cls.root)
+        issue_cert(cls.root, run, 'hub', 'serverAuth', cn='hub')
+        issue_cert(cls.root, run, 'hub-revoked', 'serverAuth', cn='hub-revoked')
+        issue_cert(cls.root, run, 'hub-wrong-host', 'serverAuth', cn='other.example', san='DNS:other.example')
+        issue_cert(cls.root, run, 'hub-dns-only', 'serverAuth', cn='localhost', san='DNS:localhost')
+        issue_cert(cls.root, run, 'leaf1', 'clientAuth', cn='leaf1')
+        issue_cert(cls.root, run, 'leaf2', 'clientAuth', cn='leaf2')
+        issue_cert(cls.root, run, 'nats-hub', 'serverAuth,clientAuth', cn='nats-hub')
+        issue_cert(cls.root, run, 'nats-leaf', 'serverAuth,clientAuth', cn='nats-leaf')
+        # A second certificate for hub with a fresh serial, for SIGHUP rotation tests.
+        run('ca', '-batch', '-config', 'ca.cnf', '-in', 'hub.csr',
+            '-out', 'hub-rotated.pem', '-extfile', 'hub.ext')
+        run('ca', '-batch', '-config', 'ca.cnf', '-gencrl', '-out', 'empty.crl')
+        run('ca', '-batch', '-config', 'ca.cnf', '-revoke', 'leaf1.pem')
+        run('ca', '-batch', '-config', 'ca.cnf', '-gencrl', '-out', 'revoke-leaf1.crl')
+        run('ca', '-batch', '-config', 'ca.cnf', '-revoke', 'hub-revoked.pem')
+        run('ca', '-batch', '-config', 'ca.cnf', '-gencrl', '-out', 'revoke-hub.crl')
+        # Self-signed untrusted peer cert with valid SANs so rejection is due to CA trust.
+        run('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
+            '-keyout', 'rogue.key', '-out', 'rogue.pem', '-subj', '/CN=rogue',
+            '-days', '2', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1')
+
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+
+    def peer(self, node, **options):
+        p = Peer(node.port, **options)
+        self.stack.callback(p.close)
+        p.flush()
+        return p
+
+    def settle(self, *peers):
+        time.sleep(.12)
+        for p in peers:
+            p.flush()
+
+    def expect(self, peer, count, timeout=3):
+        frames, deadline = [], time.monotonic() + timeout
+        while len(frames) < count and time.monotonic() < deadline:
+            frames.extend(peer.flush())
+            if len(frames) < count:
+                time.sleep(.01)
+        if count == 0:
+            time.sleep(.1)
+            frames.extend(peer.flush())
+        self.assertEqual(len(frames), count, frames)
+        return frames
+
+    def hub_tls(self, name='hub', **extra):
+        cfg = dict(
+            cert=str(self.root / f'{name}.pem'),
+            key=str(self.root / f'{name}.key'),
+            timeout_ms=1000,
+        )
+        cfg.update(extra)
+        return cfg
+
+    def remote_tls(self, client_cert=None, **extra):
+        cfg = dict(
+            ca=str(self.root / 'ca.pem'),
+            timeout_ms=1000,
+        )
+        if client_cert is not None:
+            cfg['cert'] = str(self.root / f'{client_cert}.pem')
+            cfg['key'] = str(self.root / f'{client_cert}.key')
+        cfg.update(extra)
+        return cfg
+
+    def leaf_probe_info(self, leaf_port, *, client_cert=None, handshake_first=False, hostname='127.0.0.1'):
+        ctx = ssl.create_default_context(cafile=str(self.root / 'ca.pem'))
+        if client_cert is not None:
+            ctx.load_cert_chain(self.root / f'{client_cert}.pem', self.root / f'{client_cert}.key')
+        raw = socket.create_connection(('127.0.0.1', leaf_port), timeout=3)
+        if handshake_first:
+            with ctx.wrap_socket(raw, server_hostname=hostname) as tls_sock:
+                cert_der = tls_sock.getpeercert(binary_form=True)
+                line = tls_sock.makefile('rb').readline()
+                self.assertTrue(line.startswith(b'INFO '), line)
+                return json.loads(line[5:]), cert_der
+        f = raw.makefile('rb')
+        line = f.readline()
+        self.assertTrue(line.startswith(b'INFO '), line)
+        info = json.loads(line[5:])
+        f.close()
+        with ctx.wrap_socket(raw, server_hostname=hostname) as tls_sock:
+            cert_der = tls_sock.getpeercert(binary_form=True)
+            return info, cert_der
+
+    def test_wisp_hub_and_leaf_tls_info_upgrade_handshake_first_and_env(self):
+        # 1. Default INFO-then-upgrade with tls:// and nats-leaf+tls:// URLs.
+        with tempfile.TemporaryDirectory() as folder:
+            leaf_port = free_port()
+            hub = WispNode(
+                folder,
+                'hub',
+                leafnodes=dict(host='127.0.0.1', port=leaf_port, tls=self.hub_tls()),
+            )
+            leaf_a = WispNode(
+                folder,
+                'leaf_a',
+                leafnodes=dict(remotes=[dict(
+                    url=f'tls://127.0.0.1:{leaf_port}',
+                    tls=self.remote_tls(),
+                )]),
+            )
+            leaf_b = WispNode(
+                folder,
+                'leaf_b',
+                leafnodes=dict(remotes=[dict(
+                    urls=[f'nats-leaf+tls://127.0.0.1:{leaf_port}'],
+                    tls=self.remote_tls(),
+                )]),
+            )
+            for n in (hub, leaf_a, leaf_b):
+                self.stack.callback(n.close)
+                n.start()
+            hub.wait_leafnodes(2)
+            leaf_a.wait_leafnodes(1)
+            leaf_b.wait_leafnodes(1)
+
+            info, _ = self.leaf_probe_info(leaf_port)
+            self.assertTrue(info['tls_required'])
+            self.assertFalse(info['tls_verify'])
+
+            # Plaintext CONNECT after INFO is rejected by the TLS hub.
+            with socket.create_connection(('127.0.0.1', leaf_port), timeout=2) as raw:
+                f = raw.makefile('rb')
+                self.assertTrue(json.loads(f.readline()[5:])['tls_required'])
+                raw.sendall(b'CONNECT {"version":"0.1.0","server_id":"P","protocol":2}\r\nPING\r\n')
+                raw.settimeout(1.5)
+                try:
+                    self.assertNotIn(b'PONG', f.read())
+                except ConnectionResetError:
+                    pass
+                f.close()
+
+            on_hub = self.peer(hub, headers=True)
+            on_a = self.peer(leaf_a, headers=True)
+            on_b = self.peer(leaf_b, headers=True)
+            on_hub.send(b'SUB tls.events.* 1\r\n')
+            on_a.send(b'SUB tls.reply 1\r\n')
+            on_b.send(b'SUB tls.events.* 1\r\n')
+            for p in (on_hub, on_a, on_b):
+                p.flush()
+            self.settle(on_hub, on_a, on_b)
+
+            hdr = b'NATS/1.0\r\nEnc: leaf-tls\r\n\r\n'
+            on_a.send(f'HPUB tls.events.1 tls.reply {len(hdr)} {len(hdr)+2}\r\n'.encode() + hdr + b'ok\r\n')
+            on_a.flush()
+            for sub in (on_hub, on_b):
+                frames = self.expect(sub, 1)
+                self.assertEqual(frames[0][1], hdr + b'ok')
+            on_hub.send(b'PUB tls.reply 3\r\nack\r\n')
+            on_hub.flush()
+            self.assertEqual(self.expect(on_a, 1), [([b'MSG', b'tls.reply', b'1', b'3'], b'ack')])
+
+        # 2. handshake_first: true configured via WISP_LEAFNODES_TLS_* env vars on hub.
+        with tempfile.TemporaryDirectory() as folder:
+            leaf_port = free_port()
+            hub = WispNode(
+                folder,
+                'hub_hf',
+                extra_env=dict(
+                    WISP_LEAFNODES_HOST='127.0.0.1',
+                    WISP_LEAFNODES_PORT=str(leaf_port),
+                    WISP_LEAFNODES_TLS_CERT=str(self.root / 'hub.pem'),
+                    WISP_LEAFNODES_TLS_KEY=str(self.root / 'hub.key'),
+                    WISP_LEAFNODES_TLS_HANDSHAKE_FIRST='true',
+                    WISP_LEAFNODES_TLS_TIMEOUT_MS='1000',
+                ),
+            )
+            leaf = WispNode(
+                folder,
+                'leaf_hf',
+                leafnodes=dict(remotes=[dict(
+                    url=f'nats-leaf://127.0.0.1:{leaf_port}',
+                    tls=self.remote_tls(handshake_first=True),
+                )]),
+            )
+            for n in (hub, leaf):
+                self.stack.callback(n.close)
+                n.start()
+            hub.wait_leafnodes(1)
+            leaf.wait_leafnodes(1)
+
+            # Plaintext probe receives no plaintext INFO before TLS handshake.
+            with socket.create_connection(('127.0.0.1', leaf_port), timeout=2) as raw:
+                raw.settimeout(0.3)
+                with self.assertRaises(TimeoutError):
+                    raw.recv(64)
+            info, _ = self.leaf_probe_info(leaf_port, handshake_first=True)
+            self.assertTrue(info['tls_required'])
+
+            on_hub = self.peer(hub)
+            on_leaf = self.peer(leaf)
+            on_leaf.send(b'SUB hf.msg 1\r\n')
+            on_leaf.flush()
+            self.settle(on_hub, on_leaf)
+            on_hub.send(b'PUB hf.msg 2\r\nhi\r\n')
+            on_hub.flush()
+            self.assertEqual(self.expect(on_leaf, 1), [([b'MSG', b'hf.msg', b'1', b'2'], b'hi')])
+
+    def test_wisp_leaf_mtls_and_untrusted_client_cert_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            leaf_port = free_port()
+            hub = WispNode(
+                folder,
+                'hub',
+                leafnodes=dict(
+                    host='127.0.0.1',
+                    port=leaf_port,
+                    tls=self.hub_tls(ca=str(self.root / 'ca.pem'), verify=True),
+                ),
+            )
+            good = WispNode(
+                folder,
+                'good',
+                leafnodes=dict(remotes=[dict(
+                    url=f'tls://127.0.0.1:{leaf_port}',
+                    tls=self.remote_tls(client_cert='leaf2'),
+                )]),
+            )
+            no_cert = WispNode(
+                folder,
+                'no_cert',
+                leafnodes=dict(remotes=[dict(
+                    url=f'tls://127.0.0.1:{leaf_port}',
+                    tls=self.remote_tls(client_cert=None),
+                )]),
+            )
+            rogue = WispNode(
+                folder,
+                'rogue',
+                leafnodes=dict(remotes=[dict(
+                    url=f'tls://127.0.0.1:{leaf_port}',
+                    tls=self.remote_tls(client_cert='rogue'),
+                )]),
+            )
+            for n in (hub, good, no_cert, rogue):
+                self.stack.callback(n.close)
+                n.start()
+            hub.wait_leafnodes(1)
+            good.wait_leafnodes(1)
+            wait_sample(hub.http, 'wisp_tls_handshake_errors_total', 2)
+            time.sleep(0.3)
+            self.assertEqual(hub.leafnodes(), 1)
+            self.assertEqual(no_cert.leafnodes(), 0)
+            self.assertEqual(rogue.leafnodes(), 0)
+
+            info, _ = self.leaf_probe_info(leaf_port, client_cert='leaf2')
+            self.assertTrue(info['tls_required'])
+            self.assertTrue(info['tls_verify'])
+
+            on_hub = self.peer(hub)
+            on_good = self.peer(good)
+            on_hub.send(b'SUB mtls.ok 1\r\n')
+            on_hub.flush()
+            self.settle(on_hub, on_good)
+            on_good.send(b'PUB mtls.ok 2\r\nok\r\n')
+            on_good.flush()
+            self.assertEqual(self.expect(on_hub, 1), [([b'MSG', b'mtls.ok', b'1', b'2'], b'ok')])
+
+    def test_wisp_leaf_hub_hostname_mismatch_and_downgrade_rejected(self):
+        # 1. Hub cert SAN does not match dialed IP/hostname -> rejected.
+        with tempfile.TemporaryDirectory() as folder:
+            leaf_port = free_port()
+            hub = WispNode(
+                folder,
+                'hub_wrong_host',
+                leafnodes=dict(
+                    host='127.0.0.1',
+                    port=leaf_port,
+                    tls=self.hub_tls('hub-wrong-host'),
+                ),
+            )
+            leaf = WispNode(
+                folder,
+                'leaf',
+                leafnodes=dict(remotes=[dict(
+                    url=f'tls://127.0.0.1:{leaf_port}',
+                    tls=self.remote_tls(),
+                )]),
+            )
+            for n in (hub, leaf):
+                self.stack.callback(n.close)
+                n.start()
+            wait_sample(leaf.http, 'wisp_tls_handshake_errors_total', 1)
+            time.sleep(0.3)
+            self.assertEqual(hub.leafnodes(), 0)
+            self.assertEqual(leaf.leafnodes(), 0)
+            # Explicit insecure=true connects and logs a warning.
+            insecure_leaf = WispNode(
+                folder,
+                'insecure_leaf',
+                leafnodes=dict(remotes=[dict(
+                    url=f'tls://127.0.0.1:{leaf_port}',
+                    tls=dict(insecure=True, timeout_ms=1000),
+                )]),
+            )
+            self.stack.callback(insecure_leaf.close)
+            insecure_leaf.start()
+            hub.wait_leafnodes(1)
+            insecure_leaf.wait_leafnodes(1)
+            self.assertIn('insecure=true', insecure_leaf.logs())
+
+        # 2. Hub cert with DNS:localhost only -> IP 127.0.0.1 fails, DNS localhost succeeds.
+        with tempfile.TemporaryDirectory() as folder:
+            leaf_port = free_port()
+            hub = WispNode(
+                folder,
+                'hub_dns',
+                leafnodes=dict(
+                    host='127.0.0.1',
+                    port=leaf_port,
+                    tls=self.hub_tls('hub-dns-only'),
+                ),
+            )
+            leaf_ip = WispNode(
+                folder,
+                'leaf_ip',
+                leafnodes=dict(remotes=[dict(
+                    url=f'tls://127.0.0.1:{leaf_port}',
+                    tls=self.remote_tls(),
+                )]),
+            )
+            leaf_dns = WispNode(
+                folder,
+                'leaf_dns',
+                leafnodes=dict(remotes=[dict(
+                    url=f'tls://localhost:{leaf_port}',
+                    tls=self.remote_tls(),
+                )]),
+            )
+            for n in (hub, leaf_ip, leaf_dns):
+                self.stack.callback(n.close)
+                n.start()
+            hub.wait_leafnodes(1)
+            leaf_dns.wait_leafnodes(1)
+            wait_sample(leaf_ip.http, 'wisp_tls_handshake_errors_total', 1)
+            self.assertEqual(leaf_ip.leafnodes(), 0)
+
+        # 3. TLS remote refuses silent downgrade to plaintext hub, and plaintext leaf rejects TLS hub.
+        with tempfile.TemporaryDirectory() as folder:
+            plain_port, tls_port = free_port(), free_port()
+            plain_hub = WispNode(folder, 'plain_hub', leaf_port=plain_port)
+            tls_hub = WispNode(
+                folder,
+                'tls_hub',
+                leafnodes=dict(host='127.0.0.1', port=tls_port, tls=self.hub_tls()),
+            )
+            tls_leaf = WispNode(
+                folder,
+                'tls_leaf',
+                leafnodes=dict(remotes=[dict(
+                    url=f'tls://127.0.0.1:{plain_port}',
+                    tls=self.remote_tls(),
+                )]),
+            )
+            plain_leaf = WispNode(
+                folder,
+                'plain_leaf',
+                leafnodes=dict(remotes=[dict(url=f'nats-leaf://127.0.0.1:{tls_port}')]),
+            )
+            for n in (plain_hub, tls_hub, tls_leaf, plain_leaf):
+                self.stack.callback(n.close)
+                n.start()
+            wait_sample(tls_leaf.http, 'wisp_tls_handshake_errors_total', 1)
+            time.sleep(0.4)
+            self.assertEqual(plain_hub.leafnodes(), 0)
+            self.assertEqual(tls_leaf.leafnodes(), 0)
+            self.assertEqual(tls_hub.leafnodes(), 0)
+            self.assertEqual(plain_leaf.leafnodes(), 0)
+            self.assertIn('Remote hub does not require TLS', tls_leaf.logs())
+            self.assertIn('Remote hub requires TLS', plain_leaf.logs())
+
+    def test_wisp_leaf_crl_revocation_and_sighup_rotation(self):
+        # 1. Hub cert rotation keeps existing leaf up; CRL reload disconnects and rejects revoked leaf.
+        with tempfile.TemporaryDirectory() as folder:
+            leaf_port = free_port()
+            hub = WispNode(
+                folder,
+                'hub',
+                leafnodes=dict(
+                    host='127.0.0.1',
+                    port=leaf_port,
+                    tls=self.hub_tls(
+                        ca=str(self.root / 'ca.pem'),
+                        verify=True,
+                        crl=[str(self.root / 'empty.crl')],
+                    ),
+                ),
+            )
+            leaf = WispNode(
+                folder,
+                'leaf',
+                leafnodes=dict(remotes=[dict(
+                    url=f'tls://127.0.0.1:{leaf_port}',
+                    tls=self.remote_tls(client_cert='leaf1', crl=[str(self.root / 'empty.crl')]),
+                )]),
+            )
+            for n in (hub, leaf):
+                self.stack.callback(n.close)
+                n.start()
+            hub.wait_leafnodes(1)
+            leaf.wait_leafnodes(1)
+
+            _, orig_cert = self.leaf_probe_info(leaf_port, client_cert='leaf2')
+
+            # Rotate hub's leaf cert via SIGHUP: existing leaf stays connected, new handshakes see rotated cert.
+            hub.settings['leafnodes']['tls']['cert'] = str(self.root / 'hub-rotated.pem')
+            replace(hub.path, json.dumps(hub.settings))
+            hub.process.send_signal(signal.SIGHUP)
+            wait_sample(hub.http, 'wisp_reload_success_total', 1)
+
+            _, rotated_cert = self.leaf_probe_info(leaf_port, client_cert='leaf2')
+            self.assertNotEqual(rotated_cert, orig_cert)
+            self.assertEqual(hub.leafnodes(), 1)
+            self.assertNotIn('Leafnode disconnected', hub.logs())
+
+            # Verify existing leaf connection still carries messages after cert rotation.
+            on_hub = self.peer(hub)
+            on_leaf = self.peer(leaf)
+            on_hub.send(b'SUB post.rotate 1\r\n')
+            on_hub.flush()
+            self.settle(on_hub, on_leaf)
+            on_leaf.send(b'PUB post.rotate 2\r\nok\r\n')
+            on_leaf.flush()
+            self.assertEqual(self.expect(on_hub, 1), [([b'MSG', b'post.rotate', b'1', b'2'], b'ok')])
+
+            # Mismatched key fails reload atomically and preserves the leaf connection.
+            hub.settings['leafnodes']['tls']['key'] = str(self.root / 'leaf2.key')
+            replace(hub.path, json.dumps(hub.settings))
+            hub.process.send_signal(signal.SIGHUP)
+            wait_sample(hub.http, 'wisp_reload_failure_total', 1)
+            self.assertEqual(hub.leafnodes(), 1)
+
+            # Updating hub CRL to revoke leaf1 disconnects leaf1 and rejects its reconnects.
+            hub.settings['leafnodes']['tls']['key'] = str(self.root / 'hub.key')
+            hub.settings['leafnodes']['tls']['crl'] = [str(self.root / 'revoke-leaf1.crl')]
+            replace(hub.path, json.dumps(hub.settings))
+            hub.process.send_signal(signal.SIGHUP)
+            wait_sample(hub.http, 'wisp_reload_success_total', 2)
+            hub.wait_leafnodes(0)
+            leaf.wait_leafnodes(0)
+            wait_sample(hub.http, 'wisp_tls_handshake_errors_total', 1)
+            self.assertEqual(hub.leafnodes(), 0)
+
+        # 2. Leaf-side CRL reload revoking the hub certificate drops the link and rejects reconnect.
+        with tempfile.TemporaryDirectory() as folder:
+            leaf_port = free_port()
+            hub = WispNode(
+                folder,
+                'hub_rev',
+                leafnodes=dict(
+                    host='127.0.0.1',
+                    port=leaf_port,
+                    tls=self.hub_tls('hub-revoked'),
+                ),
+            )
+            leaf = WispNode(
+                folder,
+                'leaf_rev',
+                leafnodes=dict(remotes=[dict(
+                    url=f'tls://127.0.0.1:{leaf_port}',
+                    tls=self.remote_tls(crl=[str(self.root / 'empty.crl')]),
+                )]),
+            )
+            for n in (hub, leaf):
+                self.stack.callback(n.close)
+                n.start()
+            hub.wait_leafnodes(1)
+            leaf.wait_leafnodes(1)
+
+            leaf.settings['leafnodes']['remotes'][0]['tls']['crl'] = [str(self.root / 'revoke-hub.crl')]
+            replace(leaf.path, json.dumps(leaf.settings))
+            leaf.process.send_signal(signal.SIGHUP)
+            wait_sample(leaf.http, 'wisp_reload_success_total', 1)
+            leaf.wait_leafnodes(0)
+            hub.wait_leafnodes(0)
+            wait_sample(leaf.http, 'wisp_tls_handshake_errors_total', 1)
+            self.assertEqual(leaf.leafnodes(), 0)
+
+    @unittest.skipUnless(NATS_SERVER, 'requires nats-server')
+    def test_nats_server_leaf_tls_interop_both_directions(self):
+        # Direction 1: Wisp leaf -> nats-server v2.14.6 hub over mTLS (INFO-then-upgrade).
+        with tempfile.TemporaryDirectory() as folder:
+            h_port, h_http, h_leaf = free_port(), free_port(), free_port()
+            hub = NatsServerNode(
+                folder,
+                'nats_tls_hub',
+                f"""
+server_name: nats_tls_hub
+listen: 127.0.0.1:{h_port}
+http: 127.0.0.1:{h_http}
+leafnodes {{
+  listen: 127.0.0.1:{h_leaf}
+  tls {{
+    cert_file: "{self.root / 'nats-hub.pem'}"
+    key_file: "{self.root / 'nats-hub.key'}"
+    ca_file: "{self.root / 'ca.pem'}"
+    verify: true
+  }}
+}}
+""",
+                port=h_port,
+                http=h_http,
+                leaf_port=h_leaf,
+            )
+            leaf = WispNode(
+                folder,
+                'wisp_tls_leaf',
+                leafnodes=dict(remotes=[dict(
+                    urls=[f'tls://127.0.0.1:{h_leaf}'],
+                    tls=self.remote_tls(client_cert='leaf2'),
+                )]),
+            )
+            self.stack.callback(hub.close)
+            self.stack.callback(leaf.close)
+            hub.start()
+            leaf.start()
+            hub.wait_leafnodes(1)
+            leaf.wait_leafnodes(1)
+
+            on_hub = self.peer(hub, headers=True)
+            on_leaf = self.peer(leaf, headers=True)
+            on_hub.send(b'SUB to.nats 1\r\n')
+            on_leaf.send(b'SUB to.wisp 1\r\n')
+            on_hub.flush()
+            on_leaf.flush()
+            self.settle(on_hub, on_leaf)
+
+            hdr = b'NATS/1.0\r\nTls: 1\r\n\r\n'
+            on_leaf.send(f'HPUB to.nats {len(hdr)} {len(hdr)+2}\r\n'.encode() + hdr + b'hi\r\n')
+            on_leaf.flush()
+            self.assertEqual(self.expect(on_hub, 1)[0][1], hdr + b'hi')
+
+            on_hub.send(f'HPUB to.wisp {len(hdr)} {len(hdr)+2}\r\n'.encode() + hdr + b'yo\r\n')
+            on_hub.flush()
+            self.assertEqual(self.expect(on_leaf, 1)[0][1], hdr + b'yo')
+
+        # Direction 2: nats-server v2.14.6 leaf -> Wisp hub over mTLS (INFO-then-upgrade).
+        with tempfile.TemporaryDirectory() as folder:
+            h_leaf = free_port()
+            l_port, l_http = free_port(), free_port()
+            hub = WispNode(
+                folder,
+                'wisp_tls_hub',
+                leafnodes=dict(
+                    host='127.0.0.1',
+                    port=h_leaf,
+                    tls=self.hub_tls(ca=str(self.root / 'ca.pem'), verify=True),
+                ),
+            )
+            leaf = NatsServerNode(
+                folder,
+                'nats_tls_leaf',
+                f"""
+server_name: nats_tls_leaf
+listen: 127.0.0.1:{l_port}
+http: 127.0.0.1:{l_http}
+leafnodes {{
+  reconnect: "1s"
+  remotes = [
+    {{
+      url: "tls://127.0.0.1:{h_leaf}"
+      tls {{
+        cert_file: "{self.root / 'nats-leaf.pem'}"
+        key_file: "{self.root / 'nats-leaf.key'}"
+        ca_file: "{self.root / 'ca.pem'}"
+      }}
+    }}
+  ]
+}}
+""",
+                port=l_port,
+                http=l_http,
+            )
+            self.stack.callback(hub.close)
+            self.stack.callback(leaf.close)
+            hub.start()
+            leaf.start()
+            hub.wait_leafnodes(1)
+            leaf.wait_leafnodes(1)
+
+            on_hub = self.peer(hub, headers=True)
+            on_leaf = self.peer(leaf, headers=True)
+            on_hub.send(b'SUB from.nats 1\r\n')
+            on_leaf.send(b'SUB from.wisp 1\r\n')
+            on_hub.flush()
+            on_leaf.flush()
+            self.settle(on_hub, on_leaf)
+
+            on_hub.send(b'PUB from.wisp 4\r\nping\r\n')
+            on_hub.flush()
+            self.assertEqual(self.expect(on_leaf, 1), [([b'MSG', b'from.wisp', b'1', b'4'], b'ping')])
+
+            on_leaf.send(b'PUB from.nats 4\r\npong\r\n')
+            on_leaf.flush()
+            self.assertEqual(self.expect(on_hub, 1), [([b'MSG', b'from.nats', b'1', b'4'], b'pong')])
+            self.assertNotIn('Incorrect Port', leaf.logs())
+
+        # Direction 3: handshake_first interop in both directions with nats-server v2.14.6.
+        with tempfile.TemporaryDirectory() as folder:
+            h_port, h_http, h_leaf = free_port(), free_port(), free_port()
+            hub = NatsServerNode(
+                folder,
+                'nats_hf_hub',
+                f"""
+server_name: nats_hf_hub
+listen: 127.0.0.1:{h_port}
+http: 127.0.0.1:{h_http}
+leafnodes {{
+  listen: 127.0.0.1:{h_leaf}
+  tls {{
+    cert_file: "{self.root / 'nats-hub.pem'}"
+    key_file: "{self.root / 'nats-hub.key'}"
+    handshake_first: true
+  }}
+}}
+""",
+                port=h_port,
+                http=h_http,
+                leaf_port=h_leaf,
+            )
+            leaf = WispNode(
+                folder,
+                'wisp_hf_leaf',
+                leafnodes=dict(remotes=[dict(
+                    url=f'tls://127.0.0.1:{h_leaf}',
+                    tls=self.remote_tls(handshake_first=True),
+                )]),
+            )
+            self.stack.callback(hub.close)
+            self.stack.callback(leaf.close)
+            hub.start()
+            leaf.start()
+            hub.wait_leafnodes(1)
+            leaf.wait_leafnodes(1)
+
+        with tempfile.TemporaryDirectory() as folder:
+            h_leaf = free_port()
+            l_port, l_http = free_port(), free_port()
+            hub = WispNode(
+                folder,
+                'wisp_hf_hub',
+                leafnodes=dict(
+                    host='127.0.0.1',
+                    port=h_leaf,
+                    tls=self.hub_tls(handshake_first=True),
+                ),
+            )
+            leaf = NatsServerNode(
+                folder,
+                'nats_hf_leaf',
+                f"""
+server_name: nats_hf_leaf
+listen: 127.0.0.1:{l_port}
+http: 127.0.0.1:{l_http}
+leafnodes {{
+  reconnect: "1s"
+  remotes = [
+    {{
+      url: "tls://127.0.0.1:{h_leaf}"
+      tls {{
+        ca_file: "{self.root / 'ca.pem'}"
+        handshake_first: true
+      }}
+    }}
+  ]
+}}
+""",
+                port=l_port,
+                http=l_http,
+            )
+            self.stack.callback(hub.close)
+            self.stack.callback(leaf.close)
+            hub.start()
+            leaf.start()
+            hub.wait_leafnodes(1)
+            leaf.wait_leafnodes(1)
 
 
 if __name__ == '__main__':
