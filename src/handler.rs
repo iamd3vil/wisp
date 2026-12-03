@@ -123,28 +123,36 @@ enum SubKind {
     Leaf,
 }
 
+/// Field order is fixed so the per-delivery counter, which every publisher
+/// to this subscription bumps, never shares a cache line with the fields
+/// those publishers only read: the read-mostly block comes first, then at
+/// least 64 bytes of fields untouched per message, then the counter.
 #[derive(Debug)]
+#[repr(C)]
 struct Subscription {
-    id: u64,
+    // Read on every delivery.
     client_id: u64,
-    sid: String,
-    subject: String,
-    queue: Option<String>,
-    sender: Sender,
+    limit: AtomicU64,
     echo: Arc<AtomicBool>,
     headers: Arc<AtomicBool>,
-    permission: Option<Arc<SubscribePermission>>,
+    sender: Sender,
     response_tracker: Option<Arc<ResponseTracker>>,
-    kind: SubKind,
-    /// Remote cluster name for leafnode subscriptions, used to avoid echoing
-    /// interest or messages back to the same remote cluster.
-    origin_cluster: Option<Arc<str>>,
     /// Queue members behind a route or leaf subscription, as advertised by
     /// `RS+` or `LS+`. Local subscriptions weigh one.
     weight: AtomicU32,
     active: AtomicBool,
+    kind: SubKind,
+    // Not touched per message; spaces the counter away from the block above.
+    id: u64,
+    permission: Option<Arc<SubscribePermission>>,
+    sid: String,
+    subject: String,
+    // Written on every delivery.
     delivered: AtomicU64,
-    limit: AtomicU64,
+    queue: Option<String>,
+    /// Remote cluster name for leafnode subscriptions, used to avoid echoing
+    /// interest or messages back to the same remote cluster.
+    origin_cluster: Option<Arc<str>>,
 }
 
 impl Subscription {
@@ -221,11 +229,44 @@ struct DispatchPlan {
     leaves: Vec<LeafDispatch>,
 }
 
+/// Interest in one (subject, queue). Most subjects only have local
+/// interest, so route and leaf interest live behind an optional box.
 #[derive(Debug, Default)]
 struct InterestEntry {
     local: usize,
+    remote: Option<Box<RemoteInterest>>,
+}
+
+#[derive(Debug, Default)]
+struct RemoteInterest {
     routes: AHashMap<u64, u32>,
     leaves: AHashMap<u64, (u32, Option<Arc<str>>)>,
+}
+
+impl InterestEntry {
+    fn routes(&self) -> impl Iterator<Item = (&u64, &u32)> {
+        self.remote.iter().flat_map(|r| r.routes.iter())
+    }
+    fn leaves(&self) -> impl Iterator<Item = (&u64, &(u32, Option<Arc<str>>))> {
+        self.remote.iter().flat_map(|r| r.leaves.iter())
+    }
+    fn has_leaves(&self) -> bool {
+        self.remote.as_ref().is_some_and(|r| !r.leaves.is_empty())
+    }
+    fn remote_mut(&mut self) -> &mut RemoteInterest {
+        self.remote.get_or_insert_with(Box::default)
+    }
+    /// Drops an emptied remote box and reports whether nothing is left.
+    fn settle(&mut self) -> bool {
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.routes.is_empty() && r.leaves.is_empty())
+        {
+            self.remote = None;
+        }
+        self.local == 0 && self.remote.is_none()
+    }
 }
 
 #[derive(Debug)]
@@ -304,10 +345,10 @@ impl RoutingTable {
             if entry.local > 0 {
                 entry.local
             } else {
-                entry.leaves.values().map(|(w, _)| *w as usize).sum()
+                entry.leaves().map(|(_, (w, _))| *w as usize).sum()
             }
         } else {
-            usize::from(entry.local > 0 || !entry.leaves.is_empty())
+            usize::from(entry.local > 0 || entry.has_leaves())
         }
     }
 
@@ -320,10 +361,9 @@ impl RoutingTable {
         // Loop-detection subjects propagate to every other leafnode regardless
         // of origin cluster so direct and multi-hop loops are always caught.
         let is_lds = subject.starts_with("$LDS.");
-        let route_total: usize = entry.routes.values().map(|&w| w as usize).sum();
+        let route_total: usize = entry.routes().map(|(_, &w)| w as usize).sum();
         let other_leaves: usize = entry
-            .leaves
-            .iter()
+            .leaves()
             .filter(|&(&lid, (_, src_cluster))| {
                 lid != peer.leaf_id
                     && (is_lds
@@ -396,12 +436,13 @@ impl RoutingTable {
                     return;
                 };
                 entry.local = entry.local.saturating_sub(1);
-                entry.local == 0 && entry.routes.is_empty() && entry.leaves.is_empty()
+                entry.settle()
             }
             InterestDelta::RouteSet(route_id, weight) => {
                 self.interest
                     .entry(key.clone())
                     .or_default()
+                    .remote_mut()
                     .routes
                     .insert(route_id, weight);
                 false
@@ -410,13 +451,16 @@ impl RoutingTable {
                 let Some(entry) = self.interest.get_mut(&key) else {
                     return;
                 };
-                entry.routes.remove(&route_id);
-                entry.local == 0 && entry.routes.is_empty() && entry.leaves.is_empty()
+                if let Some(remote) = entry.remote.as_mut() {
+                    remote.routes.remove(&route_id);
+                }
+                entry.settle()
             }
             InterestDelta::LeafSet(leaf_id, weight, origin_cluster) => {
                 self.interest
                     .entry(key.clone())
                     .or_default()
+                    .remote_mut()
                     .leaves
                     .insert(leaf_id, (weight, origin_cluster));
                 false
@@ -425,8 +469,10 @@ impl RoutingTable {
                 let Some(entry) = self.interest.get_mut(&key) else {
                     return;
                 };
-                entry.leaves.remove(&leaf_id);
-                entry.local == 0 && entry.routes.is_empty() && entry.leaves.is_empty()
+                if let Some(remote) = entry.remote.as_mut() {
+                    remote.leaves.remove(&leaf_id);
+                }
+                entry.settle()
             }
         };
         if remove_entry {
@@ -1903,6 +1949,19 @@ impl NatsServerHandler for ClientHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_counter_is_a_cache_line_away_from_fields_read_per_delivery() {
+        use std::mem::{offset_of, size_of};
+        let read_end = offset_of!(Subscription, kind) + size_of::<SubKind>();
+        let counter = offset_of!(Subscription, delivered);
+        assert!(counter - read_end >= 64, "{read_end} {counter}");
+        assert!(
+            size_of::<Subscription>() <= 176,
+            "{}",
+            size_of::<Subscription>()
+        );
+    }
     use crate::command::Origin;
 
     async fn publish(h: &ClientHandler, subject: &str, sender: &Sender) {
