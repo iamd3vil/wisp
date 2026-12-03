@@ -12,9 +12,9 @@ use tokio::net::{
     tcp::{OwnedReadHalf, OwnedWriteHalf},
 };
 use tokio_rustls::rustls::pki_types::{
-    CertificateDer, CertificateRevocationListDer, PrivateKeyDer,
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
 };
-use tokio_rustls::{TlsAcceptor, rustls, server::TlsStream};
+use tokio_rustls::{TlsAcceptor, TlsConnector, rustls, server::TlsStream};
 
 fn invalid_tls(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -136,6 +136,149 @@ impl TlsSettings {
             client_crl_hash,
             timeout: Duration::from_millis(timeout),
         }))
+    }
+}
+
+/// Skips certificate chain and hostname verification when `cluster.tls.insecure`
+/// is enabled, while still validating TLS handshake signatures.
+#[derive(Debug)]
+struct InsecureServerVerifier(rustls::crypto::WebPkiSupportedAlgorithms);
+
+impl InsecureServerVerifier {
+    fn new() -> Self {
+        Self(rustls::crypto::ring::default_provider().signature_verification_algorithms)
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for InsecureServerVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_schemes()
+    }
+}
+
+/// TLS state for cluster routes, covering both accepted and dialed connections.
+#[derive(Clone)]
+pub struct RouteTls {
+    pub acceptor: TlsAcceptor,
+    pub connector: TlsConnector,
+    pub verify: bool,
+    pub insecure: bool,
+    pub timeout: Duration,
+    pub ca_hash: Option<[u8; 32]>,
+    pub crl_hash: Option<[u8; 32]>,
+}
+
+impl RouteTls {
+    pub fn load(
+        cert: Option<&Path>,
+        key: Option<&Path>,
+        ca: Option<&Path>,
+        crl_paths: &[PathBuf],
+        verify: bool,
+        insecure: bool,
+        timeout: u64,
+    ) -> io::Result<Self> {
+        if (verify || !insecure || !crl_paths.is_empty()) && ca.is_none() {
+            return Err(invalid_tls(
+                "cluster.tls.ca is required unless verify is false and insecure is true",
+            ));
+        }
+        let (certs, key) = load_cert_and_key(cert, key)?;
+        let (roots, ca_hash) = match ca {
+            Some(ca) => {
+                let (roots, hash) = load_root_store(ca)?;
+                (Some(roots), Some(hash))
+            }
+            None => (None, None),
+        };
+        let (crls, crl_hash) = load_crls(crl_paths)?;
+
+        let server_builder = rustls::ServerConfig::builder();
+        let server_builder = if verify {
+            let verifier = build_client_verifier(
+                roots.clone().expect("validated CA for verify"),
+                crls.clone(),
+            )?;
+            server_builder.with_client_cert_verifier(verifier)
+        } else {
+            server_builder.with_no_client_auth()
+        };
+        let server_config = server_builder
+            .with_single_cert(certs.clone(), key.clone_key())
+            .map_err(invalid_tls)?;
+
+        let client_builder = rustls::ClientConfig::builder();
+        let client_builder = if insecure {
+            client_builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(InsecureServerVerifier::new()))
+        } else {
+            let mut verifier_builder = rustls::client::WebPkiServerVerifier::builder(
+                roots.expect("validated CA for server verification"),
+            );
+            if !crls.is_empty() {
+                verifier_builder = verifier_builder.with_crls(crls);
+            }
+            let verifier = verifier_builder.build().map_err(invalid_tls)?;
+            client_builder.with_webpki_verifier(verifier)
+        };
+        let client_config = client_builder
+            .with_client_auth_cert(certs, key)
+            .map_err(invalid_tls)?;
+
+        Ok(Self {
+            acceptor: TlsAcceptor::from(Arc::new(server_config)),
+            connector: TlsConnector::from(Arc::new(client_config)),
+            verify,
+            insecure,
+            timeout: Duration::from_millis(timeout),
+            ca_hash,
+            crl_hash,
+        })
+    }
+
+    /// Whether route trust policy changed and established routes must reconnect.
+    /// Certificate/key rotation alone returns false.
+    pub fn policy_changed(old: Option<&Self>, new: Option<&Self>) -> bool {
+        match (old, new) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                a.verify != b.verify
+                    || a.insecure != b.insecure
+                    || a.ca_hash != b.ca_hash
+                    || a.crl_hash != b.crl_hash
+            }
+            _ => true,
+        }
     }
 }
 
