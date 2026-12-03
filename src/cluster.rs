@@ -964,7 +964,7 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
             body,
             header_len: parsed.header_len,
             no_responders: false,
-            routed: Some(
+            origin: crate::command::Origin::Route(
                 parsed
                     .queues
                     .iter()

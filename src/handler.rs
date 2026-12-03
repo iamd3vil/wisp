@@ -1,5 +1,5 @@
 use crate::cluster::Cluster;
-use crate::command::{Publication, ServerCommand};
+use crate::command::{Origin, Publication, ServerCommand};
 use crate::dispatch_cache::DispatchCache;
 use crate::error::{ServerError, ServerResult};
 use crate::outbound::Sender;
@@ -896,13 +896,13 @@ impl NatsServerHandler for ClientHandler {
     ) -> ServerResult<()> {
         let plan = self.dispatches(subject);
         // A message from a route stops here; its queue list is authoritative.
-        let forward = payload.routed.is_none() && !plan.routes.is_empty();
+        let forward = !payload.origin.is_route() && !plan.routes.is_empty();
         // A client publisher pauses for any pressured recipient. A route
         // carries every subject from its peer, so a pause for one slow
         // subscriber holds up all traffic behind it: routes pause only for a
         // recipient within a quarter of its limits, a last chance before it
         // is disconnected as a slow consumer (nats-server never pauses them).
-        let routed = payload.routed.is_some();
+        let routed = payload.origin.is_remote();
         if self.resources.metrics.pressured.load(Ordering::Acquire) != 0 {
             let recipient = plan
                 .broadcast
@@ -963,7 +963,7 @@ impl NatsServerHandler for ClientHandler {
         // Queue groups each route was selected to deliver to.
         let mut route_queues: Vec<Vec<&str>> = Vec::new();
         for queue in &plan.queues {
-            if let Some(routed) = &payload.routed {
+            if let Some(routed) = payload.origin.queues() {
                 // Only local members exist for a routed message, and only the
                 // groups the origin selected for this server receive it.
                 let Some(name) = queue
@@ -1382,7 +1382,7 @@ mod tests {
             body: Bytes::new(),
             header_len: None,
             no_responders: true,
-            routed: None,
+            origin: Origin::Local,
         };
         h.handle_pub(1, "missing", Some("inbox"), request, &tx)
             .await
@@ -1455,7 +1455,7 @@ mod tests {
         let stalled = |h: &ClientHandler| h.stall_budget.lock().unwrap().stalled;
         let routed = Publication {
             body: Bytes::from_static(b"r"),
-            routed: Some(Vec::new()),
+            origin: Origin::Route(Vec::new()),
             ..Default::default()
         };
         h.handle_pub(7, "a", None, routed, &route).await.unwrap();
@@ -1472,7 +1472,7 @@ mod tests {
         assert!(sender.is_critical());
         let routed = Publication {
             body: Bytes::from_static(b"r"),
-            routed: Some(Vec::new()),
+            origin: Origin::Route(Vec::new()),
             ..Default::default()
         };
         h.handle_pub(7, "a", None, routed, &route).await.unwrap();
@@ -1714,7 +1714,7 @@ mod tests {
                 body: Bytes::from_static(b"x"),
                 header_len: None,
                 no_responders: false,
-                routed: Some(queues),
+                origin: Origin::Route(queues),
             };
             h.handle_pub(7, "work", None, message, &route)
                 .await

@@ -688,7 +688,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
             body,
             header_len,
             no_responders: options.is_some_and(|o| o.no_responders == Some(true)),
-            routed: None,
+            origin: crate::command::Origin::Local,
         };
         self.handler
             .handle_pub(self.id, subject, reply, payload, &self.sender_to_writer)

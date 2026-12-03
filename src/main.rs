@@ -63,6 +63,11 @@ async fn main() -> ServerResult<()> {
         nonce: None,
         cluster: runtime.config.cluster.as_ref().map(|c| c.name.clone()),
         domain: None,
+        leafnode_urls: None,
+        info_on_connect: None,
+        connect_info: None,
+        remote_account: None,
+        compression: None,
     };
     let cluster = match &runtime.config.cluster {
         Some(config) => Some(cluster::Cluster::new(

@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use std::sync::Arc;
 
 /// Commands sent internally from handler/server logic to the client connection task.
 #[derive(Debug)]
@@ -135,15 +136,51 @@ pub fn encode_message(
     buf.put_slice(b"\r\n");
 }
 
+/// Where a publication entered this server.
+#[derive(Debug, Default)]
+pub enum Origin {
+    #[default]
+    Local,
+    /// Delivered over a cluster route. Never travels a second route hop, and
+    /// only the listed queue groups receive it here (or via attached leaves).
+    Route(Vec<Bytes>),
+    /// Delivered over a leafnode connection. Forwards to local subscribers,
+    /// cluster routes, and other leafnodes outside `cluster`, for plain
+    /// interest and the listed queue groups.
+    Leaf {
+        queues: Vec<Bytes>,
+        cluster: Option<Arc<str>>,
+    },
+}
+
+impl Origin {
+    pub fn is_remote(&self) -> bool {
+        !matches!(self, Self::Local)
+    }
+    pub fn is_route(&self) -> bool {
+        matches!(self, Self::Route(_))
+    }
+    pub fn queues(&self) -> Option<&[Bytes]> {
+        match self {
+            Self::Local => None,
+            Self::Route(queues) | Self::Leaf { queues, .. } => Some(queues),
+        }
+    }
+    pub fn leaf_cluster(&self) -> Option<&str> {
+        match self {
+            Self::Leaf { cluster, .. } => cluster.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 /// Header bytes and payload share the same input allocation.
 #[derive(Debug, Default)]
 pub struct Publication {
     pub body: Bytes,
     pub header_len: Option<usize>,
     pub no_responders: bool,
-    /// Present when a route delivered this message. Routed messages never
-    /// travel a second hop, and only the listed queue groups receive them here.
-    pub routed: Option<Vec<Bytes>>,
+    pub origin: Origin,
 }
 impl From<Bytes> for Publication {
     fn from(body: Bytes) -> Self {
