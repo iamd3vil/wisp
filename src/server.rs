@@ -105,6 +105,7 @@ impl NatsServer<crate::handler::ClientHandler> {
             self.runtime_snapshot.clone(),
             self.directory.clone(),
             self.cluster.clone(),
+            self.leafnodes_handle.clone(),
             self.clients.clone(),
         )
     }

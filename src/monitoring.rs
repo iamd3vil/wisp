@@ -121,7 +121,7 @@ fn route_request(
         "/subsz" => json_response(handle_subsz(state, &query), &query),
         "/routez" => json_response(handle_routez(state, &query), &query),
         "/accountz" => json_response(handle_accountz(state, &query), &query),
-        "/leafz" => json_response(Ok(handle_leafz(state)), &query),
+        "/leafz" => json_response(handle_leafz(state, &query), &query),
         "/gatewayz" => json_response(Ok(handle_gatewayz(state)), &query),
         _ => ("404 Not Found", "not found\n".into(), "text/plain"),
     }
@@ -314,6 +314,30 @@ struct ClusterVarz {
 }
 
 #[derive(Serialize)]
+struct LeafRemoteVarz {
+    local_account: String,
+    urls: Vec<String>,
+}
+
+#[derive(Serialize, Default)]
+struct LeafVarz {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_timeout: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tls_timeout: Option<f64>,
+    #[serde(skip_serializing_if = "is_false")]
+    tls_required: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    tls_verify: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    remotes: Vec<LeafRemoteVarz>,
+}
+
+#[derive(Serialize)]
 struct TypeStats {
     clients: u64,
     routes: u64,
@@ -351,7 +375,7 @@ struct Varz {
     max_pending: usize,
     cluster: ClusterVarz,
     gateway: EmptyObj,
-    leaf: EmptyObj,
+    leaf: LeafVarz,
     mqtt: EmptyObj,
     websocket: EmptyObj,
     jetstream: EmptyObj,
@@ -414,6 +438,46 @@ fn handle_varz(state: &MonitorState, local_addr: SocketAddr) -> Result<Varz, Str
             urls: Vec::new(),
         },
     };
+    let leaf = match &rt.config.leafnodes {
+        Some(l) => {
+            let listening = l.listen_enabled();
+            let auth_timeout = l
+                .authorization
+                .as_ref()
+                .and_then(|a| a.timeout_ms)
+                .unwrap_or(rt.config.auth_timeout_ms) as f64
+                / 1000.0;
+            let tls_timeout = l
+                .tls
+                .as_ref()
+                .and_then(|t| t.timeout_ms)
+                .unwrap_or(rt.config.tls_timeout_ms) as f64
+                / 1000.0;
+            let remotes = l
+                .remotes
+                .iter()
+                .map(|r| LeafRemoteVarz {
+                    local_account: r.local_account().to_owned(),
+                    urls: r
+                        .all_urls()
+                        .into_iter()
+                        .filter_map(crate::config::parse_leaf_url)
+                        .map(|u| u.host_port())
+                        .collect(),
+                })
+                .collect();
+            LeafVarz {
+                host: listening.then(|| l.listen_host().to_owned()),
+                port: listening.then(|| l.listen_port()),
+                auth_timeout: listening.then_some(auth_timeout),
+                tls_timeout: listening.then_some(tls_timeout),
+                tls_required: listening && l.tls.is_some(),
+                tls_verify: listening && l.tls.as_ref().is_some_and(|t| t.verify),
+                remotes,
+            }
+        }
+        None => LeafVarz::default(),
+    };
     let slow_total = metrics.slow_consumers_total();
     let slow_routes = metrics.slow_routes.load(Ordering::Relaxed);
     let slow_clients = slow_total.saturating_sub(slow_routes);
@@ -444,7 +508,7 @@ fn handle_varz(state: &MonitorState, local_addr: SocketAddr) -> Result<Varz, Str
         max_pending: rt.config.max_pending_bytes,
         cluster,
         gateway: EmptyObj {},
-        leaf: EmptyObj {},
+        leaf,
         mqtt: EmptyObj {},
         websocket: EmptyObj {},
         jetstream: EmptyObj {},
@@ -460,7 +524,7 @@ fn handle_varz(state: &MonitorState, local_addr: SocketAddr) -> Result<Varz, Str
         total_connections: metrics.accepted.load(Ordering::Relaxed),
         routes: metrics.routes.load(Ordering::Relaxed),
         remotes: 0,
-        leafnodes: 0,
+        leafnodes: metrics.leafnodes.load(Ordering::Relaxed),
         in_msgs: metrics.publications.load(Ordering::Relaxed),
         in_bytes: metrics.publication_bytes.load(Ordering::Relaxed),
         in_client_msgs: metrics.client_publications.load(Ordering::Relaxed),
@@ -1068,7 +1132,10 @@ fn handle_accountz(
             expired: false,
             complete: true,
             jetstream_enabled: false,
-            leafnode_connections: 0,
+            leafnode_connections: state
+                .leafnodes
+                .as_ref()
+                .map_or(0, |l| l.count_for_account(acc)),
             client_connections: state.clients.open_count_for_account(acc),
             subscriptions: stats.num_subscriptions,
             sublist_stats: SublistStatsJson::from(&stats),
@@ -1096,22 +1163,79 @@ fn handle_accountz(
 }
 
 #[derive(Serialize)]
+struct LeafInfo {
+    id: u64,
+    name: String,
+    is_spoke: bool,
+    account: String,
+    ip: String,
+    port: u16,
+    in_msgs: u64,
+    out_msgs: u64,
+    in_bytes: u64,
+    out_bytes: u64,
+    subscriptions: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subscriptions_list: Option<Vec<String>>,
+    compression: &'static str,
+}
+
+#[derive(Serialize)]
 struct Leafz {
     server_id: String,
     now: String,
     leafnodes: usize,
-    leafs: Vec<EmptyObj>,
+    leafs: Vec<LeafInfo>,
 }
 
-fn handle_leafz(state: &MonitorState) -> Leafz {
+fn handle_leafz(state: &MonitorState, query: &BTreeMap<String, String>) -> Result<Leafz, String> {
     state.record_http_request("/leafz");
+    let show_subs = match query.get("subs") {
+        None => false,
+        Some(val) => parse_bool(val).ok_or_else(|| format!("invalid subs option: {val}"))?,
+    };
+    let acc_filter = query.get("acc").filter(|s| !s.is_empty());
     let server_id = state.runtime.read().unwrap().server_info.server_id.clone();
-    Leafz {
+
+    let leafs: Vec<LeafInfo> = match &state.leafnodes {
+        Some(leafnodes) => leafnodes
+            .leaf_snapshots()
+            .into_iter()
+            .filter(|l| acc_filter.is_none_or(|acc| &l.account == acc))
+            .map(|l| {
+                let subs = state
+                    .accounts
+                    .get(&l.account)
+                    .map(|h| h.leaf_subscriptions(l.leaf_id))
+                    .unwrap_or_default();
+                let sub_count = subs.len();
+                let subscriptions_list = (show_subs && !subs.is_empty()).then_some(subs);
+                LeafInfo {
+                    id: l.id,
+                    name: l.name,
+                    is_spoke: l.is_spoke,
+                    account: l.account,
+                    ip: l.ip,
+                    port: l.port,
+                    in_msgs: l.in_msgs,
+                    out_msgs: l.out_msgs,
+                    in_bytes: l.in_bytes,
+                    out_bytes: l.out_bytes,
+                    subscriptions: sub_count,
+                    subscriptions_list,
+                    compression: "off",
+                }
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+
+    Ok(Leafz {
         server_id,
         now: format_rfc3339(SystemTime::now()),
-        leafnodes: 0,
-        leafs: Vec::new(),
-    }
+        leafnodes: leafs.len(),
+        leafs,
+    })
 }
 
 #[derive(Serialize)]

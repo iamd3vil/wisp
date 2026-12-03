@@ -6,10 +6,12 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import unittest
 from cluster_integration import cluster as wisp_cluster
 from compatibility_integration import Peer
+from leafnode_integration import NatsServerNode, WispNode
 from monitoring_integration import free_port, get
 from operations_integration import configured
 
@@ -577,6 +579,267 @@ class NatsMonitoringTests(unittest.TestCase):
         )
         slow_entry = next(c for c in closed['connections'] if c.get('name') == 'slow-sub')
         self.assertTrue(slow_entry['reason'].startswith('Slow Consumer:'), slow_entry)
+
+    def test_leafz_and_varz_with_wisp_leaf(self):
+        leaf_secret = 'leaf-monitor-secret-999'
+        with tempfile.TemporaryDirectory() as folder:
+            leaf_port = free_port()
+            hub = WispNode(
+                folder,
+                'hub',
+                security=dict(users=[dict(user='hc', password='hp', account='HUB_ACC')]),
+                leafnodes=dict(
+                    host='127.0.0.1',
+                    port=leaf_port,
+                    authorization=dict(users=[
+                        dict(user='edge', password=leaf_secret, account='HUB_ACC'),
+                    ]),
+                ),
+            )
+            leaf = WispNode(
+                folder,
+                'leaf',
+                security=dict(users=[dict(user='lc', password='lp', account='LEAF_ACC')]),
+                leafnodes=dict(remotes=[dict(
+                    url=f'nats-leaf://edge:{leaf_secret}@127.0.0.1:{leaf_port}',
+                    account='LEAF_ACC',
+                )]),
+            )
+            self.stack.callback(hub.close)
+            self.stack.callback(leaf.close)
+            hub.start()
+            leaf.start()
+            hub.wait_leafnodes(1)
+            leaf.wait_leafnodes(1)
+
+            c_hub = self.peer(hub.port, **{'user': 'hc', 'pass': 'hp'})
+            c_leaf = self.peer(leaf.port, **{'user': 'lc', 'pass': 'lp'})
+            c_hub.send(b'SUB hub.topic 1\r\nSUB hub.q workers 2\r\n')
+            c_leaf.send(b'SUB leaf.topic 1\r\n')
+            c_hub.flush()
+            c_leaf.flush()
+
+            # Wait until subscriptions propagate to both sides.
+            hub_lz = wait_json(
+                hub.http,
+                '/leafz?subs=1',
+                lambda d: d['leafnodes'] == 1
+                and 'leaf.topic' in (d['leafs'][0].get('subscriptions_list') or []),
+                message='expected hub /leafz?subs=1 to report leaf.topic',
+            )
+            leaf_lz = wait_json(
+                leaf.http,
+                '/leafz?subs=1',
+                lambda d: d['leafnodes'] == 1
+                and 'hub.topic' in (d['leafs'][0].get('subscriptions_list') or [])
+                and 'hub.q' in (d['leafs'][0].get('subscriptions_list') or []),
+                message='expected leaf /leafz?subs=1 to report hub.topic and hub.q',
+            )
+
+            # Send bidirectional messages to exercise batched in/out counters.
+            for _ in range(3):
+                c_leaf.send(b'PUB hub.topic 5\r\nhello\r\n')
+            c_leaf.flush()
+            self.assertEqual(len(c_hub.flush()), 3)
+            for _ in range(2):
+                c_hub.send(b'PUB leaf.topic 4\r\npong\r\n')
+            c_hub.flush()
+            self.assertEqual(len(c_leaf.flush()), 2)
+
+            hub_lz = wait_json(
+                hub.http,
+                '/leafz?subs=1',
+                lambda d: d['leafs'][0]['in_msgs'] == 3 and d['leafs'][0]['out_msgs'] == 2,
+                message='expected hub /leafz traffic counters to settle',
+            )
+            leaf_lz = wait_json(
+                leaf.http,
+                '/leafz?subs=1',
+                lambda d: d['leafs'][0]['in_msgs'] == 2 and d['leafs'][0]['out_msgs'] == 3,
+                message='expected leaf /leafz traffic counters to settle',
+            )
+
+            hl = hub_lz['leafs'][0]
+            self.assertEqual(hl['name'], 'Wisp')
+            self.assertFalse(hl['is_spoke'])
+            self.assertEqual(hl['account'], 'HUB_ACC')
+            self.assertEqual(hl['ip'], '127.0.0.1')
+            self.assertGreater(hl['port'], 0)
+            self.assertEqual(hl['in_bytes'], 15)
+            self.assertEqual(hl['out_bytes'], 8)
+            self.assertEqual(hl['subscriptions'], len(hl['subscriptions_list']))
+            self.assertEqual(hl['compression'], 'off')
+            self.assertNotIn('rtt', hl)
+
+            ll = leaf_lz['leafs'][0]
+            self.assertEqual(ll['name'], 'Wisp')
+            self.assertTrue(ll['is_spoke'])
+            self.assertEqual(ll['account'], 'LEAF_ACC')
+            self.assertEqual(ll['ip'], '127.0.0.1')
+            self.assertEqual(ll['port'], leaf_port)
+            self.assertEqual(ll['in_bytes'], 8)
+            self.assertEqual(ll['out_bytes'], 15)
+            self.assertEqual(ll['subscriptions'], len(ll['subscriptions_list']))
+            self.assertEqual(ll['compression'], 'off')
+            self.assertNotIn('rtt', ll)
+
+            # Without subs=1, subscriptions_list is omitted; invalid subs returns 400.
+            hub_no_subs = get_json(hub.http, '/leafz')
+            self.assertNotIn('subscriptions_list', hub_no_subs['leafs'][0])
+            self.assertEqual(get(hub.http, '/leafz?subs=detail')[0], 400)
+            self.assertEqual(get(hub.http, '/leafz?subs=bogus')[0], 400)
+            self.assertEqual(get_json(hub.http, '/leafz?acc=HUB_ACC')['leafnodes'], 1)
+            self.assertEqual(get_json(hub.http, '/leafz?acc=%24G')['leafnodes'], 0)
+
+            # /varz reflects leafnodes count and leaf config without leaking credentials.
+            hub_varz = get_json(hub.http, '/varz')
+            self.assertEqual(hub_varz['leafnodes'], 1)
+            self.assertEqual(hub_varz['leaf']['host'], '127.0.0.1')
+            self.assertEqual(hub_varz['leaf']['port'], leaf_port)
+            leaf_varz = get_json(leaf.http, '/varz')
+            self.assertEqual(leaf_varz['leafnodes'], 1)
+            self.assertEqual(leaf_varz['leaf']['remotes'], [
+                {'local_account': 'LEAF_ACC', 'urls': [f'127.0.0.1:{leaf_port}']},
+            ])
+
+            # /accountz reflects per-account leafnode_connections.
+            self.assertEqual(
+                get_json(hub.http, '/accountz?acc=HUB_ACC')['account_detail']['leafnode_connections'],
+                1,
+            )
+            self.assertEqual(
+                get_json(hub.http, '/accountz?acc=%24G')['account_detail']['leafnode_connections'],
+                0,
+            )
+
+            for port in (hub.http, leaf.http):
+                for ep in ('/varz', '/leafz', '/leafz?subs=1'):
+                    _, _, body = get(port, ep)
+                    self.assertNotIn(leaf_secret, body, ep)
+
+    @unittest.skipUnless(NATS_SERVER, 'nats-server binary not found')
+    def test_leafz_shape_matches_nats_server_with_nats_leaf_attached(self):
+        with tempfile.TemporaryDirectory() as folder:
+            w_leaf_port = free_port()
+            w_hub = WispNode(folder, 'wisp_hub', leaf_port=w_leaf_port)
+            nl1_port, nl1_http = free_port(), free_port()
+            nats_leaf_for_wisp = NatsServerNode(
+                folder,
+                'nats_leaf_1',
+                f"""
+server_name: nats_leaf_1
+listen: 127.0.0.1:{nl1_port}
+http: 127.0.0.1:{nl1_http}
+leafnodes {{
+  reconnect: "1s"
+  remotes = [ {{ url: "nats-leaf://127.0.0.1:{w_leaf_port}" }} ]
+}}
+""",
+                port=nl1_port,
+                http=nl1_http,
+            )
+
+            nh_port, nh_http, nh_leaf = free_port(), free_port(), free_port()
+            nats_hub = NatsServerNode(
+                folder,
+                'nats_hub',
+                f"""
+server_name: nats_hub
+listen: 127.0.0.1:{nh_port}
+http: 127.0.0.1:{nh_http}
+leafnodes {{ listen: 127.0.0.1:{nh_leaf} }}
+""",
+                port=nh_port,
+                http=nh_http,
+                leaf_port=nh_leaf,
+            )
+            nl2_port, nl2_http = free_port(), free_port()
+            nats_leaf_for_nats = NatsServerNode(
+                folder,
+                'nats_leaf_2',
+                f"""
+server_name: nats_leaf_2
+listen: 127.0.0.1:{nl2_port}
+http: 127.0.0.1:{nl2_http}
+leafnodes {{
+  reconnect: "1s"
+  remotes = [ {{ url: "nats-leaf://127.0.0.1:{nh_leaf}" }} ]
+}}
+""",
+                port=nl2_port,
+                http=nl2_http,
+            )
+
+            for node in (w_hub, nats_leaf_for_wisp, nats_hub, nats_leaf_for_nats):
+                self.stack.callback(node.close)
+                node.start()
+            w_hub.wait_leafnodes(1)
+            nats_leaf_for_wisp.wait_leafnodes(1)
+            nats_hub.wait_leafnodes(1)
+            nats_leaf_for_nats.wait_leafnodes(1)
+
+            # Subscribe and exchange one message on both topologies.
+            for hub_port, leaf_port_c in ((w_hub.port, nl1_port), (nh_port, nl2_port)):
+                ch = self.peer(hub_port)
+                cl = self.peer(leaf_port_c)
+                ch.send(b'SUB to.hub 1\r\n')
+                cl.send(b'SUB to.leaf 1\r\n')
+                ch.flush()
+                cl.flush()
+                time.sleep(0.15)
+                cl.send(b'PUB to.hub 5\r\nhello\r\n')
+                cl.flush()
+                self.assertEqual(len(ch.flush()), 1)
+                ch.send(b'PUB to.leaf 5\r\nworld\r\n')
+                ch.flush()
+                self.assertEqual(len(cl.flush()), 1)
+
+            w_lz = wait_json(
+                w_hub.http,
+                '/leafz?subs=1',
+                lambda d: d['leafnodes'] == 1
+                and d['leafs'][0]['in_msgs'] >= 1
+                and d['leafs'][0]['out_msgs'] >= 1
+                and 'to.leaf' in (d['leafs'][0].get('subscriptions_list') or []),
+                message='expected wisp hub /leafz?subs=1 to reflect nats-server leaf',
+            )
+            n_lz = wait_json(
+                nats_hub.http,
+                '/leafz?subs=1',
+                lambda d: d['leafnodes'] == 1
+                and d['leafs'][0]['in_msgs'] >= 1
+                and d['leafs'][0]['out_msgs'] >= 1
+                and 'to.leaf' in (d['leafs'][0].get('subscriptions_list') or []),
+                message='expected nats hub /leafz?subs=1 to reflect nats-server leaf',
+            )
+
+            # Top-level and per-leaf keys/types must be a compatible subset of nats-server v2.14.6.
+            self.assertEqual(set(w_lz.keys()), set(n_lz.keys()))
+            wl, nl = w_lz['leafs'][0], n_lz['leafs'][0]
+            self.assertEqual(wl['name'], 'nats_leaf_1')
+            self.assertFalse(wl['is_spoke'])
+            self.assertEqual(wl['account'], '$G')
+            self.assertTrue(
+                set(wl.keys()).issubset(set(nl.keys())),
+                f'unexpected /leafz entry keys: {set(wl.keys()) - set(nl.keys())}',
+            )
+            for k in set(wl.keys()) & set(nl.keys()):
+                self.assertEqual(type(wl[k]), type(nl[k]), f'/leafz key {k!r}')
+
+            # /varz['leaf'] keys/types must also be a compatible subset of nats-server v2.14.6.
+            w_varz = get_json(w_hub.http, '/varz')
+            n_varz = get_json(nats_hub.http, '/varz')
+            self.assertEqual(w_varz['leafnodes'], 1)
+            self.assertEqual(n_varz['leafnodes'], 1)
+            self.assertTrue(
+                set(w_varz['leaf'].keys()).issubset(set(n_varz['leaf'].keys())),
+                f'unexpected /varz.leaf keys: {set(w_varz["leaf"].keys()) - set(n_varz["leaf"].keys())}',
+            )
+            for k in set(w_varz['leaf'].keys()) & set(n_varz['leaf'].keys()):
+                wt, nt = type(w_varz['leaf'][k]), type(n_varz['leaf'][k])
+                if wt in (int, float) and nt in (int, float):
+                    continue
+                self.assertEqual(wt, nt, f'/varz.leaf key {k!r}')
 
 
 def _http_ok(port, path):

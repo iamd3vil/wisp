@@ -14,10 +14,12 @@ use crate::config::{
 use crate::error::{ServerError, ServerResult};
 use crate::handler::NatsServerHandler;
 use crate::heartbeat::Heartbeat;
+use crate::monitor_state::ConnStats;
 use crate::outbound::{self, CloseReason, Sender};
 use crate::protocol::{self, ConnectOptions, ServerInfo};
 use crate::security::Security;
 use crate::transport::{LeafClientTls, LeafTls, TlsSettings};
+use ahash::AHashMap;
 use bytes::{Bytes, BytesMut};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -209,6 +211,33 @@ impl LeafAuth {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct LeafSnapshot {
+    pub id: u64,
+    pub leaf_id: u64,
+    pub name: String,
+    pub is_spoke: bool,
+    pub account: String,
+    pub ip: String,
+    pub port: u16,
+    pub in_msgs: u64,
+    pub out_msgs: u64,
+    pub in_bytes: u64,
+    pub out_bytes: u64,
+}
+
+struct LeafEntry {
+    id: u64,
+    leaf_id: u64,
+    name: String,
+    is_spoke: bool,
+    account: String,
+    ip: String,
+    port: u16,
+    sender: Sender,
+    stats: Arc<ConnStats>,
+}
+
 pub struct LeafNodes {
     pub config: LeafNodesConfig,
     pub server_id: String,
@@ -222,6 +251,7 @@ pub struct LeafNodes {
     server_revoke: tokio::sync::watch::Sender<u64>,
     remote_tls: Vec<RwLock<Option<LeafClientTls>>>,
     remote_revokes: Vec<tokio::sync::watch::Sender<u64>>,
+    leaves: Mutex<AHashMap<u64, LeafEntry>>,
     next_connection: AtomicU64,
     resources: Arc<crate::resources::Resources>,
 }
@@ -255,10 +285,59 @@ impl LeafNodes {
             server_revoke,
             remote_tls,
             remote_revokes,
+            leaves: Mutex::new(AHashMap::new()),
             config,
             next_connection: AtomicU64::new(1),
             resources,
         })
+    }
+
+    fn register_leaf(&self, entry: LeafEntry) {
+        self.leaves.lock().unwrap().insert(entry.id, entry);
+        self.resources
+            .metrics
+            .leafnodes
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn unregister_leaf(&self, id: u64) {
+        if self.leaves.lock().unwrap().remove(&id).is_some() {
+            self.resources
+                .metrics
+                .leafnodes
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn leaf_snapshots(&self) -> Vec<LeafSnapshot> {
+        let leaves = self.leaves.lock().unwrap();
+        let mut out: Vec<LeafSnapshot> = leaves
+            .values()
+            .map(|l| LeafSnapshot {
+                id: l.id,
+                leaf_id: l.leaf_id,
+                name: l.name.clone(),
+                is_spoke: l.is_spoke,
+                account: l.account.clone(),
+                ip: l.ip.clone(),
+                port: l.port,
+                in_msgs: l.stats.in_msgs(),
+                out_msgs: l.sender.out_msgs(),
+                in_bytes: l.stats.in_bytes(),
+                out_bytes: l.sender.out_bytes(),
+            })
+            .collect();
+        out.sort_by_key(|l| l.id);
+        out
+    }
+
+    pub fn count_for_account(&self, account: &str) -> usize {
+        self.leaves
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|l| l.account == account)
+            .count()
     }
 
     pub fn update_security(&self, security: Arc<Security>) {
@@ -468,6 +547,7 @@ async fn accept_leaf<H: NatsServerHandler + Clone>(
     if stream.set_nodelay(true).is_err() {
         return Outcome::Failed;
     }
+    let peer = peer_addr(&stream);
     let connection = leafnodes.next_connection.fetch_add(1, Ordering::Relaxed);
     let mut revoke = leafnodes.subscribe_server_revoke();
     revoke.borrow_and_update();
@@ -507,6 +587,7 @@ async fn accept_leaf<H: NatsServerHandler + Clone>(
             leafnodes,
             accounts,
             connection,
+            peer,
             read_half,
             write_half,
             Mode::Accept {
@@ -528,6 +609,7 @@ async fn accept_leaf<H: NatsServerHandler + Clone>(
             leafnodes,
             accounts,
             connection,
+            peer,
             read_half,
             write_half,
             Mode::Accept {
@@ -539,6 +621,13 @@ async fn accept_leaf<H: NatsServerHandler + Clone>(
             revoke,
         )
         .await
+    }
+}
+
+fn peer_addr(stream: &TcpStream) -> (String, u16) {
+    match stream.peer_addr() {
+        Ok(addr) => (addr.ip().to_string(), addr.port()),
+        Err(_) => (String::new(), 0),
     }
 }
 
@@ -706,6 +795,7 @@ async fn solicit_leaf<H: NatsServerHandler + Clone>(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     mut revoke: tokio::sync::watch::Receiver<u64>,
 ) -> Outcome {
+    let peer = peer_addr(&stream);
     let connection = leafnodes.next_connection.fetch_add(1, Ordering::Relaxed);
     revoke.borrow_and_update();
     let tls = leafnodes.remote_tls(remote_index);
@@ -815,6 +905,7 @@ async fn solicit_leaf<H: NatsServerHandler + Clone>(
             leafnodes,
             accounts,
             connection,
+            peer,
             read_half,
             write_half,
             Mode::Solicit(Box::new(SolicitMode {
@@ -836,6 +927,7 @@ async fn solicit_leaf<H: NatsServerHandler + Clone>(
             leafnodes,
             accounts,
             connection,
+            peer,
             read_half,
             write_half,
             Mode::Solicit(Box::new(SolicitMode {
@@ -881,6 +973,7 @@ async fn run_leaf<R, W, H>(
     leafnodes: Arc<LeafNodes>,
     accounts: Arc<Accounts<H>>,
     connection: u64,
+    peer: (String, u16),
     reader: R,
     writer: W,
     mode: Mode,
@@ -894,6 +987,7 @@ where
     W: AsyncWriteExt + Unpin + Send + 'static,
     H: NatsServerHandler + Clone,
 {
+    let stats = Arc::new(ConnStats::new(leafnodes.resources.metrics.elapsed_nanos()));
     let (sender, mut receiver) = outbound::instrumented_channel(
         u64::MAX / 2 - connection,
         settings.limits,
@@ -914,6 +1008,9 @@ where
         sender: sender.clone(),
         mode,
         encrypted,
+        peer_ip: peer.0,
+        peer_port: peer.1,
+        stats,
         settings,
         connection,
         reader,
@@ -998,6 +1095,9 @@ struct Session<'a, R: AsyncRead + Unpin, H: NatsServerHandler + Clone> {
     sender: Sender,
     mode: Mode,
     encrypted: bool,
+    peer_ip: String,
+    peer_port: u16,
+    stats: Arc<ConnStats>,
     settings: LeafSettings,
     connection: u64,
     reader: R,
@@ -1032,11 +1132,7 @@ impl<R: AsyncRead + Unpin, H: NatsServerHandler + Clone> Session<'_, R, H> {
         self.flush();
         if self.registered {
             self.registered = false;
-            self.leafnodes
-                .resources
-                .metrics
-                .leafnodes
-                .fetch_sub(1, Ordering::Relaxed);
+            self.leafnodes.unregister_leaf(self.connection);
             if let Some(handler) = self.handler.take() {
                 handler.disconnect(self.leaf_id);
             }
@@ -1179,23 +1275,36 @@ impl<R: AsyncRead + Unpin, H: NatsServerHandler + Clone> Session<'_, R, H> {
             .cluster
             .or_else(|| options.server_id.clone())
             .map(Arc::from);
+        let peer_name = options
+            .name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| options.server_id.clone())
+            .unwrap_or_else(|| format!("leaf-{}", self.connection));
         let remote_id = options
             .server_id
             .or(options.name)
             .unwrap_or_else(|| format!("leaf-{}", self.connection));
 
         let local_handler = (*shared).clone();
+        local_handler.attach_stats(self.stats.clone());
         local_handler.leaf_register(self.leaf_id, origin_cluster.clone(), &self.sender);
         self.handler = Some(local_handler);
         self.account_name = Some(account.clone());
         self.origin_cluster = origin_cluster;
         self.remote_id = Some(remote_id.clone());
         self.registered = true;
-        self.leafnodes
-            .resources
-            .metrics
-            .leafnodes
-            .fetch_add(1, Ordering::Relaxed);
+        self.leafnodes.register_leaf(LeafEntry {
+            id: self.connection,
+            leaf_id: self.leaf_id,
+            name: peer_name,
+            is_spoke: false,
+            account: account.clone(),
+            ip: self.peer_ip.clone(),
+            port: self.peer_port,
+            sender: self.sender.clone(),
+            stats: self.stats.clone(),
+        });
         info!(
             remote = remote_id,
             account,
@@ -1327,18 +1436,30 @@ impl<R: AsyncRead + Unpin, H: NatsServerHandler + Clone> Session<'_, R, H> {
             .cluster
             .unwrap_or_else(|| info.server_id.clone())
             .into();
+        let peer_name = if info.server_name.is_empty() {
+            info.server_id.clone()
+        } else {
+            info.server_name.clone()
+        };
         let local_handler = (*shared).clone();
+        local_handler.attach_stats(self.stats.clone());
         local_handler.leaf_register(self.leaf_id, Some(origin_cluster.clone()), &self.sender);
         self.handler = Some(local_handler);
         self.account_name = Some(local_account.clone());
         self.origin_cluster = Some(origin_cluster);
         self.remote_id = Some(info.server_id.clone());
         self.registered = true;
-        self.leafnodes
-            .resources
-            .metrics
-            .leafnodes
-            .fetch_add(1, Ordering::Relaxed);
+        self.leafnodes.register_leaf(LeafEntry {
+            id: self.connection,
+            leaf_id: self.leaf_id,
+            name: peer_name,
+            is_spoke: true,
+            account: local_account.clone(),
+            ip: self.peer_ip.clone(),
+            port: self.peer_port,
+            sender: self.sender.clone(),
+            stats: self.stats.clone(),
+        });
 
         for item in deferred {
             let handler = self.handler.as_ref().expect("registered");

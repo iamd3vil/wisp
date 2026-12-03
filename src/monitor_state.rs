@@ -3,6 +3,7 @@
 use crate::cluster::{Accounts, Cluster};
 use crate::config::Config;
 use crate::handler::ClientHandler;
+use crate::leafnode::LeafNodes;
 use crate::outbound::{CloseReason, Sender};
 use crate::protocol::ServerInfo;
 use crate::resources::Resources;
@@ -454,6 +455,7 @@ pub struct MonitorState {
     pub runtime: Arc<RwLock<RuntimeSnapshot>>,
     pub accounts: Arc<Accounts<ClientHandler>>,
     pub cluster: Option<Arc<Cluster>>,
+    pub leafnodes: Option<Arc<LeafNodes>>,
     pub clients: Arc<ClientRegistry>,
     http_req_stats: Mutex<BTreeMap<String, u64>>,
     cpu_sampler: Mutex<CpuSampler>,
@@ -465,6 +467,7 @@ impl MonitorState {
         runtime: Arc<RwLock<RuntimeSnapshot>>,
         accounts: Arc<Accounts<ClientHandler>>,
         cluster: Option<Arc<Cluster>>,
+        leafnodes: Option<Arc<LeafNodes>>,
         clients: Arc<ClientRegistry>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -472,6 +475,7 @@ impl MonitorState {
             runtime,
             accounts,
             cluster,
+            leafnodes,
             clients,
             http_req_stats: Mutex::new(BTreeMap::new()),
             cpu_sampler: Mutex::new(CpuSampler::new()),

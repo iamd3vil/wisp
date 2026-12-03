@@ -900,6 +900,20 @@ impl ClientHandler {
         out
     }
 
+    pub fn leaf_subscriptions(&self, leaf_id: u64) -> Vec<String> {
+        let routing = self.routing.read().unwrap();
+        let Some(sids) = routing.by_client.get(&leaf_id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = sids
+            .values()
+            .filter_map(|id| routing.subscriptions.get(id))
+            .map(|sub| sub.subject.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
     pub fn sublist_stats(&self) -> SublistStats {
         let generation = self.generation.load(Ordering::Acquire);
         let (num_subscriptions, num_inserts, num_removes) = {
