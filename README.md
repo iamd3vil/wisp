@@ -41,8 +41,9 @@ Then point any NATS client at `nats://127.0.0.1:4222`. The server binds
 - Leaf node hub listeners and solicited remotes with per-account binding,
   interest and queue group propagation (preferring local and cluster members),
   `$LDS.` loop detection, and automatic reconnection. Tested in both directions
-  against `nats-server` v2.14.6. Leafnode links are plaintext (no TLS yet) and uncompressed.
-  See [leaf nodes](docs/leafnodes.md).
+  against `nats-server` v2.14.6. Leafnode links support TLS and mutual TLS
+  (standard upgrade or handshake-first, with CRLs and SIGHUP certificate
+  rotation) and are uncompressed. See [leaf nodes](docs/leafnodes.md).
 - Prometheus metrics, health probes, and `nats-server`-compatible HTTP JSON
   monitoring (`/varz`, `/connz`, `/subsz`, `/routez`, `/accountz`, `/leafz`,
   `/gatewayz`), config files in JSON, TOML or HUML, reload on SIGHUP (including

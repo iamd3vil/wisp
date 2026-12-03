@@ -26,6 +26,12 @@ host = "127.0.0.1"
 port = 7422
 advertise = "10.0.0.1:7422"
 
+[leafnodes.tls]
+cert = "certs/leaf-hub.pem"
+key = "certs/leaf-hub.key"
+ca = "certs/leaf-ca.pem"
+verify = true
+
 [[leafnodes.authorization.users]]
 user = "edge-a"
 password = "use-a-secret-manager"
@@ -37,8 +43,13 @@ host = "127.0.0.1"
 port = 4223
 
 [[leafnodes.remotes]]
-urls = ["nats-leaf://edge-a:use-a-secret-manager@10.0.0.1:7422"]
+urls = ["tls://edge-a:use-a-secret-manager@10.0.0.1:7422"]
 account = "local_orders"
+
+[leafnodes.remotes.tls]
+ca = "certs/leaf-ca.pem"
+cert = "certs/leaf-edge.pem"
+key = "certs/leaf-edge.key"
 ```
 
 | Key | Environment | Default | Meaning |
@@ -46,22 +57,89 @@ account = "local_orders"
 | `leafnodes.host` | `WISP_LEAFNODES_HOST` | `0.0.0.0` (when listening) | Leafnode listener bind IP |
 | `leafnodes.port` | `WISP_LEAFNODES_PORT` | `7422` (when listening) | Leafnode listener port |
 | `leafnodes.advertise` | `WISP_LEAFNODES_ADVERTISE` | `host:port` | Address published in `INFO.leafnode_urls` and `INFO.ip` |
+| `leafnodes.tls.cert` | `WISP_LEAFNODES_TLS_CERT` | none | PEM certificate chain for accepted leaf connections |
+| `leafnodes.tls.key` | `WISP_LEAFNODES_TLS_KEY` | none | PEM private key matching `leafnodes.tls.cert` |
+| `leafnodes.tls.ca` | `WISP_LEAFNODES_TLS_CA` | none | PEM CA bundle used to verify leaf client certificates when `verify` is `true` |
+| `leafnodes.tls.crl` | `WISP_LEAFNODES_TLS_CRL` (comma-separated) | none | PEM CRL files checked for incoming leaf client certificates |
+| `leafnodes.tls.verify` | `WISP_LEAFNODES_TLS_VERIFY` | `false` | Require and verify client certificates on accepted leaf connections |
+| `leafnodes.tls.handshake_first` | `WISP_LEAFNODES_TLS_HANDSHAKE_FIRST` | `false` | Run the TLS handshake before sending leafnode `INFO` |
+| `leafnodes.tls.timeout_ms` | `WISP_LEAFNODES_TLS_TIMEOUT_MS` | `tls_timeout_ms` | Leafnode accept TLS handshake timeout in milliseconds |
 | `leafnodes.authorization` | none | none | Credentials and account mapping for accepted leaves |
 | `leafnodes.remotes` | `WISP_LEAFNODES_REMOTES` (comma-separated URLs) | none | Remote hubs to solicit |
 
 Each entry in `leafnodes.remotes` accepts:
 
-- `url` or `urls`: one or more hub addresses (`nats-leaf://[user:pass@|token@]host:port`,
-  `nats://...`, `leaf://...`, or `host:port`). Multiple URLs in one entry act
-  as failover endpoints for the same remote hub cluster.
+- `url` or `urls`: one or more hub addresses (`nats-leaf://`, `nats://`, `leaf://`,
+  `tls://`, `nats-leaf+tls://`, `nats+tls://`, `leaf+tls://`, or bare
+  `[user:pass@|token@]host:port`). Multiple URLs in one entry act as failover
+  endpoints for the same remote hub cluster.
 - `account`: local account bound to this remote connection. Defaults to `$G`.
 - `user` and `password`, or `token`: credentials sent in leaf `CONNECT`
   (override any credentials embedded in the URL).
+- `tls`: optional per-remote TLS block with:
+  - `ca`: PEM CA bundle used to verify the hub's certificate and dialed
+    hostname or IP. Required unless `insecure` is explicitly set to `true`.
+  - `cert`, `key`: optional PEM client certificate chain and private key for
+    mutual TLS (set both or neither).
+  - `crl`: optional PEM CRL file path or list of paths checked against the
+    hub's server certificate.
+  - `handshake_first`: run the TLS handshake before reading hub `INFO`
+    (default `false`).
+  - `insecure`: skip hub certificate chain and hostname verification (default
+    `false`; logs a warning when enabled, intended for testing only, and cannot
+    be combined with `crl`).
+  - `timeout_ms`: TLS handshake timeout in milliseconds (defaults to
+    `tls_timeout_ms`).
 - `credentials`: reserved for NKey/JWT `.creds` files; currently rejected at
   startup because NKey/JWT authentication is not yet implemented.
 
-Leafnode configuration changes require a restart; a reload (`SIGHUP`) that
-alters `leafnodes` is rejected.
+Structural leafnode settings (enabling or disabling `leafnodes`, `host`, `port`,
+`advertise`, `authorization`, or adding, removing, or modifying remote URLs,
+accounts, or credentials) require a restart; a reload (`SIGHUP`) that alters
+them is rejected. `leafnodes.tls` and `leafnodes.remotes[].tls` can be reloaded
+on `SIGHUP`.
+
+## Leafnode TLS
+
+Adding a `leafnodes.tls` block enables TLS 1.2 and 1.3 on the leafnode accept
+listener, and adding a `tls` block to a `leafnodes.remotes` entry enables TLS
+when dialing that hub.
+
+Matching `nats-server`, leafnode TLS uses INFO-then-upgrade by default (unlike
+cluster routes, which are always TLS-first):
+
+- **Default upgrade (`handshake_first: false`)**: the hub sends plaintext `INFO`
+  with `tls_required: true` and `tls_verify`, then immediately upgrades the TCP
+  stream to TLS. A solicited leaf with `remotes[].tls` configured reads the
+  hub's `INFO`, confirms `tls_required: true`, and upgrades the stream to TLS
+  before sending `CONNECT`.
+- **TLS-first (`handshake_first: true`)**: when enabled on both the hub
+  (`leafnodes.tls.handshake_first`) and remote
+  (`leafnodes.remotes[].tls.handshake_first`), both sides run the TLS handshake
+  immediately after TCP connect, and `INFO` is sent over the encrypted stream.
+- **Hub client verification**: `leafnodes.tls.verify` defaults to `false`,
+  matching `nats-server`. Setting `verify: true` requires `leafnodes.tls.ca`
+  and rejects leaves without a certificate signed by that CA. Setting
+  `leafnodes.tls.crl` requires both `verify: true` and `ca`.
+- **Remote hub verification**: a remote with `tls://`, `nats-leaf+tls://`,
+  `nats+tls://`, or `leaf+tls://` requires a `remotes[].tls` block with `ca`
+  (unless `insecure: true` is explicitly configured, which logs a warning). Wisp
+  verifies the hub certificate chain against `ca`, checks any configured `crl`
+  files, and validates the certificate SAN against the dialed hostname or IP. A
+  TLS-configured remote refuses to downgrade to plaintext if a hub does not
+  advertise `tls_required: true`; a plaintext remote rejects a hub that
+  advertises `tls_required: true`.
+
+On `SIGHUP`, leafnode TLS reload follows the same policy as cluster route TLS:
+
+- Rotating `cert` or `key` alone (on `leafnodes.tls` or a remote's `tls`) keeps
+  established leaf links connected and applies the new certificate to future
+  handshakes.
+- Changing `ca`, `crl`, `verify`, `handshake_first`, `insecure`, or enabling or
+  disabling TLS disconnects the affected existing leaf links so they reconnect
+  under the new trust policy.
+- Invalid certificates, mismatched keys, missing CAs, or malformed CRLs reject
+  the reload atomically without disrupting active leaf links.
 
 ## Account binding and authorization
 
@@ -139,6 +217,13 @@ Protocol details observed from `nats-server -DV` traces:
   `Wisp`. When clustering is disabled, Wisp sends its unique `server_id` in
   leaf `CONNECT.cluster` so two standalone Wisp leaves connected to the same
   hub do not collide on origin cluster.
+- TLS upgrade order: `nats-server` leafnode listeners send plaintext `INFO`
+  with `tls_required: true` (and `tls_verify: true` when `verify` is enabled)
+  before running the TLS handshake, unless `handshake_first: true` is set on
+  both hub and remote. `nats-server` remotes accept `tls://`, `nats-leaf://`,
+  `nats-leaf+tls://`, `nats://`, `nats+tls://`, `leaf://`, and `leaf+tls://`
+  and verify the hub against the dialed URL host (there is no separate
+  `server_name` override in `nats-server`).
 - Compression and routes: Wisp negotiates uncompressed leaf connections
   (`proto: 2`, no `compression` field). Over cluster routes without `lnoc`,
   `nats-server` translates attached leafnode interest and messages into
@@ -146,11 +231,9 @@ Protocol details observed from `nats-server -DV` traces:
 
 Not covered yet:
 
-- Leafnode TLS (`tls://` remotes and TLS on the leafnode listener). Leaf
-  sessions run over generic `AsyncRead`/`AsyncWriteExt` halves so TLS can be
-  wrapped at the accept and dial boundaries without changing session logic.
 - NKey/JWT `.creds` files (`remotes[].credentials`).
 - Leafnode stream compression (`s2_auto`).
+- Leafnode certificate-to-user mapping (`verify_and_map`).
 
 ## Connection lifecycle
 
@@ -168,17 +251,20 @@ pressure mark. A single leafnode that is the sole recipient of a subject
 batches deliveries into frames through the same per-connection batching path as
 a single subscriber or route.
 
-Leafnode connections are plaintext. Bind the listener to a private network and
-configure `leafnodes.authorization` when accepting remote leaves.
+Without `leafnodes.tls`, leafnode connections are plaintext. Configure
+`leafnodes.tls` (with `verify: true` for mutual TLS) and `leafnodes.remotes[].tls`,
+or bind the listener to a private network with `leafnodes.authorization`.
 
 ## Monitoring
 
 - `wisp_leafnodes`: established leafnode connections.
 - `wisp_leafnode_messages_received_total`: messages received over leafnode
   connections.
+- `wisp_tls_handshake_errors_total`: failed or timed-out TLS handshakes
+  (shared across client, route, and leafnode listeners/dialers).
 
-Leafnode establishment, disconnection, loop detection, and authentication
-errors are logged with the remote identifier and account name.
+Leafnode establishment, disconnection, loop detection, TLS handshake failures,
+and authentication errors are logged with the remote identifier and account name.
 
 ## Validation
 
@@ -191,4 +277,8 @@ Wisp-to-Wisp, Wisp leaf to `nats-server` hub, `nats-server` leaf to Wisp hub,
 and `nats-server` hub cluster with Wisp leaf: pub/sub, headers, wildcards,
 request/reply, `no_responders`, queue group local preference and weighted
 fallback, two leaves talking through a hub, hub restart reconnection,
-credentials and account binding, loop detection, and cluster-plus-leaf routing.
+credentials and account binding, loop detection, cluster-plus-leaf routing, and
+leafnode TLS (INFO-then-upgrade and `handshake_first`, mutual TLS with untrusted
+client rejection, hub hostname mismatch and plaintext downgrade rejection, CRL
+revocation, SIGHUP certificate and CRL rotation, and bidirectional TLS interop
+with `nats-server` v2.14.6).
