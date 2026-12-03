@@ -28,12 +28,14 @@ Then point any NATS client at `nats://127.0.0.1:4222`. The server binds
 - Token or user/password authentication, per-user subject permissions and
   account isolation, set in a config file. NKey and JWT authentication are not
   supported. See [security](docs/security.md).
-- TLS 1.2 and 1.3 with optional client certificates, negotiated the way NATS
-  clients expect.
+- TLS 1.2 and 1.3 with optional client certificates, certificate revocation
+  lists (CRLs), and either the standard NATS upgrade or TLS-handshake-first
+  mode.
 - Full-mesh clustering with gossip discovery, interest propagation per account,
   queue groups that span servers and `connect_urls` for client failover. Wisp
   joins `nats-server` 2.x clusters as an unpooled route, tested against v2.14.6.
-  Routes are plaintext and uncompressed. See [clustering](docs/clustering.md).
+  Routes support mutual TLS (with CRLs and SIGHUP certificate rotation) and are
+  uncompressed. See [clustering](docs/clustering.md).
 - Prometheus metrics and health probes, config files in JSON, TOML or HUML,
   reload on SIGHUP (including certificate rotation) and a bounded drain on
   SIGTERM or SIGINT. Signal handling is Unix-only. See
@@ -92,6 +94,8 @@ The most common settings:
 | `WISP_SECURITY_CONFIG` | unset | File with users, permissions and accounts |
 | `WISP_TLS_CERT`, `WISP_TLS_KEY` | unset | PEM certificate chain and key; set both to enable TLS |
 | `WISP_TLS_CLIENT_CA` | unset | PEM CA bundle; requires client certificates |
+| `WISP_TLS_CRL` | unset | Comma-separated PEM CRL files for client certificate revocation |
+| `WISP_TLS_HANDSHAKE_FIRST` | `false` | Run the TLS handshake before sending `INFO` |
 | `WISP_MAX_PAYLOAD` | `1048576` | Largest message, headers included (1 MiB) |
 | `WISP_MAX_PENDING_BYTES` | `67108864` | Output a connection may have queued before it is disconnected (64 MiB) |
 | `WISP_MAX_PENDING_MESSAGES` | `524288` | The same limit counted in messages |

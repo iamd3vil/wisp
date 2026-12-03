@@ -22,7 +22,12 @@ Clustering is enabled by a `cluster` block in the configuration file or by any
     "port": 6222,
     "routes": ["nats-route://10.0.0.2:6222", "nats-route://10.0.0.3:6222"],
     "user": "route",
-    "password": "use-a-secret-manager"
+    "password": "use-a-secret-manager",
+    "tls": {
+      "cert": "certs/route.pem",
+      "key": "certs/route.key",
+      "ca": "certs/cluster-ca.pem"
+    }
   }
 }
 ```
@@ -36,6 +41,13 @@ Clustering is enabled by a `cluster` block in the configuration file or by any
 | `cluster.advertise` | `WISP_CLUSTER_ADVERTISE` | `host:port` | Route address gossiped to peers; set it when the bind IP is not reachable |
 | `cluster.client_advertise` | none | client `host:port` | Client address peers include in their clients' `connect_urls` |
 | `cluster.user`, `cluster.password` | none | none | Credentials accepted routes must present; set both or neither |
+| `cluster.tls.cert` | `WISP_CLUSTER_TLS_CERT` | none | PEM certificate chain for accepted and dialed routes |
+| `cluster.tls.key` | `WISP_CLUSTER_TLS_KEY` | none | PEM private key matching `cluster.tls.cert` |
+| `cluster.tls.ca` | `WISP_CLUSTER_TLS_CA` | none | PEM CA bundle used to verify peer certificates |
+| `cluster.tls.crl` | `WISP_CLUSTER_TLS_CRL` (comma-separated) | none | PEM CRL files checked for both incoming and outgoing route peers |
+| `cluster.tls.verify` | `WISP_CLUSTER_TLS_VERIFY` | `true` | Require and verify client certificates on accepted routes |
+| `cluster.tls.insecure` | `WISP_CLUSTER_TLS_INSECURE` | `false` | Skip server certificate and hostname verification when dialing routes |
+| `cluster.tls.timeout_ms` | `WISP_CLUSTER_TLS_TIMEOUT_MS` | `tls_timeout_ms` | Route TLS handshake timeout in milliseconds |
 
 Listing a server's own route address in `routes` is harmless: the connection is
 recognised and dropped. Route URLs accept IPv4, `[IPv6]`, and hostnames.
@@ -46,10 +58,49 @@ lists the client addresses of every connected server, and protocol-1 clients
 receive an INFO update whenever membership changes. A server bound to
 `0.0.0.0` without `client_advertise` contributes no client URL.
 
-Cluster settings require a restart; a reload that changes them is rejected.
-Route connections use the same output limits, write deadline, and heartbeat
-interval as client connections, taken from the configuration in force when the
-route was accepted.
+Structural cluster settings (enabling or disabling `cluster`, `name`, `host`,
+`port`, `routes`, `advertise`, `client_advertise`, `user`, `password`) require a
+restart; a reload that changes them is rejected. `cluster.tls` can be reloaded
+on SIGHUP. Route connections use the same output limits, write deadline, and
+heartbeat interval as client connections, taken from the configuration in force
+when the route was accepted.
+
+## Route TLS
+
+Adding a `cluster.tls` block enables TLS 1.2 and 1.3 on all route connections in
+both directions. Matching `nats-server`, routes run the TLS handshake
+immediately after TCP connect, before exchanging `INFO` or `CONNECT`. Over TLS,
+route `INFO` advertises `tls_required: true` and `tls_verify`, and route
+`CONNECT` sets `tls_required: true`.
+
+Mutual verification is enabled by default (`verify: true`, `insecure: false`):
+
+- Accepted routes must present a client certificate signed by `cluster.tls.ca`.
+- Dialed routes verify the peer's server certificate and hostname or IP against
+  `cluster.tls.ca`, and present `cluster.tls.cert`/`cluster.tls.key` as a client
+  certificate.
+- Route certificates used for mutual TLS must carry both `serverAuth` and
+  `clientAuth` extended key usages (or omit extended key usage) and list the
+  dialed hostname or IP in Subject Alternative Names.
+- `cluster.tls.ca` is required unless both `verify` is `false` and `insecure` is
+  `true` and `cluster.tls.crl` is empty.
+- When `cluster.tls.crl` is set, Wisp checks peer certificates against the given
+  PEM CRL files on both accepted routes (`WebPkiClientVerifier`) and dialed
+  routes (`WebPkiServerVerifier`). Empty or invalid CRL files fail startup and
+  reload.
+
+Setting `verify: false` stops requiring client certificates on accepted routes;
+Wisp still presents its own certificate when dialing so it can connect to peers
+that require one (including `nats-server`, which always requires client
+certificates on TLS routes). Setting `insecure: true` skips certificate chain
+and hostname verification on dialed routes and is intended for testing only.
+
+On SIGHUP, rotating `cluster.tls.cert` or `cluster.tls.key` alone keeps
+established routes connected and applies the new certificate to future
+handshakes. Changing `cluster.tls.ca`, `cluster.tls.crl`, `verify`, `insecure`,
+or enabling or disabling `cluster.tls` disconnects existing routes so they
+reconnect under the new policy. Invalid certificates, mismatched keys, or
+malformed CRLs reject the reload atomically without disrupting active routes.
 
 ## Semantics
 
@@ -95,7 +146,7 @@ duplicates, and gossip INFO uses the `ip` route URL. Wisp's route INFO adds a
 their pooling. `tests/cluster_integration.py` runs mixed meshes against a real
 `nats-server` when one is found on `PATH` or in `NATS_SERVER`.
 
-Not covered: route TLS, route compression (leave `cluster.compression` off on
+Not covered: route compression (leave `cluster.compression` off on
 NATS peers or they will negotiate it away for Wisp), leafnode origin (`LS+`),
 gateways, and account import/export permissions on routes.
 
@@ -140,10 +191,10 @@ the peer's interest is removed until it reconnects and resends its snapshot.
 There is no store-and-forward: a message published while a route is down is not
 delivered to that server's subscribers.
 
-Route connections are plaintext. Without `cluster.user`/`cluster.password`, any
-process that can reach the route port can register interest and inject messages.
-Bind the route listener to a private network and set credentials. Route TLS is
-not yet implemented.
+Without `cluster.tls`, route connections are plaintext, and without
+`cluster.user`/`cluster.password`, any process that can reach the route port can
+register interest and inject messages. Bind the route listener to a private
+network and configure `cluster.tls` (and optionally route credentials).
 
 ## Monitoring
 
@@ -162,4 +213,6 @@ python3 tests/cluster_integration.py
 The suite starts two- and three-node meshes from real binaries and covers
 fan-out, queue groups, no-responders, interest withdrawal, gossip discovery,
 `connect_urls` updates, reconnection with interest resynchronisation, route
-credentials, and a Go client request/reply across servers.
+credentials, mutual TLS routes (including untrusted peer rejection, CRLs, SIGHUP
+rotation, and `nats-server` interop in both dial directions), and a Go client
+request/reply across servers.
