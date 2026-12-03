@@ -89,9 +89,11 @@ contains commit attribution, sampled CPU profiles and a paired optimization chec
 ## Two-node cluster
 
 `run_cluster.py` starts two servers that list each other as routes, waits until
-both report the route, then publishes to node A while subscribers (and the RTT
-responder) connect to node B through the client's `-suburl` flag, so every
-message crosses one route. `TOPOLOGIES` lists node A-B pairs; mixed pairs such
+both report the route and their route connections have been unchanged for 1.5 s
+(nats-server replaces pooled duplicate connections about a second after a mutual
+dial, and messages on a replaced connection are lost), then publishes to node A
+while subscribers (and the RTT responder) connect to node B through the client's
+`-suburl` flag, so every message crosses one route. `TOPOLOGIES` lists node A-B pairs; mixed pairs such
 as `wisp-nats` and `nats-wisp` exercise interoperability as well as speed. The
 client waits 500 ms after subscribing whenever `-suburl` differs from `-url`,
 because interest crosses a route asynchronously. Ports 4222-4223, 6222-6223 and

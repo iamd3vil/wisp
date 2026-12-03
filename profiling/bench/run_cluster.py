@@ -2,7 +2,8 @@
 """Run from repository root. Two-node cluster comparison: publishers connect to
 node A, subscribers (and the RTT responder) to node B, so every message crosses
 one route. TOPOLOGIES lists node A-B server pairs, e.g. wisp-wisp,nats-wisp.
-A fresh pair starts for every run; each waits until both nodes report the route.
+A fresh pair starts for every run; each waits until both nodes report the route
+and their route connections have been unchanged for 1.5 s.
 """
 import datetime, hashlib, json, os, pathlib, re, socket, subprocess, time, urllib.request
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -50,24 +51,38 @@ def start(kind, i, log):
 
 
 def routes(kind, i):
+    """Peer count and a snapshot of the route connections, to detect churn."""
     if kind == 'nats':
-        return json.load(urllib.request.urlopen(f'http://127.0.0.1:{MONITOR[i]}/routez', timeout=1))['num_routes']
+        # nats-server pools several connections (plus $SYS) per peer.
+        routez = json.load(urllib.request.urlopen(f'http://127.0.0.1:{MONITOR[i]}/routez', timeout=1))
+        conns = routez.get('routes') or []
+        return len({r['remote_id'] for r in conns}), sorted(r['rid'] for r in conns)
     text = urllib.request.urlopen(f'http://127.0.0.1:{MONITOR[i]}/metrics', timeout=1).read().decode()
-    return int(re.search(r'^wisp_routes (\d+)', text, re.M).group(1))
+    count = int(re.search(r'^wisp_routes (\d+)', text, re.M).group(1))
+    return count, count
 
 
-def wait_routes(kinds, procs):
-    deadline = time.monotonic() + 10
+def wait_routes(kinds, procs, stable=1.5):
+    # Mutually dialed routes can be replaced shortly after they first appear
+    # (nats-server closes pooled duplicates), so wait until the set is quiet.
+    deadline = time.monotonic() + 15
+    seen, since = None, None
     while time.monotonic() < deadline:
         if any(p.poll() is not None for p in procs):
             raise RuntimeError('server exited during startup')
         try:
-            if all(routes(k, i) == 1 for i, k in enumerate(kinds)):
-                return
+            state = [routes(k, i) for i, k in enumerate(kinds)]
         except (OSError, AttributeError, KeyError, ValueError):
-            pass
+            state = None
+        if state and all(peers == 1 for peers, _ in state):
+            if state != seen:
+                seen, since = state, time.monotonic()
+            elif time.monotonic() - since >= stable:
+                return
+        else:
+            seen = None
         time.sleep(.05)
-    raise RuntimeError('route did not form within 10 s')
+    raise RuntimeError('route did not form and settle within 15 s')
 
 
 def cpu(pid):
