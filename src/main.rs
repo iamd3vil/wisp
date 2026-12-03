@@ -11,6 +11,7 @@ mod handler;
 mod heartbeat;
 mod metrics;
 mod monitoring;
+mod nkey;
 mod outbound;
 mod protocol;
 mod resources;

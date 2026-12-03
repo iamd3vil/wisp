@@ -251,12 +251,28 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                     connections.spawn(async move {
                         let _connection_lease = connection_lease;
                         let client_id = generate_client_id();
+                        let nonce = if security.nonce_required() {
+                            let Some(nonce) = crate::nkey::generate_nonce() else {
+                                error!(client_id, "Failed to generate connection nonce");
+                                return;
+                            };
+                            Some(nonce)
+                        } else {
+                            None
+                        };
+                        let initial_info = if let Some(ref nonce) = nonce {
+                            let mut info = (*server_info_clone).clone();
+                            info.nonce = Some(nonce.clone());
+                            Arc::new(info)
+                        } else {
+                            server_info_clone.clone()
+                        };
 
                         let encrypted = tls.is_some();
                         let (read_stream, write_stream) = if let Some(tls) = tls {
                             let handshake = async {
                                 let mut stream = stream;
-                                let info = server_info_clone.to_wire_string()?;
+                                let info = initial_info.to_wire_string()?;
                                 stream.write_all(info.as_bytes()).await?;
                                 resources
                                     .metrics
@@ -345,6 +361,8 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             read_buffer: BytesMut::with_capacity(64 * 1024),
                             handler: handler_clone,
                             server_info: server_info_clone.clone(),
+                            initial_info,
+                            nonce,
                             connect_options: None,
                             sender_to_writer: write_task_tx,
                         };
@@ -508,6 +526,8 @@ struct ClientConnectionLogic<H: NatsServerHandler> {
     read_buffer: BytesMut,
     handler: Arc<H>,
     server_info: Arc<ServerInfo>,
+    initial_info: Arc<ServerInfo>,
+    nonce: Option<String>,
     connect_options: Option<ConnectOptions>,
     heartbeat: Arc<Heartbeat>,
     security: Arc<Security>,
@@ -560,7 +580,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
     /// Processes incoming commands from the client's reader half.
     async fn process_incoming(&mut self) -> ServerResult<()> {
         if !self.encrypted {
-            let info = self.server_info.to_wire_string()?;
+            let info = self.initial_info.to_wire_string()?;
             self.sender_to_writer
                 .send(ServerCommand::Send(Bytes::from(info)))
                 .await
@@ -724,7 +744,9 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                     "Unsupported protocol version".into(),
                 ));
             }
-            let identity = self.security.authenticate(&options)?;
+            let identity = self
+                .security
+                .authenticate(&options, self.nonce.as_deref())?;
             if self.account_lease.is_none() {
                 self.account_lease = Some(
                     self.resources

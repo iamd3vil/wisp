@@ -954,6 +954,7 @@ dependencies = [
  "itoa",
  "lazy_static",
  "memchr",
+ "ring",
  "rustls-pemfile",
  "serde",
  "serde_json",
