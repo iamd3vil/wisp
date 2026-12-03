@@ -34,6 +34,112 @@ impl Permission {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubscribeRule {
+    subject: String,
+    queue: Option<String>,
+}
+
+/// Subscribe permissions support optional queue-group qualifiers (`"subject queue"`).
+#[derive(Debug, Default)]
+pub struct SubscribePermission {
+    allow: Option<Vec<SubscribeRule>>,
+    deny: Vec<SubscribeRule>,
+}
+
+impl SubscribePermission {
+    fn from_raw(raw: Permission) -> ServerResult<Self> {
+        let parse = |entry: String| -> ServerResult<SubscribeRule> {
+            parse_subscribe_entry(&entry).ok_or_else(|| {
+                ServerError::InvalidProtocol("Invalid user or permission configuration".into())
+            })
+        };
+        let allow = raw
+            .allow
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(parse)
+                    .collect::<ServerResult<Vec<_>>>()
+            })
+            .transpose()?;
+        let deny = raw
+            .deny
+            .into_iter()
+            .map(parse)
+            .collect::<ServerResult<Vec<_>>>()?;
+        Ok(Self { allow, deny })
+    }
+
+    pub fn permits(&self, subject: &str, queue: Option<&str>) -> bool {
+        let allowed = match &self.allow {
+            None => true,
+            Some(rules) => {
+                let mut has_plain = false;
+                let mut has_queue_rule = false;
+                let mut queue_matched = false;
+                for rule in rules {
+                    if !covers(&rule.subject, subject) {
+                        continue;
+                    }
+                    match (&rule.queue, queue) {
+                        (None, _) => has_plain = true,
+                        (Some(grant_q), Some(req_q)) => {
+                            has_queue_rule = true;
+                            if grant_q == req_q || covers(grant_q, req_q) {
+                                queue_matched = true;
+                            }
+                        }
+                        (Some(_), None) => {}
+                    }
+                }
+                match queue {
+                    None => has_plain,
+                    Some(_) if has_queue_rule => queue_matched,
+                    Some(_) => has_plain,
+                }
+            }
+        };
+        if !allowed {
+            return false;
+        }
+        for rule in &self.deny {
+            if !covers(&rule.subject, subject) {
+                continue;
+            }
+            match (&rule.queue, queue) {
+                (None, _) => return false,
+                (Some(deny_q), Some(req_q)) if deny_q == req_q || covers(deny_q, req_q) => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+}
+
+fn parse_subscribe_entry(entry: &str) -> Option<SubscribeRule> {
+    if entry.is_empty() || entry != entry.trim() || entry.as_bytes().contains(&0) {
+        return None;
+    }
+    let mut parts = entry.split_ascii_whitespace();
+    let subject = parts.next()?;
+    let queue = parts.next();
+    if parts.next().is_some() || !valid_pattern(subject) {
+        return None;
+    }
+    if let Some(q) = queue
+        && !valid_pattern(q)
+    {
+        return None;
+    }
+    Some(SubscribeRule {
+        subject: subject.to_owned(),
+        queue: queue.map(str::to_owned),
+    })
+}
+
 /// Whether every subject in `requested` is contained in `grant`.
 /// This also handles literal publications and denies on concrete deliveries.
 pub fn covers(grant: &str, requested: &str) -> bool {
@@ -96,7 +202,7 @@ fn global_account() -> String {
 pub struct Identity {
     pub account: String,
     pub publish: Permission,
-    pub subscribe: Arc<Permission>,
+    pub subscribe: Arc<SubscribePermission>,
 }
 enum Secret {
     PlainDigest([u8; 32]),
@@ -209,15 +315,16 @@ impl Security {
             security.token = Some(Secret::from_configured(&token)?);
         }
         for user in config.users {
-            if user.account.is_empty() || !user.publish.validate() || !user.subscribe.validate() {
+            if user.account.is_empty() || !user.publish.validate() {
                 return Err(ServerError::InvalidProtocol(
                     "Invalid user or permission configuration".into(),
                 ));
             }
+            let subscribe = SubscribePermission::from_raw(user.subscribe)?;
             let identity = Arc::new(Identity {
                 account: user.account,
                 publish: user.publish,
-                subscribe: Arc::new(user.subscribe),
+                subscribe: Arc::new(subscribe),
             });
             match (user.user, user.password, user.nkey) {
                 (None, None, Some(encoded)) => {
@@ -1030,5 +1137,68 @@ users::
         assert!(
             Security::from_bytes_with_options(br#"{"token":"x"}"#, Format::Json, true).is_err()
         );
+    }
+
+    #[test]
+    fn queue_group_subscribe_permissions_match_nats_rules() {
+        let perms = |allow: Option<&[&str]>, deny: &[&str]| {
+            SubscribePermission::from_raw(Permission {
+                allow: allow.map(|a| a.iter().map(|s| (*s).to_owned()).collect()),
+                deny: deny.iter().map(|s| (*s).to_owned()).collect(),
+            })
+            .unwrap()
+        };
+
+        // Queue-qualified allow permits only that queue, not plain or other queues.
+        let p = perms(Some(&["foo bar"]), &[]);
+        assert!(p.permits("foo", Some("bar")));
+        assert!(!p.permits("foo", Some("fizz")));
+        assert!(!p.permits("foo", None));
+
+        // Wildcard queue group patterns (* and >).
+        let p = perms(Some(&["foo bar.*", "> v1.>"]), &[]);
+        assert!(p.permits("foo", Some("bar.fizz")));
+        assert!(!p.permits("foo", Some("bar.fizz.buzz")));
+        assert!(p.permits("whizz", Some("v1.prod.a")));
+        assert!(!p.permits("whizz", None));
+
+        // Plain allow permits both plain and any queue group when no queue allow matches.
+        let p = perms(Some(&["foo"]), &[]);
+        assert!(p.permits("foo", None));
+        assert!(p.permits("foo", Some("bar")));
+
+        // Plain deny blocks both plain and queue subscriptions.
+        let p = perms(Some(&[">"]), &["foo", "admin.>", "> restricted"]);
+        assert!(!p.permits("foo", None));
+        assert!(!p.permits("foo", Some("bar")));
+        assert!(!p.permits("admin.secret", Some("workers")));
+        assert!(p.permits("bar", None));
+        assert!(!p.permits("bar", Some("restricted")));
+
+        // Deny all queues (`> >`) still allows plain subscriptions.
+        let p = perms(Some(&[">"]), &["> >"]);
+        assert!(p.permits("foo", None));
+        assert!(!p.permits("foo", Some("bar")));
+
+        // Queue-scoped deny on wildcard subscription filters concrete deliveries per queue.
+        let p = perms(Some(&["orders.>"]), &["orders.secret workers"]);
+        assert!(p.permits("orders.>", Some("workers")));
+        assert!(!p.permits("orders.secret", Some("workers")));
+        assert!(p.permits("orders.secret", Some("auditors")));
+        assert!(p.permits("orders.public", Some("workers")));
+
+        // Publish permissions reject queue qualifiers; malformed subscribe rules fail.
+        for bad in [
+            r#"{"users":[{"user":"u","password":"p","publish":{"allow":["foo bar"]}}]}"#,
+            r#"{"users":[{"user":"u","password":"p","publish":{"deny":["foo bar"]}}]}"#,
+            r#"{"users":[{"user":"u","password":"p","subscribe":{"allow":["foo bar baz"]}}]}"#,
+            r#"{"users":[{"user":"u","password":"p","subscribe":{"allow":["foo a.>.b"]}}]}"#,
+            r#"{"users":[{"user":"u","password":"p","subscribe":{"allow":[" foo bar"]}}]}"#,
+        ] {
+            assert!(
+                Security::from_bytes(bad.as_bytes(), Format::Json).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

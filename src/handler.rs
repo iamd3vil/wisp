@@ -5,7 +5,7 @@ use crate::error::{ServerError, ServerResult};
 use crate::outbound::Sender;
 use crate::protocol::{self, ConnectOptions};
 use crate::resources::Resources;
-use crate::security::Permission;
+use crate::security::SubscribePermission;
 use ahash::AHashMap;
 use bytes::Bytes;
 use std::future::Future;
@@ -22,7 +22,7 @@ pub trait NatsServerHandler: Send + Sync + 'static {
     fn isolated(&self, account: &str) -> Self
     where
         Self: Sized;
-    fn set_subscribe_permission(&self, client_id: u64, permission: Arc<Permission>);
+    fn set_subscribe_permission(&self, client_id: u64, permission: Arc<SubscribePermission>);
     /// Remote interest learned from a route (`RS+`). Deliveries to it are
     /// encoded as routed messages on `sender`.
     fn route_subscribe(
@@ -107,7 +107,7 @@ struct Subscription {
     sender: Sender,
     echo: Arc<AtomicBool>,
     headers: Arc<AtomicBool>,
-    permission: Option<Arc<Permission>>,
+    permission: Option<Arc<SubscribePermission>>,
     /// Interest learned from a route rather than a local client.
     route: bool,
     /// Queue members behind a route subscription, as advertised by `RS+`.
@@ -181,7 +181,7 @@ struct RoutingTable {
     by_client: AHashMap<u64, AHashMap<String, u64>>,
     echo: AHashMap<u64, Arc<AtomicBool>>,
     headers: AHashMap<u64, Arc<AtomicBool>>,
-    permissions: AHashMap<u64, Arc<Permission>>,
+    permissions: AHashMap<u64, Arc<SubscribePermission>>,
     resources: Arc<Resources>,
     account: Arc<str>,
     cluster: Option<Arc<Cluster>>,
@@ -577,7 +577,10 @@ impl ClientHandler {
             // submap permits a zero-token trailing wildcard. NATS requires at
             // least one token after the prefix before a terminal `>` can match.
             if !subject_matches(&sub.subject, subject)
-                || sub.permission.as_ref().is_some_and(|p| !p.permits(subject))
+                || sub
+                    .permission
+                    .as_ref()
+                    .is_some_and(|p| !p.permits(subject, sub.queue.as_deref()))
             {
                 continue;
             }
@@ -859,7 +862,7 @@ impl NatsServerHandler for ClientHandler {
             }
         }
     }
-    fn set_subscribe_permission(&self, client_id: u64, permission: Arc<Permission>) {
+    fn set_subscribe_permission(&self, client_id: u64, permission: Arc<SubscribePermission>) {
         self.routing
             .write()
             .unwrap()

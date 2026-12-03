@@ -812,11 +812,19 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
             if self
                 .identity
                 .as_ref()
-                .is_some_and(|i| !i.subscribe.permits(subject))
+                .is_some_and(|i| !i.subscribe.permits(subject, queue_group))
             {
+                let argument = match queue_group {
+                    Some(queue) => {
+                        format!(
+                            "Permissions Violation for Subscription to {subject} using queue {queue}"
+                        )
+                    }
+                    None => format!("Permissions Violation for Subscription to {subject}"),
+                };
                 return Err(ServerError::InvalidArgument {
                     command: "SUB".into(),
-                    argument: format!("Permissions Violation for Subscription to {subject}"),
+                    argument,
                 });
             }
             self.handler
