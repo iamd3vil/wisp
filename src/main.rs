@@ -48,7 +48,7 @@ async fn main() -> ServerResult<()> {
         headers: true,
         max_payload: resources.settings.max_payload,
         proto: 1, // Protocol level 1
-        auth_required: Some(runtime.security.enabled()),
+        auth_required: Some(runtime.security.advertises_auth_required()),
         tls_required: runtime.tls.as_ref().map(|_| true),
         tls_verify: runtime.tls.as_ref().map(|t| t.verify),
         connect_urls: None, // Filled from cluster membership per connection

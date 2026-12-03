@@ -152,7 +152,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             })
             .collect();
         let mut info = (*self.server_info).clone();
-        info.auth_required = Some(replacement.security.enabled());
+        info.auth_required = Some(replacement.security.advertises_auth_required());
         info.tls_required = replacement.tls.as_ref().map(|_| true);
         info.tls_verify = replacement.tls.as_ref().map(|t| t.verify);
         self.server_info = Arc::new(info);
@@ -746,7 +746,8 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
             }
             let identity = self
                 .security
-                .authenticate(&options, self.nonce.as_deref())?;
+                .authenticate(&options, self.nonce.as_deref())
+                .await?;
             if self.account_lease.is_none() {
                 self.account_lease = Some(
                     self.resources

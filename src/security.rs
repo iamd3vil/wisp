@@ -70,6 +70,7 @@ fn valid_pattern(s: &str) -> bool {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     token: Option<String>,
+    no_auth_user: Option<String>,
     #[serde(default)]
     users: Vec<FileUser>,
 }
@@ -96,9 +97,45 @@ pub struct Identity {
     pub publish: Permission,
     pub subscribe: Arc<Permission>,
 }
+enum Secret {
+    PlainDigest([u8; 32]),
+    Bcrypt(String),
+}
+impl Secret {
+    fn from_configured(value: &str) -> ServerResult<Self> {
+        if value.is_empty() {
+            return Err(failure());
+        }
+        if is_bcrypt_hash(value) {
+            value
+                .parse::<bcrypt::HashParts>()
+                .map_err(|_| ServerError::InvalidProtocol("Invalid bcrypt hash".into()))?;
+            Ok(Self::Bcrypt(value.to_owned()))
+        } else {
+            Ok(Self::PlainDigest(digest(value)))
+        }
+    }
+    async fn verify(&self, supplied: &str) -> bool {
+        match self {
+            Self::PlainDigest(expected) => bool::from(expected.ct_eq(&digest(supplied))),
+            Self::Bcrypt(hash) => {
+                let supplied = supplied.to_owned();
+                let hash = hash.clone();
+                tokio::task::spawn_blocking(move || {
+                    bcrypt::verify(supplied, &hash).unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false)
+            }
+        }
+    }
+}
+fn is_bcrypt_hash(value: &str) -> bool {
+    value.starts_with("$2a$") || value.starts_with("$2b$") || value.starts_with("$2y$")
+}
 struct User {
     name: String,
-    password: [u8; 32],
+    password: Option<Secret>,
     identity: Arc<Identity>,
 }
 struct NkeyUser {
@@ -108,15 +145,23 @@ struct NkeyUser {
 }
 #[derive(Default)]
 pub struct Security {
-    token: Option<[u8; 32]>,
+    token: Option<Secret>,
     users: Vec<User>,
     nkeys: Vec<NkeyUser>,
+    no_auth_identity: Option<Arc<Identity>>,
 }
 fn digest(s: &str) -> [u8; 32] {
     Sha256::digest(s.as_bytes()).into()
 }
 fn failure() -> ServerError {
     ServerError::InvalidProtocol("Authorization Violation".into())
+}
+fn has_credentials(options: &ConnectOptions) -> bool {
+    options.user.as_deref().is_some_and(|s| !s.is_empty())
+        || options.pass.as_deref().is_some_and(|s| !s.is_empty())
+        || options.auth_token.as_deref().is_some_and(|s| !s.is_empty())
+        || options.nkey.as_deref().is_some_and(|s| !s.is_empty())
+        || options.sig.as_deref().is_some_and(|s| !s.is_empty())
 }
 impl Security {
     pub fn from_bytes(bytes: &[u8], format: Format) -> ServerResult<Self> {
@@ -131,14 +176,18 @@ impl Security {
                 "Configure exactly one of token or users".into(),
             ));
         }
+        if let Some(ref name) = config.no_auth_user
+            && (name.is_empty() || config.users.is_empty())
+        {
+            return Err(ServerError::InvalidProtocol(
+                "Invalid no_auth_user configuration".into(),
+            ));
+        }
         let mut names = HashSet::new();
         let mut nkeys = HashSet::new();
         let mut security = Self::default();
         if let Some(token) = config.token {
-            if token.is_empty() {
-                return Err(failure());
-            }
-            security.token = Some(digest(&token));
+            security.token = Some(Secret::from_configured(&token)?);
         }
         for user in config.users {
             if user.account.is_empty() || !user.publish.validate() || !user.subscribe.validate() {
@@ -169,15 +218,28 @@ impl Security {
                         identity,
                     });
                 }
-                (Some(name), Some(password), None) => {
-                    if name.is_empty() || password.is_empty() || !names.insert(name.clone()) {
+                (Some(name), password, None) => {
+                    if name.is_empty() || !names.insert(name.clone()) {
                         return Err(ServerError::InvalidProtocol(
                             "Invalid user or permission configuration".into(),
                         ));
                     }
+                    let secret = match password {
+                        Some(pw) => Some(Secret::from_configured(&pw).map_err(|_| {
+                            ServerError::InvalidProtocol(
+                                "Invalid user or permission configuration".into(),
+                            )
+                        })?),
+                        None if Some(name.as_str()) == config.no_auth_user.as_deref() => None,
+                        None => {
+                            return Err(ServerError::InvalidProtocol(
+                                "Invalid user or permission configuration".into(),
+                            ));
+                        }
+                    };
                     security.users.push(User {
                         name,
-                        password: digest(&password),
+                        password: secret,
                         identity,
                     });
                 }
@@ -188,10 +250,31 @@ impl Security {
                 }
             }
         }
+        if let Some(ref name) = config.no_auth_user {
+            let identity = security
+                .users
+                .iter()
+                .find(|u| u.name == *name)
+                .map(|u| u.identity.clone())
+                .or_else(|| {
+                    security
+                        .nkeys
+                        .iter()
+                        .find(|u| u.nkey == *name)
+                        .map(|u| u.identity.clone())
+                })
+                .ok_or_else(|| {
+                    ServerError::InvalidProtocol("Invalid no_auth_user configuration".into())
+                })?;
+            security.no_auth_identity = Some(identity);
+        }
         Ok(security)
     }
     pub fn enabled(&self) -> bool {
         self.token.is_some() || !self.users.is_empty() || !self.nkeys.is_empty()
+    }
+    pub fn advertises_auth_required(&self) -> bool {
+        self.enabled() && self.no_auth_identity.is_none()
     }
     pub fn nonce_required(&self) -> bool {
         !self.nkeys.is_empty()
@@ -202,7 +285,7 @@ impl Security {
             .map(|u| u.identity.account.as_str())
             .chain(self.nkeys.iter().map(|u| u.identity.account.as_str()))
     }
-    pub fn authenticate(
+    pub async fn authenticate(
         &self,
         options: &ConnectOptions,
         nonce: Option<&str>,
@@ -210,13 +293,18 @@ impl Security {
         if !self.enabled() {
             return Ok(None);
         }
-        if let Some(expected) = self.token {
-            let supplied = digest(options.auth_token.as_deref().unwrap_or(""));
-            return if bool::from(expected.ct_eq(&supplied)) {
+        if let Some(expected) = &self.token {
+            let supplied = options.auth_token.as_deref().unwrap_or("");
+            return if expected.verify(supplied).await {
                 Ok(None)
             } else {
                 Err(failure())
             };
+        }
+        if !has_credentials(options)
+            && let Some(identity) = &self.no_auth_identity
+        {
+            return Ok(Some(identity.clone()));
         }
         if let Some(supplied_nkey) = options.nkey.as_deref().filter(|s| !s.is_empty()) {
             let Some(user) = self.nkeys.iter().find(|u| u.nkey == supplied_nkey) else {
@@ -234,18 +322,33 @@ impl Security {
                 Err(failure())
             };
         }
-        let supplied = digest(options.pass.as_deref().unwrap_or(""));
+        let supplied = options.pass.as_deref().unwrap_or("");
         let user = self
             .users
             .iter()
             .find(|u| Some(u.name.as_str()) == options.user.as_deref());
-        let expected = user.map_or([0; 32], |u| u.password);
-        if bool::from(expected.ct_eq(&supplied))
-            && let Some(user) = user
-        {
-            Ok(Some(user.identity.clone()))
-        } else {
-            Err(failure())
+        match user {
+            Some(user) => match &user.password {
+                Some(secret) => {
+                    if secret.verify(supplied).await {
+                        Ok(Some(user.identity.clone()))
+                    } else {
+                        Err(failure())
+                    }
+                }
+                None => {
+                    if supplied.is_empty() {
+                        Ok(Some(user.identity.clone()))
+                    } else {
+                        Err(failure())
+                    }
+                }
+            },
+            None => {
+                // Keep constant-time work on the unknown-user path.
+                let _ = [0u8; 32].ct_eq(&digest(supplied));
+                Err(failure())
+            }
         }
     }
 }
@@ -352,8 +455,8 @@ password = "p2"
         assert!(Security::from_bytes(typo.as_bytes(), Format::Toml).is_err());
     }
 
-    #[test]
-    fn nkey_users_authenticate_with_nonce_signature_and_keep_account_and_permissions() {
+    #[tokio::test]
+    async fn nkey_users_authenticate_with_nonce_signature_and_keep_account_and_permissions() {
         use ring::rand::SystemRandom;
         use ring::signature::{Ed25519KeyPair, KeyPair};
 
@@ -396,6 +499,7 @@ password = "p2"
         };
         let identity = security
             .authenticate(&good, Some(&nonce))
+            .await
             .unwrap()
             .expect("nkey identity");
         assert_eq!(identity.account, "ops");
@@ -412,10 +516,16 @@ password = "p2"
                     },
                     Some(&nonce)
                 )
+                .await
                 .is_err()
         );
-        assert!(security.authenticate(&good, Some("wrong-nonce")).is_err());
-        assert!(security.authenticate(&good, None).is_err());
+        assert!(
+            security
+                .authenticate(&good, Some("wrong-nonce"))
+                .await
+                .is_err()
+        );
+        assert!(security.authenticate(&good, None).await.is_err());
 
         // Password user in the same config still works.
         let pw_opts = ConnectOptions {
@@ -426,6 +536,7 @@ password = "p2"
         assert_eq!(
             security
                 .authenticate(&pw_opts, Some(&nonce))
+                .await
                 .unwrap()
                 .unwrap()
                 .account,
@@ -440,6 +551,215 @@ password = "p2"
             format!(r#"{{"users":[{{"nkey":"{pub_nkey}"}},{{"nkey":"{pub_nkey}"}}]}}"#),
         ] {
             assert!(Security::from_bytes(bad.as_bytes(), Format::Json).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn bcrypt_hashes_verify_2a_2b_2y_alongside_plaintext_and_reject_malformed() {
+        let h2a = bcrypt::hash_with_result("alpha-pass", 4)
+            .unwrap()
+            .format_for_version(bcrypt::Version::TwoA);
+        let h2b = bcrypt::hash_with_result("beta-pass", 4)
+            .unwrap()
+            .format_for_version(bcrypt::Version::TwoB);
+        let h2y = bcrypt::hash_with_result("gamma-pass", 4)
+            .unwrap()
+            .format_for_version(bcrypt::Version::TwoY);
+        assert!(h2a.starts_with("$2a$"));
+        assert!(h2b.starts_with("$2b$"));
+        assert!(h2y.starts_with("$2y$"));
+
+        let json = format!(
+            r#"{{"users":[
+                {{"user":"a","password":"{h2a}","account":"A"}},
+                {{"user":"b","password":"{h2b}","account":"B"}},
+                {{"user":"c","password":"{h2y}","account":"C"}},
+                {{"user":"plain","password":"plain-pass","account":"P"}}
+            ]}}"#
+        );
+        let security = Security::from_bytes(json.as_bytes(), Format::Json).unwrap();
+        for (user, pass, account) in [
+            ("a", "alpha-pass", "A"),
+            ("b", "beta-pass", "B"),
+            ("c", "gamma-pass", "C"),
+            ("plain", "plain-pass", "P"),
+        ] {
+            let ok = security
+                .authenticate(
+                    &ConnectOptions {
+                        user: Some(user.into()),
+                        pass: Some(pass.into()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ok.account, account);
+            assert!(
+                security
+                    .authenticate(
+                        &ConnectOptions {
+                            user: Some(user.into()),
+                            pass: Some("wrong".into()),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Bcrypt token also works.
+        let tok_hash = bcrypt::hash_with_result("tok-secret", 4)
+            .unwrap()
+            .format_for_version(bcrypt::Version::TwoB);
+        let tok_sec = Security::from_bytes(
+            format!(r#"{{"token":"{tok_hash}"}}"#).as_bytes(),
+            Format::Json,
+        )
+        .unwrap();
+        assert!(
+            tok_sec
+                .authenticate(
+                    &ConnectOptions {
+                        auth_token: Some("tok-secret".into()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .is_ok()
+        );
+        assert!(
+            tok_sec
+                .authenticate(
+                    &ConnectOptions {
+                        auth_token: Some("wrong".into()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .is_err()
+        );
+
+        // Malformed bcrypt hash fails config load.
+        assert!(
+            Security::from_bytes(
+                br#"{"users":[{"user":"u","password":"$2b$10$not-a-valid-hash"}]}"#,
+                Format::Json,
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn no_auth_user_assigns_identity_when_unauthenticated_and_rejects_bad_creds() {
+        let json = r#"{
+            "no_auth_user": "guest",
+            "users": [
+                {"user": "admin", "password": "pw", "account": "admin"},
+                {"user": "guest", "account": "public", "publish": {"allow": ["public.>"]}}
+            ]
+        }"#;
+        let toml = r#"
+no_auth_user = "guest"
+
+[[users]]
+user = "admin"
+password = "pw"
+account = "admin"
+
+[[users]]
+user = "guest"
+account = "public"
+publish = { allow = ["public.>"] }
+"#;
+        let huml = r#"no_auth_user: "guest"
+users::
+  - ::
+    user: "admin"
+    password: "pw"
+    account: "admin"
+  - ::
+    user: "guest"
+    account: "public"
+    publish::
+      allow:: "public.>"
+"#;
+        let expected: FileConfig = Format::Json.parse(json.as_bytes()).unwrap();
+        assert_eq!(Format::Toml.parse(toml.as_bytes()), Some(expected));
+        let expected: FileConfig = Format::Json.parse(json.as_bytes()).unwrap();
+        assert_eq!(Format::Huml.parse(huml.as_bytes()), Some(expected));
+
+        let security = Security::from_bytes(json.as_bytes(), Format::Json).unwrap();
+        assert!(security.enabled());
+        assert!(!security.advertises_auth_required());
+
+        // No credentials -> treated as guest.
+        let guest = security
+            .authenticate(&ConnectOptions::default(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(guest.account, "public");
+        assert!(guest.publish.permits("public.news"));
+        assert!(!guest.publish.permits("private.news"));
+
+        // Valid admin credentials still authenticate as admin.
+        let admin = security
+            .authenticate(
+                &ConnectOptions {
+                    user: Some("admin".into()),
+                    pass: Some("pw".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admin.account, "admin");
+
+        // Wrong credentials do NOT fall back to guest.
+        for bad in [
+            ConnectOptions {
+                user: Some("admin".into()),
+                pass: Some("wrong".into()),
+                ..Default::default()
+            },
+            ConnectOptions {
+                user: Some("nobody".into()),
+                pass: Some("pw".into()),
+                ..Default::default()
+            },
+            ConnectOptions {
+                auth_token: Some("bogus".into()),
+                ..Default::default()
+            },
+            ConnectOptions {
+                user: Some("guest".into()),
+                pass: Some("wrong".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(security.authenticate(&bad, None).await.is_err());
+        }
+
+        // Invalid no_auth_user configurations fail startup.
+        for bad in [
+            r#"{"no_auth_user":"missing","users":[{"user":"u","password":"p"}]}"#,
+            r#"{"no_auth_user":"","users":[{"user":"u","password":"p"}]}"#,
+            r#"{"no_auth_user":"u","token":"t"}"#,
+            r#"{"users":[{"user":"u"}]}"#,
+        ] {
+            assert!(
+                Security::from_bytes(bad.as_bytes(), Format::Json).is_err(),
+                "{bad}"
+            );
         }
     }
 }
