@@ -1,0 +1,11 @@
+{
+  "server_cpus": "0-3,8-11",
+  "client_cpus": "4-7,12-15",
+  "topologies": [
+    "nats-nats",
+    "wisp-wisp"
+  ],
+  "nats_version": "nats-server: v2.14.6",
+  "wisp_sha256": "faf55c9551a13e24e89aaecd5f61a0889856b172ed3ab4bc39c585b656427892",
+  "bench_sha256": "152cb875b1bb302ea47c23e421acafaabd2991c146fa68fc036b8217725fb0b8"
+}

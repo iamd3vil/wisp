@@ -1,0 +1,30 @@
+{
+  "server_cpus": "0-3,8-11",
+  "client_cpus": "4-7,12-15",
+  "nats_version": "nats-server: v2.14.6",
+  "wisp_sha256": "faf55c9551a13e24e89aaecd5f61a0889856b172ed3ab4bc39c585b656427892",
+  "bench_sha256": "152cb875b1bb302ea47c23e421acafaabd2991c146fa68fc036b8217725fb0b8",
+  "source_sha256": {
+    "src/metrics.rs": "a5b16a1cf8f9c1f1b1c16996d1c18fe8d11194a410ac76f036cfd9200f14746c",
+    "src/cluster.rs": "f460424e6549a82df8ca83632087567e13622aaccb109714ec2be55ef918bff9",
+    "src/config.rs": "66a2b29b4f5e4e36eb3f7e9c20cfe8b6ec832a75973cae0b233bd18d56a70901",
+    "src/server.rs": "1cd6e80be5f7cf15de5337e7acec37ea9192d15757424167c5913dddb56fb7de",
+    "src/security.rs": "32e79e7ca6ada3e907a9dc6d5a7286bc46a6a8ce6cd3f202c2ab068b63da7b8f",
+    "src/monitoring.rs": "0fedb365125fb19c68fe187143fe1e6c558bdb05c8bd9b22a2816cf64a66b3be",
+    "src/protocol.rs": "167d54f99342817d08fa8e1634793f453a9ffca6c931fa8c84cc98d4c1ba5eea",
+    "src/config_format.rs": "149a5ee148a54cad1641683b09b69d579c1d3396c10c9aee20e8bd1651380201",
+    "src/handler.rs": "40070c7f9c8445f5fb3abe7178a68e14574663692ed87187a687e303c8d14381",
+    "src/error.rs": "32f15a56696b12265b39f4c030f22a5b7d5d17c18b3f3367e1d359b3ad48ba57",
+    "src/dispatch_cache.rs": "4fb4b11def9e1113d3efe2df3c05dbb98e707cef2bd948173967275faaabc7db",
+    "src/heartbeat.rs": "5d17aa39bbc39313ee7097e7399ccb6ad751affda88af15b2534cfbea844be97",
+    "src/command.rs": "74020c4f1cad59484a9497733eed652839d3ee34e8d93cdeb9db929de8a771e7",
+    "src/resources.rs": "b912f238320c12426431eb267460033777a223ba6febdf8d1092ec6e03ca01df",
+    "src/outbound.rs": "6d0a97959bdbbd348c6cc02b451a8d38d9090ead8acac793053001f29aa42155",
+    "src/main.rs": "b9536a28026b9b7bce51bd8f1453ad8e70630c484b995d86273be195e452be3c",
+    "src/transport.rs": "ecf84c9b6c5e0e4078b494b6397faf2dc51734d4e0c4dcacaa05a78591330bea"
+  },
+  "overrides": {
+    "WISP_BIN": "/tmp/wisp-bench-bins/final"
+  },
+  "msgs_multiplier": "1"
+}

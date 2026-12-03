@@ -51,30 +51,32 @@ Then point any NATS client at `nats://127.0.0.1:4222`. The server binds
   certificate rotation) and a bounded drain on SIGTERM or SIGINT. Signal
   handling is Unix-only. See [operations](docs/operations.md).
 
-Gateways, WebSocket and MQTT are not implemented.
+Gateways, route pooling and compression, `$SYS` system events, JWT operator
+mode, account imports and exports, WebSocket and MQTT are not implemented.
 
 ## Performance
 
-Measured on 2026-12-03 on one 8-core Ryzen host against nats-server v2.14.6,
+Measured on 2026-12-04 on one 8-core Ryzen host against nats-server v2.14.6,
 with plaintext connections and no authentication. Median throughput:
 
 | Workload | Wisp | nats-server |
 |---|---:|---:|
-| 1 publisher, 1 subscriber, 64 B | 8.34M msg/s | 5.66M msg/s |
-| 1 publisher, 1 subscriber, 1 KiB | 2.72M msg/s | 3.01M msg/s |
-| 8 publishers, 1 subscriber, 64 B, 100M messages | 8.01M msg/s | 5.72M msg/s |
-| 1 publisher, 1,000 subscribers, 128 B | 8.9M deliveries/s | 2.7M deliveries/s |
-| Request/reply round trip, p50 | 17.3 µs | 20.0 µs |
-| Two-node cluster, 64 B across the route | 7.41M msg/s | 4.20M msg/s |
+| 1 publisher, 1 subscriber, 64 B | 8.36M msg/s | 5.77M msg/s |
+| 1 publisher, 1 subscriber, 1 KiB | 2.90M msg/s | 2.91M msg/s |
+| 8 publishers, 1 subscriber, 64 B, 100M messages | 8.04M msg/s | 5.66M msg/s |
+| 1 publisher, 1,000 subscribers, 128 B | 8.65M deliveries/s | 2.82M deliveries/s |
+| Request/reply round trip, p50 | 17.1 µs | 19.9 µs |
+| Two-node cluster, 64 B across the route | 6.77M msg/s | 4.55M msg/s |
+| Two-node cluster, 1 KiB across the route | 2.11M msg/s | 2.70M msg/s |
 
-In the 100M-message run Wisp used 20.5 CPU-seconds to nats-server's 37.4, and
-both peaked at 23 MiB. Wisp is about 10% slower with 1 KiB messages, on one
-node and across a route. It also used twice the memory with 100,000 distinct
-subjects (45 MiB against 22 MiB).
+In the 100M-message run Wisp used 18.8 CPU-seconds to nats-server's 37.9, and
+both peaked at 24 MiB. Wisp is 22% slower with 1 KiB messages across a route,
+though level with nats-server on one node. It also used twice the memory with
+100,000 distinct subjects (47 MiB against 22 MiB).
 
 Most of these runs are bursts shorter than a second on one machine. They
 compare the two servers on that machine and say little about capacity on
-yours. The [full results](profiling/compare/2026-12-03-current/REPORT.md) cover
+yours. The [full results](profiling/compare/2026-12-04-current/REPORT.md) cover
 every case along with CPU and memory. The
 [benchmark harness](profiling/bench/README.md) reproduces them.
 
@@ -127,10 +129,10 @@ the subscriber's limits yet.
 
 Once a subscriber has half its limit queued, capped at 4 MiB or 32,768 messages,
 publishers sending to it wait for up to 2 ms at a time, and no more than 10 ms
-in total per 1,024 publications. Messages that arrive over a route wait only
-when the subscriber is within a quarter of its limit. A route carries every
-subject from the other server, so if it waited at the lower mark, one slow
-subscriber would hold up all traffic behind it.
+in total per 1,024 publications. Messages that arrive over a route or a leaf
+node link wait only when the subscriber is within a quarter of its limit. Such
+a link carries every subject from the other server, so if it waited at the
+lower mark, one slow subscriber would hold up all traffic behind it.
 
 A subscriber that goes over either limit, or takes more than 10 seconds to
 write one batch, is disconnected and its queued messages are dropped. There is
@@ -152,8 +154,8 @@ cargo build --release --locked
 for t in tests/*_integration.py; do python3 "$t" || break; done
 ```
 
-The integration tests start their own servers from the release build.
-`tls_integration.py` needs `openssl`. Cases that need Go or a `nats-server`
+The integration tests start their own servers from the release build. The TLS,
+cluster and leaf node suites generate certificates with `openssl`. Cases that need Go or a `nats-server`
 binary (found through `NATS_SERVER` or `PATH`) skip themselves when it is
 missing.
 

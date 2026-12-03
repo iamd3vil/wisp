@@ -308,7 +308,8 @@ allowance per read-loop invocation. Exhausting the allowance does not disable ha
 admission: a recipient that exceeds a cap is disconnected, and its queued output
 is discarded. Overload can still cause disconnections; there is no replay.
 
-Messages that arrive over a cluster route wait only for a recipient within a
-quarter of either limit, using the same 2 ms waits and 10 ms allowance. A route
-carries every subject from its peer, so waiting at the pressure mark let one
-slow subscriber hold up all traffic behind it. See [clustering](clustering.md).
+Messages that arrive over a cluster route or a leaf node link wait only for a
+recipient within a quarter of either limit, using the same 2 ms waits and 10 ms
+allowance. Such a link carries every subject from its peer, so waiting at the
+pressure mark let one slow subscriber hold up all traffic behind it. See
+[clustering](clustering.md) and [leaf nodes](leafnodes.md).
