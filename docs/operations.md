@@ -66,17 +66,68 @@ can retain more allocation capacity than a single queue after a burst. Closing a
 its accounted output while writer cancellation reclaims any remaining batch.
 Configure connection/subscription counts and cache capacity alongside byte limits.
 
-## Prometheus and health probes
+## Monitoring and health probes
 
 Set `WISP_MONITOR_ADDR=127.0.0.1:8222` to enable the separate HTTP listener.
 Monitoring is disabled when this setting is absent. Bind it to a reachable address
-when a remote Prometheus server needs access; this listener has no authentication
-or TLS, so use your private management network or a secured proxy.
+when a remote Prometheus server or NATS monitoring tool needs access; this
+listener has no authentication or TLS, so use your private management network or
+a secured proxy.
 
 - `GET /metrics`: Prometheus text exposition (`version=0.0.4`), with HELP and TYPE
   metadata and fixed-cardinality labels.
-- `GET /healthz`: 200 while the monitoring server is alive.
+- `GET /healthz`: 200 (`ok\n`, `text/plain`) while the monitoring server is alive,
+  including during shutdown drain. Accepts `nats-server`'s `js-enabled-only` and
+  `js-server-only` boolean query parameters and returns 400 on invalid boolean
+  values.
 - `GET /readyz`: 200 when ready, 503 when not accepting new work during shutdown.
+- `GET /varz`: server identity, configured limits, uptime, process memory (Linux
+  RSS from `/proc/self/status`) and CPU percentage (Linux `/proc/self/stat`),
+  connection/route/subscription counts, message and byte totals, slow-consumer
+  and stale-connection breakdowns, and HTTP request counts.
+- `GET /connz`: live and recently closed client connections (the closed ring holds
+  up to 1024 entries). Supports `offset` (default 0), `limit` (default 1024),
+  `sort` (`cid`, `start`, `subs`, `pending`, `msgs_to`, `msgs_from`, `bytes_to`,
+  `bytes_from`, `last`, `idle`, `uptime`, `stop`, `reason`), `subs=1|detail`,
+  `cid=<id>`, `state=open|closed|all`, `auth=1` (includes `account` and
+  `authorized_user` when authenticated by username; never passwords or tokens),
+  `acc=<account>`, and `user=<username>`.
+- `GET /subsz`: aggregate routing-table and dispatch-cache statistics. Supports
+  `subs=1`, `offset`, `limit`, `test=<subject>` (must be a valid publish subject),
+  and `acc=<account>`.
+- `GET /routez`: active cluster routes with peer info, counters, `pending_size`,
+  and `subs=1|detail`.
+- `GET /accountz`: list of known accounts, or per-account connection and sublist
+  details with `?acc=<account>`. Returns 400 if the account does not exist.
+- `GET /leafz` and `GET /gatewayz`: valid empty `nats-server` structures
+  (`leafnodes: 0`, `leafs: []`, and empty `outbound_gateways`/`inbound_gateways`).
+
+All JSON endpoints accept an optional `callback=<identifier>` query parameter for
+JSONP (`application/javascript`). Responses are computed on demand when scraped.
+Per-connection inbound counters are batched per connection alongside the
+publication metrics, and per-connection outbound counters are updated by each
+connection's writer task after flushing a batch, avoiding shared per-message
+atomic writes. Passwords, authentication tokens, and cluster route credentials are
+never included in any monitoring output.
+
+### Differences from nats-server v2.14.6
+
+Top-level JSON keys on `/varz`, `/connz`, `/subsz`, `/routez`, `/accountz`,
+`/leafz`, and `/gatewayz` are a subset of `nats-server` v2.14.6. Fields for
+unimplemented features are omitted or zeroed:
+
+- `/varz` omits `gomaxprocs`, `config_digest`, `feature_flags`, `system_account`,
+  and `disk_io_wait_stats`, and leaves `gateway`, `leaf`, `mqtt`, `websocket`, and
+  `jetstream` as empty objects (`remotes: 0`, `leafnodes: 0`). `go` is `"rustc"`.
+- `/connz` omits `rtt` and `name_tag`. When `auth=1` is passed, `account` is
+  always included (for example `"$G"`), and `authorized_user` is included only for
+  username/password logins.
+- `/subsz` reports `cache_hit_rate`, `max_fanout`, and `avg_fanout` from Wisp's
+  dispatch cache rather than nats-server's sublist tree.
+- `/routez` omits `rtt` and always reports `compression: "off"`.
+- `/accountz` omits `system_account`, `imports`, `exports`, and `name_tag`.
+- `/healthz` keeps Wisp's plain-text `200 OK` (`ok\n`) liveness behaviour during
+  shutdown draining instead of returning JSON `{"status":"ok"}` or 503.
 
 ```yaml
 scrape_configs:
