@@ -1,4 +1,4 @@
-//! NATS TLS transport: client upgrade (or handshake-first) and route TLS.
+//! NATS TLS transport: client upgrade (or handshake-first), route TLS, and leafnode TLS.
 use sha2::{Digest, Sha256};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use tokio_rustls::rustls::pki_types::{
     CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, rustls, server::TlsStream};
+use tracing::warn;
 
 fn invalid_tls(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -83,6 +84,63 @@ pub(crate) fn build_client_verifier(
     builder.build().map_err(invalid_tls)
 }
 
+pub(crate) fn build_server_verifier(
+    roots: Arc<rustls::RootCertStore>,
+    crls: Vec<CertificateRevocationListDer<'static>>,
+) -> io::Result<Arc<rustls::client::WebPkiServerVerifier>> {
+    let mut builder = rustls::client::WebPkiServerVerifier::builder(roots);
+    if !crls.is_empty() {
+        builder = builder.with_crls(crls);
+    }
+    builder.build().map_err(invalid_tls)
+}
+
+fn build_server_acceptor(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    client_auth: Option<(
+        Arc<rustls::RootCertStore>,
+        Vec<CertificateRevocationListDer<'static>>,
+    )>,
+) -> io::Result<TlsAcceptor> {
+    let builder = rustls::ServerConfig::builder();
+    let builder = match client_auth {
+        Some((roots, crls)) => {
+            let verifier = build_client_verifier(roots, crls)?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let config = builder.with_single_cert(certs, key).map_err(invalid_tls)?;
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+fn build_client_connector(
+    server_auth: Option<(
+        Arc<rustls::RootCertStore>,
+        Vec<CertificateRevocationListDer<'static>>,
+    )>,
+    client_cert: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+) -> io::Result<TlsConnector> {
+    let builder = rustls::ClientConfig::builder();
+    let builder = match server_auth {
+        Some((roots, crls)) => {
+            let verifier = build_server_verifier(roots, crls)?;
+            builder.with_webpki_verifier(verifier)
+        }
+        None => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureServerVerifier::new())),
+    };
+    let config = match client_cert {
+        Some((certs, key)) => builder
+            .with_client_auth_cert(certs, key)
+            .map_err(invalid_tls)?,
+        None => builder.with_no_client_auth(),
+    };
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
 #[derive(Clone)]
 pub struct TlsSettings {
     pub acceptor: TlsAcceptor,
@@ -112,35 +170,78 @@ impl TlsSettings {
         if !crl_paths.is_empty() && ca.is_none() {
             return Err(invalid_tls("tls_crl requires tls_client_ca"));
         }
-        let (certs, key) = load_cert_and_key(cert, key)?;
-        let builder = rustls::ServerConfig::builder();
         let verify = ca.is_some();
-        let mut client_ca_hash = None;
-        let mut client_crl_hash = None;
-        let builder = if let Some(ca) = ca {
-            let (roots, ca_hash) = load_root_store(ca)?;
+        Self::load_with_verify(cert, key, ca, crl_paths, verify, handshake_first, timeout).map(Some)
+    }
+
+    pub fn load_leaf(
+        cert: Option<&Path>,
+        key: Option<&Path>,
+        ca: Option<&Path>,
+        crl_paths: &[PathBuf],
+        verify: bool,
+        handshake_first: bool,
+        timeout: u64,
+    ) -> io::Result<Self> {
+        if verify && ca.is_none() {
+            return Err(invalid_tls(
+                "leafnodes.tls.verify requires leafnodes.tls.ca",
+            ));
+        }
+        if !crl_paths.is_empty() && (!verify || ca.is_none()) {
+            return Err(invalid_tls(
+                "leafnodes.tls.crl requires leafnodes.tls.verify and leafnodes.tls.ca",
+            ));
+        }
+        Self::load_with_verify(cert, key, ca, crl_paths, verify, handshake_first, timeout)
+    }
+
+    fn load_with_verify(
+        cert: Option<&Path>,
+        key: Option<&Path>,
+        ca: Option<&Path>,
+        crl_paths: &[PathBuf],
+        verify: bool,
+        handshake_first: bool,
+        timeout: u64,
+    ) -> io::Result<Self> {
+        let (certs, key) = load_cert_and_key(cert, key)?;
+        let (client_auth, client_ca_hash, client_crl_hash) = if verify {
+            let (roots, ca_hash) = load_root_store(ca.expect("validated CA for verify"))?;
             let (crls, crl_hash) = load_crls(crl_paths)?;
-            client_ca_hash = Some(ca_hash);
-            client_crl_hash = crl_hash;
-            let verifier = build_client_verifier(roots, crls)?;
-            builder.with_client_cert_verifier(verifier)
+            (Some((roots, crls)), Some(ca_hash), crl_hash)
         } else {
-            builder.with_no_client_auth()
+            (None, None, None)
         };
-        let config = builder.with_single_cert(certs, key).map_err(invalid_tls)?;
-        Ok(Some(Self {
-            acceptor: TlsAcceptor::from(Arc::new(config)),
+        let acceptor = build_server_acceptor(certs, key, client_auth)?;
+        Ok(Self {
+            acceptor,
             verify,
             handshake_first,
             client_ca_hash,
             client_crl_hash,
             timeout: Duration::from_millis(timeout),
-        }))
+        })
+    }
+
+    /// Whether server TLS trust policy changed and accepted connections must
+    /// reconnect. Certificate/key rotation alone returns false.
+    pub fn policy_changed(old: Option<&Self>, new: Option<&Self>) -> bool {
+        match (old, new) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                a.verify != b.verify
+                    || a.handshake_first != b.handshake_first
+                    || a.client_ca_hash != b.client_ca_hash
+                    || a.client_crl_hash != b.client_crl_hash
+            }
+            _ => true,
+        }
     }
 }
 
-/// Skips certificate chain and hostname verification when `cluster.tls.insecure`
-/// is enabled, while still validating TLS handshake signatures.
+/// Skips certificate chain and hostname verification when `insecure` is
+/// explicitly enabled, while still validating TLS handshake signatures.
 #[derive(Debug)]
 struct InsecureServerVerifier(rustls::crypto::WebPkiSupportedAlgorithms);
 
@@ -222,42 +323,21 @@ impl RouteTls {
         };
         let (crls, crl_hash) = load_crls(crl_paths)?;
 
-        let server_builder = rustls::ServerConfig::builder();
-        let server_builder = if verify {
-            let verifier = build_client_verifier(
+        let server_auth = verify.then(|| {
+            (
                 roots.clone().expect("validated CA for verify"),
                 crls.clone(),
-            )?;
-            server_builder.with_client_cert_verifier(verifier)
-        } else {
-            server_builder.with_no_client_auth()
-        };
-        let server_config = server_builder
-            .with_single_cert(certs.clone(), key.clone_key())
-            .map_err(invalid_tls)?;
+            )
+        });
+        let acceptor = build_server_acceptor(certs.clone(), key.clone_key(), server_auth)?;
 
-        let client_builder = rustls::ClientConfig::builder();
-        let client_builder = if insecure {
-            client_builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(InsecureServerVerifier::new()))
-        } else {
-            let mut verifier_builder = rustls::client::WebPkiServerVerifier::builder(
-                roots.expect("validated CA for server verification"),
-            );
-            if !crls.is_empty() {
-                verifier_builder = verifier_builder.with_crls(crls);
-            }
-            let verifier = verifier_builder.build().map_err(invalid_tls)?;
-            client_builder.with_webpki_verifier(verifier)
-        };
-        let client_config = client_builder
-            .with_client_auth_cert(certs, key)
-            .map_err(invalid_tls)?;
+        let client_server_auth =
+            (!insecure).then(|| (roots.expect("validated CA for server verification"), crls));
+        let connector = build_client_connector(client_server_auth, Some((certs, key)))?;
 
         Ok(Self {
-            acceptor: TlsAcceptor::from(Arc::new(server_config)),
-            connector: TlsConnector::from(Arc::new(client_config)),
+            acceptor,
+            connector,
             verify,
             insecure,
             timeout: Duration::from_millis(timeout),
@@ -280,6 +360,92 @@ impl RouteTls {
             _ => true,
         }
     }
+}
+
+/// TLS state for a solicited leafnode remote connection.
+#[derive(Clone)]
+pub struct LeafClientTls {
+    pub connector: TlsConnector,
+    pub handshake_first: bool,
+    pub insecure: bool,
+    pub timeout: Duration,
+    pub ca_hash: Option<[u8; 32]>,
+    pub crl_hash: Option<[u8; 32]>,
+}
+
+impl LeafClientTls {
+    pub fn load(
+        ca: Option<&Path>,
+        cert: Option<&Path>,
+        key: Option<&Path>,
+        crl_paths: &[PathBuf],
+        handshake_first: bool,
+        insecure: bool,
+        timeout: u64,
+    ) -> io::Result<Self> {
+        if cert.is_some() != key.is_some() {
+            return Err(invalid_tls(
+                "leafnodes.remotes.tls cert and key must be set together",
+            ));
+        }
+        if !insecure && ca.is_none() {
+            return Err(invalid_tls(
+                "leafnodes.remotes.tls.ca is required unless insecure is true",
+            ));
+        }
+        if insecure && !crl_paths.is_empty() {
+            return Err(invalid_tls(
+                "leafnodes.remotes.tls.crl cannot be combined with insecure",
+            ));
+        }
+        let (server_auth, ca_hash, crl_hash) = if insecure {
+            warn!(
+                "Leafnode remote TLS has insecure=true; hub certificate and hostname verification are disabled"
+            );
+            (None, None, None)
+        } else {
+            let (roots, ca_hash) =
+                load_root_store(ca.expect("validated CA for leaf remote verification"))?;
+            let (crls, crl_hash) = load_crls(crl_paths)?;
+            (Some((roots, crls)), Some(ca_hash), crl_hash)
+        };
+        let client_cert = if cert.is_some() {
+            Some(load_cert_and_key(cert, key)?)
+        } else {
+            None
+        };
+        let connector = build_client_connector(server_auth, client_cert)?;
+        Ok(Self {
+            connector,
+            handshake_first,
+            insecure,
+            timeout: Duration::from_millis(timeout),
+            ca_hash,
+            crl_hash,
+        })
+    }
+
+    /// Whether remote trust policy changed and an established remote link must
+    /// reconnect. Client certificate/key rotation alone returns false.
+    pub fn policy_changed(old: Option<&Self>, new: Option<&Self>) -> bool {
+        match (old, new) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                a.handshake_first != b.handshake_first
+                    || a.insecure != b.insecure
+                    || a.ca_hash != b.ca_hash
+                    || a.crl_hash != b.crl_hash
+            }
+            _ => true,
+        }
+    }
+}
+
+/// Loaded TLS material for leafnode accept listener and solicited remotes.
+#[derive(Clone, Default)]
+pub struct LeafTls {
+    pub server: Option<TlsSettings>,
+    pub remotes: Vec<Option<LeafClientTls>>,
 }
 
 /// Split one control line (including its terminator) from `buffer`, reading
