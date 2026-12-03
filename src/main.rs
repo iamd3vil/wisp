@@ -87,6 +87,7 @@ async fn main() -> ServerResult<()> {
             config.clone(),
             &server_info,
             runtime.security.clone(),
+            runtime.leaf_tls.clone(),
             resources.clone(),
         )
     });

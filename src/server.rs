@@ -228,6 +228,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         self.security = replacement.security.clone();
         if let Some(leafnodes) = &self.leafnodes_handle {
             leafnodes.update_security(self.security.clone());
+            leafnodes.reload_tls(replacement.leaf_tls.clone());
         }
         self.accounts = Arc::new(accounts);
         self.directory.replace(self.accounts.clone());

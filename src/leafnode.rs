@@ -17,6 +17,7 @@ use crate::heartbeat::Heartbeat;
 use crate::outbound::{self, CloseReason, Sender};
 use crate::protocol::{self, ConnectOptions, ServerInfo};
 use crate::security::Security;
+use crate::transport::{LeafClientTls, LeafTls, TlsSettings};
 use bytes::{Bytes, BytesMut};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,6 +49,21 @@ fn digest(s: &str) -> [u8; 32] {
 
 fn is_loop_error(message: &str) -> bool {
     message.to_ascii_lowercase().contains("loop detected")
+}
+
+fn parse_hub_info(line: &[u8]) -> ServerResult<ServerInfo> {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let (command, args) = protocol::parse_command_line_bytes(line)?;
+    if !command.eq_ignore_ascii_case(b"INFO") {
+        return Err(ServerError::InvalidProtocol(
+            "Expected INFO from leafnode hub".into(),
+        ));
+    }
+    let args = std::str::from_utf8(args)
+        .map_err(|_| ServerError::InvalidProtocol("Invalid UTF-8 leafnode INFO".into()))?;
+    serde_json::from_str::<ServerInfo>(args)
+        .map_err(|_| ServerError::InvalidProtocol("Invalid leafnode INFO".into()))
 }
 
 #[derive(Clone, Copy)]
@@ -150,8 +166,7 @@ impl LeafAuth {
                 if !fallback.enabled() {
                     return Ok("$G".into());
                 }
-                // Leaf connections carry no nonce and no TLS yet, so NKey and
-                // certificate-mapped users cannot authenticate here.
+                // Leaf connections do not use nonces or certificate-to-user mapping.
                 let identity = fallback.authenticate(options, None, None).await?;
                 Ok(identity.map_or_else(|| "$G".into(), |id| id.account.clone()))
             }
@@ -203,6 +218,10 @@ pub struct LeafNodes {
     base_info: ServerInfo,
     auth: LeafAuth,
     security: RwLock<Arc<Security>>,
+    server_tls: RwLock<Option<TlsSettings>>,
+    server_revoke: tokio::sync::watch::Sender<u64>,
+    remote_tls: Vec<RwLock<Option<LeafClientTls>>>,
+    remote_revokes: Vec<tokio::sync::watch::Sender<u64>>,
     next_connection: AtomicU64,
     resources: Arc<crate::resources::Resources>,
 }
@@ -212,9 +231,18 @@ impl LeafNodes {
         config: LeafNodesConfig,
         server_info: &ServerInfo,
         security: Arc<Security>,
+        leaf_tls: LeafTls,
         resources: Arc<crate::resources::Resources>,
     ) -> Arc<Self> {
         let auth = LeafAuth::from_config(config.authorization.as_ref());
+        let (server_revoke, _) = tokio::sync::watch::channel(0u64);
+        let mut remote_iter = leaf_tls.remotes.into_iter();
+        let mut remote_tls = Vec::with_capacity(config.remotes.len());
+        let mut remote_revokes = Vec::with_capacity(config.remotes.len());
+        for _ in 0..config.remotes.len() {
+            remote_tls.push(RwLock::new(remote_iter.next().flatten()));
+            remote_revokes.push(tokio::sync::watch::channel(0u64).0);
+        }
         Arc::new(Self {
             server_id: server_info.server_id.clone(),
             server_name: server_info.server_name.clone(),
@@ -223,6 +251,10 @@ impl LeafNodes {
             base_info: server_info.clone(),
             auth,
             security: RwLock::new(security),
+            server_tls: RwLock::new(leaf_tls.server),
+            server_revoke,
+            remote_tls,
+            remote_revokes,
             config,
             next_connection: AtomicU64::new(1),
             resources,
@@ -233,6 +265,56 @@ impl LeafNodes {
         *self.security.write().unwrap() = security;
     }
 
+    /// Apply reloaded leafnode TLS material. Certificate/key rotation alone
+    /// keeps established links up and applies to future handshakes; CA, CRL,
+    /// `verify`, `handshake_first`, `insecure`, or enable/disable changes
+    /// disconnect affected links so they reconnect under the new policy.
+    pub fn reload_tls(&self, next: LeafTls) {
+        let revoke_server = {
+            let mut current = self.server_tls.write().unwrap();
+            let changed = TlsSettings::policy_changed(current.as_ref(), next.server.as_ref());
+            *current = next.server;
+            changed
+        };
+        if revoke_server {
+            self.server_revoke
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+        for (idx, next_remote) in next.remotes.into_iter().enumerate() {
+            let Some(slot) = self.remote_tls.get(idx) else {
+                break;
+            };
+            let revoke_remote = {
+                let mut current = slot.write().unwrap();
+                let changed = LeafClientTls::policy_changed(current.as_ref(), next_remote.as_ref());
+                *current = next_remote;
+                changed
+            };
+            if revoke_remote {
+                self.remote_revokes[idx]
+                    .send_modify(|generation| *generation = generation.wrapping_add(1));
+            }
+        }
+    }
+
+    fn server_tls(&self) -> Option<TlsSettings> {
+        self.server_tls.read().unwrap().clone()
+    }
+
+    fn subscribe_server_revoke(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.server_revoke.subscribe()
+    }
+
+    fn remote_tls(&self, index: usize) -> Option<LeafClientTls> {
+        self.remote_tls
+            .get(index)
+            .and_then(|slot| slot.read().unwrap().clone())
+    }
+
+    fn subscribe_remote_revoke(&self, index: usize) -> tokio::sync::watch::Receiver<u64> {
+        self.remote_revokes[index].subscribe()
+    }
+
     fn current_security(&self) -> Arc<Security> {
         self.security.read().unwrap().clone()
     }
@@ -241,7 +323,12 @@ impl LeafNodes {
         self.auth.requires_auth(&self.current_security())
     }
 
-    fn accept_info_frame(&self, connection: u64, bound_port: u16) -> ServerResult<Bytes> {
+    fn accept_info_frame(
+        &self,
+        connection: u64,
+        bound_port: u16,
+        tls: Option<&TlsSettings>,
+    ) -> ServerResult<Bytes> {
         let advertised = self.config.advertised_leaf(bound_port);
         let mut info = self.base_info.clone();
         info.host = self.config.listen_host().to_owned();
@@ -257,8 +344,8 @@ impl LeafNodes {
         info.connect_urls = None;
         info.ws_connect_urls = None;
         info.auth_required = Some(self.auth_required());
-        info.tls_required = None;
-        info.tls_verify = None;
+        info.tls_required = tls.map(|_| true);
+        info.tls_verify = tls.map(|t| t.verify);
         info.dialer_tiebreak = None;
         info.compression = None;
         info.info_on_connect = None;
@@ -270,6 +357,7 @@ impl LeafNodes {
         remote: &LeafRemoteConfig,
         url: &ParsedLeafUrl,
         local_account: &str,
+        encrypted: bool,
     ) -> Bytes {
         // Standalone Wisp servers share the default server_name "Wisp", so use
         // server_id as the origin cluster name when clustering is not enabled.
@@ -286,6 +374,9 @@ impl LeafNodes {
             "protocol": 2,
             "remote_account": local_account,
         });
+        if encrypted {
+            options["tls_required"] = true.into();
+        }
         if let (Some(user), Some(pass)) = (&remote.user, &remote.password) {
             options["user"] = user.as_str().into();
             options["pass"] = pass.as_str().into();
@@ -311,10 +402,11 @@ pub async fn run<H: NatsServerHandler + Clone>(
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut tasks = tokio::task::JoinSet::new();
-    for remote in leafnodes.config.remotes.clone() {
+    for (remote_index, remote) in leafnodes.config.remotes.iter().cloned().enumerate() {
         tasks.spawn(dial_remote(
             leafnodes.clone(),
             accounts.clone(),
+            remote_index,
             remote,
             settings,
             shutdown.clone(),
@@ -337,16 +429,11 @@ pub async fn run<H: NatsServerHandler + Clone>(
                         let (leafnodes, accounts, shutdown) =
                             (leafnodes.clone(), accounts.clone(), shutdown.clone());
                         tasks.spawn(async move {
-                            if stream.set_nodelay(true).is_err() {
-                                return;
-                            }
-                            let (read_half, write_half) = stream.into_split();
-                            let _ = run_leaf(
+                            let _ = accept_leaf(
                                 leafnodes,
                                 accounts,
-                                read_half,
-                                write_half,
-                                Mode::Accept { bound_port },
+                                stream,
+                                bound_port,
                                 settings,
                                 shutdown,
                             )
@@ -368,6 +455,91 @@ pub async fn run<H: NatsServerHandler + Clone>(
     }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+}
+
+async fn accept_leaf<H: NatsServerHandler + Clone>(
+    leafnodes: Arc<LeafNodes>,
+    accounts: Arc<Accounts<H>>,
+    stream: TcpStream,
+    bound_port: u16,
+    settings: LeafSettings,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Outcome {
+    if stream.set_nodelay(true).is_err() {
+        return Outcome::Failed;
+    }
+    let connection = leafnodes.next_connection.fetch_add(1, Ordering::Relaxed);
+    let mut revoke = leafnodes.subscribe_server_revoke();
+    revoke.borrow_and_update();
+    let tls = leafnodes.server_tls();
+    if let Some(tls) = tls {
+        let Ok(info_frame) = leafnodes.accept_info_frame(connection, bound_port, Some(&tls)) else {
+            return Outcome::Failed;
+        };
+        let handshake = async {
+            let mut stream = stream;
+            if !tls.handshake_first {
+                stream.write_all(&info_frame).await?;
+                stream.flush().await?;
+            }
+            tls.acceptor.accept(stream).await.map_err(ServerError::from)
+        };
+        let tls_stream = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Outcome::Shutdown,
+            _ = revoke.changed() => return Outcome::Failed,
+            result = tokio::time::timeout(tls.timeout, handshake) => match result {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => {
+                    warn!(connection, error=%e, "Leafnode TLS accept handshake failed");
+                    leafnodes.resources.metrics.tls_errors.fetch_add(1, Ordering::Relaxed);
+                    return Outcome::Failed;
+                }
+                Err(_) => {
+                    warn!(connection, "Leafnode TLS accept handshake timed out");
+                    leafnodes.resources.metrics.tls_errors.fetch_add(1, Ordering::Relaxed);
+                    return Outcome::Failed;
+                }
+            }
+        };
+        let (read_half, write_half) = tokio::io::split(tls_stream);
+        run_leaf(
+            leafnodes,
+            accounts,
+            connection,
+            read_half,
+            write_half,
+            Mode::Accept {
+                info_frame: tls.handshake_first.then_some(info_frame),
+            },
+            true,
+            settings,
+            shutdown,
+            revoke,
+        )
+        .await
+    } else {
+        let Ok(info_frame) = leafnodes.accept_info_frame(connection, bound_port, None) else {
+            return Outcome::Failed;
+        };
+        // Plaintext leaf connections keep unboxed owned TCP halves for zero-overhead IO.
+        let (read_half, write_half) = stream.into_split();
+        run_leaf(
+            leafnodes,
+            accounts,
+            connection,
+            read_half,
+            write_half,
+            Mode::Accept {
+                info_frame: Some(info_frame),
+            },
+            false,
+            settings,
+            shutdown,
+            revoke,
+        )
+        .await
+    }
 }
 
 struct RemoteUrlPool {
@@ -435,11 +607,14 @@ impl RemoteUrlPool {
 async fn dial_remote<H: NatsServerHandler + Clone>(
     leafnodes: Arc<LeafNodes>,
     accounts: Arc<Accounts<H>>,
+    remote_index: usize,
     remote: LeafRemoteConfig,
     settings: LeafSettings,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let pool = Arc::new(RemoteUrlPool::new(&remote));
+    let mut revoke = leafnodes.subscribe_remote_revoke(remote_index);
+    revoke.borrow_and_update();
     let mut index = 0usize;
     let mut backoff = INITIAL_RECONNECT_DELAY;
     loop {
@@ -460,24 +635,22 @@ async fn dial_remote<H: NatsServerHandler + Clone>(
         match connected {
             Ok(Ok(stream)) => {
                 if stream.set_nodelay(true).is_ok() {
-                    let (read_half, write_half) = stream.into_split();
-                    let outcome = run_leaf(
+                    let outcome = solicit_leaf(
                         leafnodes.clone(),
                         accounts.clone(),
-                        read_half,
-                        write_half,
-                        Mode::Solicit(Box::new(SolicitMode {
-                            remote: remote.clone(),
-                            url: url.clone(),
-                            pool: pool.clone(),
-                        })),
+                        remote_index,
+                        remote.clone(),
+                        url.clone(),
+                        pool.clone(),
+                        stream,
                         settings,
                         shutdown.clone(),
+                        revoke.clone(),
                     )
                     .await;
                     match outcome {
                         Outcome::SelfLeaf | Outcome::Shutdown => break,
-                        Outcome::Established => {
+                        Outcome::Established | Outcome::Revoked => {
                             backoff = INITIAL_RECONNECT_DELAY;
                             sleep_delay = INITIAL_RECONNECT_DELAY;
                         }
@@ -503,11 +676,180 @@ async fn dial_remote<H: NatsServerHandler + Clone>(
         if *shutdown.borrow() {
             break;
         }
+        // Advance revoke watch if we already handled a reload during solicit_leaf.
+        if revoke.has_changed().unwrap_or(false) {
+            revoke.borrow_and_update();
+            backoff = INITIAL_RECONNECT_DELAY;
+            continue;
+        }
         tokio::select! {
             biased;
             _ = shutdown.changed() => break,
+            _ = revoke.changed() => {
+                backoff = INITIAL_RECONNECT_DELAY;
+            }
             _ = tokio::time::sleep(jitter_delay(sleep_delay)) => {}
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn solicit_leaf<H: NatsServerHandler + Clone>(
+    leafnodes: Arc<LeafNodes>,
+    accounts: Arc<Accounts<H>>,
+    remote_index: usize,
+    remote: LeafRemoteConfig,
+    url: ParsedLeafUrl,
+    pool: Arc<RemoteUrlPool>,
+    mut stream: TcpStream,
+    settings: LeafSettings,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut revoke: tokio::sync::watch::Receiver<u64>,
+) -> Outcome {
+    let connection = leafnodes.next_connection.fetch_add(1, Ordering::Relaxed);
+    revoke.borrow_and_update();
+    let tls = leafnodes.remote_tls(remote_index);
+    if let Some(tls) = tls {
+        let server_name =
+            match tokio_rustls::rustls::pki_types::ServerName::try_from(url.host.clone()) {
+                Ok(name) => name,
+                Err(_) => {
+                    warn!(target = %url.host_port(), "Invalid leafnode remote host for TLS");
+                    leafnodes
+                        .resources
+                        .metrics
+                        .tls_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Outcome::Failed;
+                }
+            };
+        let pre_info = if tls.handshake_first {
+            None
+        } else {
+            let mut buf = BytesMut::with_capacity(4096);
+            let read_info = async {
+                let line = crate::transport::read_line(
+                    &mut stream,
+                    &mut buf,
+                    settings.max_control_line,
+                    || {},
+                )
+                .await?;
+                parse_hub_info(&line)
+            };
+            let info = tokio::select! {
+                biased;
+                _ = shutdown.changed() => return Outcome::Shutdown,
+                _ = revoke.changed() => return Outcome::Revoked,
+                res = tokio::time::timeout(CONNECT_TIMEOUT, read_info) => match res {
+                    Ok(Ok(info)) => info,
+                    Ok(Err(e)) => {
+                        warn!(target = %url.host_port(), error=%e, "Leafnode remote INFO failed");
+                        return Outcome::Failed;
+                    }
+                    Err(_) => {
+                        warn!(target = %url.host_port(), "Leafnode remote INFO timed out");
+                        return Outcome::Failed;
+                    }
+                }
+            };
+            if info.server_id == leafnodes.server_id {
+                return Outcome::SelfLeaf;
+            }
+            if let (Some(ours), Some(theirs)) =
+                (leafnodes.cluster_name.as_deref(), info.cluster.as_deref())
+                && ours == theirs
+            {
+                warn!(
+                    target = %url.host_port(),
+                    "Loop detected: remote hub shares cluster name"
+                );
+                return Outcome::LoopDetected;
+            }
+            if info.tls_required != Some(true) {
+                warn!(
+                    target = %url.host_port(),
+                    "Remote hub does not require TLS; refusing plaintext downgrade"
+                );
+                leafnodes
+                    .resources
+                    .metrics
+                    .tls_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return Outcome::Failed;
+            }
+            if !buf.is_empty() {
+                warn!(
+                    target = %url.host_port(),
+                    "Unexpected data after leafnode INFO before TLS upgrade"
+                );
+                leafnodes
+                    .resources
+                    .metrics
+                    .tls_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return Outcome::Failed;
+            }
+            Some(info)
+        };
+        let tls_stream = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Outcome::Shutdown,
+            _ = revoke.changed() => return Outcome::Revoked,
+            result = tokio::time::timeout(tls.timeout, tls.connector.connect(server_name, stream)) => match result {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => {
+                    warn!(target = %url.host_port(), error=%e, "Leafnode remote TLS handshake failed");
+                    leafnodes.resources.metrics.tls_errors.fetch_add(1, Ordering::Relaxed);
+                    return Outcome::Failed;
+                }
+                Err(_) => {
+                    warn!(target = %url.host_port(), "Leafnode remote TLS handshake timed out");
+                    leafnodes.resources.metrics.tls_errors.fetch_add(1, Ordering::Relaxed);
+                    return Outcome::Failed;
+                }
+            }
+        };
+        let (read_half, write_half) = tokio::io::split(tls_stream);
+        run_leaf(
+            leafnodes,
+            accounts,
+            connection,
+            read_half,
+            write_half,
+            Mode::Solicit(Box::new(SolicitMode {
+                remote,
+                url,
+                pool,
+                pre_info,
+            })),
+            true,
+            settings,
+            shutdown,
+            revoke,
+        )
+        .await
+    } else {
+        // Plaintext leaf connections keep unboxed owned TCP halves for zero-overhead IO.
+        let (read_half, write_half) = stream.into_split();
+        run_leaf(
+            leafnodes,
+            accounts,
+            connection,
+            read_half,
+            write_half,
+            Mode::Solicit(Box::new(SolicitMode {
+                remote,
+                url,
+                pool,
+                pre_info: None,
+            })),
+            false,
+            settings,
+            shutdown,
+            revoke,
+        )
+        .await
     }
 }
 
@@ -515,38 +857,43 @@ struct SolicitMode {
     remote: LeafRemoteConfig,
     url: ParsedLeafUrl,
     pool: Arc<RemoteUrlPool>,
+    pre_info: Option<ServerInfo>,
 }
 
 enum Mode {
-    Accept { bound_port: u16 },
+    Accept { info_frame: Option<Bytes> },
     Solicit(Box<SolicitMode>),
 }
 
 enum Outcome {
     Established,
+    Revoked,
     Failed,
     LoopDetected,
     SelfLeaf,
     Shutdown,
 }
 
-/// Drive one leafnode connection over generic async read/write halves so a
-/// future leaf TLS wrapper can plug in without changing session logic.
+/// Drive one leafnode connection over generic async read/write halves so
+/// plaintext and TLS sessions share identical protocol and interest logic.
+#[allow(clippy::too_many_arguments)]
 async fn run_leaf<R, W, H>(
     leafnodes: Arc<LeafNodes>,
     accounts: Arc<Accounts<H>>,
+    connection: u64,
     reader: R,
     writer: W,
     mode: Mode,
+    encrypted: bool,
     settings: LeafSettings,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut revoke: tokio::sync::watch::Receiver<u64>,
 ) -> Outcome
 where
     R: AsyncRead + Unpin,
     W: AsyncWriteExt + Unpin + Send + 'static,
     H: NatsServerHandler + Clone,
 {
-    let connection = leafnodes.next_connection.fetch_add(1, Ordering::Relaxed);
     let (sender, mut receiver) = outbound::instrumented_channel(
         u64::MAX / 2 - connection,
         settings.limits,
@@ -566,6 +913,7 @@ where
         accounts,
         sender: sender.clone(),
         mode,
+        encrypted,
         settings,
         connection,
         reader,
@@ -580,9 +928,11 @@ where
         leaf_id: crate::server::generate_client_id(),
     };
     let mut interrupted = false;
+    let mut revoked = false;
     let result = tokio::select! {
         biased;
         _ = shutdown.changed() => { interrupted = true; Ok(()) }
+        _ = revoke.changed() => { revoked = true; Err(ServerError::ClientDisconnected) }
         result = session.process() => result,
         _ = &mut writer_task => Err(ServerError::ClientDisconnected),
         _ = sender.closed() => Err(ServerError::ClientDisconnected),
@@ -592,6 +942,7 @@ where
         Err(ServerError::InvalidProtocol(msg)) if msg == "Leafnode to self" => Outcome::SelfLeaf,
         Err(ServerError::InvalidProtocol(msg)) if is_loop_error(msg) => Outcome::LoopDetected,
         _ if interrupted => Outcome::Shutdown,
+        _ if revoked => Outcome::Revoked,
         _ if session.registered => Outcome::Established,
         _ => Outcome::Failed,
     };
@@ -646,6 +997,7 @@ struct Session<'a, R: AsyncRead + Unpin, H: NatsServerHandler + Clone> {
     accounts: Arc<Accounts<H>>,
     sender: Sender,
     mode: Mode,
+    encrypted: bool,
     settings: LeafSettings,
     connection: u64,
     reader: R,
@@ -743,14 +1095,13 @@ impl<R: AsyncRead + Unpin, H: NatsServerHandler + Clone> Session<'_, R, H> {
     }
 
     async fn handshake_accepted(&mut self) -> ServerResult<()> {
-        let bound_port = match self.mode {
-            Mode::Accept { bound_port } => bound_port,
+        let info_frame = match &mut self.mode {
+            Mode::Accept { info_frame } => info_frame.take(),
             Mode::Solicit(_) => unreachable!(),
         };
-        let info_frame = self
-            .leafnodes
-            .accept_info_frame(self.connection, bound_port)?;
-        self.send_immediate(info_frame)?;
+        if let Some(info_frame) = info_frame {
+            self.send_immediate(info_frame)?;
+        }
 
         let auth_timeout = self
             .leafnodes
@@ -797,7 +1148,7 @@ impl<R: AsyncRead + Unpin, H: NatsServerHandler + Clone> Session<'_, R, H> {
         .await
         .map_err(|_| ServerError::InvalidProtocol("Authentication Timeout".into()))??;
 
-        if options.tls_required {
+        if options.tls_required && !self.encrypted {
             return Err(ServerError::InvalidProtocol("TLS Required".into()));
         }
         if options.server_id.as_deref() == Some(self.leafnodes.server_id.as_str()) {
@@ -849,6 +1200,7 @@ impl<R: AsyncRead + Unpin, H: NatsServerHandler + Clone> Session<'_, R, H> {
             remote = remote_id,
             account,
             solicited = false,
+            tls = self.encrypted,
             connection = self.connection,
             "Leafnode established"
         );
@@ -856,28 +1208,25 @@ impl<R: AsyncRead + Unpin, H: NatsServerHandler + Clone> Session<'_, R, H> {
     }
 
     async fn handshake_solicited(&mut self) -> ServerResult<()> {
-        let (remote, url, pool) = match &self.mode {
-            Mode::Solicit(s) => (s.remote.clone(), s.url.clone(), s.pool.clone()),
+        let (remote, url, pool, pre_info) = match &mut self.mode {
+            Mode::Solicit(s) => (
+                s.remote.clone(),
+                s.url.clone(),
+                s.pool.clone(),
+                s.pre_info.take(),
+            ),
             Mode::Accept { .. } => unreachable!(),
         };
-        // 1. Read the hub's initial INFO line.
-        let info = tokio::time::timeout(CONNECT_TIMEOUT, async {
-            let line = self.read_line().await?;
-            let line = line.strip_suffix(b"\n").unwrap_or(&line);
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let (command, args) = protocol::parse_command_line_bytes(line)?;
-            if !command.eq_ignore_ascii_case(b"INFO") {
-                return Err(ServerError::InvalidProtocol(
-                    "Expected INFO from leafnode hub".into(),
-                ));
-            }
-            let args = std::str::from_utf8(args)
-                .map_err(|_| ServerError::InvalidProtocol("Invalid UTF-8 leafnode INFO".into()))?;
-            serde_json::from_str::<ServerInfo>(args)
-                .map_err(|_| ServerError::InvalidProtocol("Invalid leafnode INFO".into()))
-        })
-        .await
-        .map_err(|_| ServerError::InvalidProtocol("Leafnode INFO timeout".into()))??;
+        // 1. Use the hub INFO read before TLS upgrade, or read INFO now (plaintext or TLS-first).
+        let info = match pre_info {
+            Some(info) => info,
+            None => tokio::time::timeout(CONNECT_TIMEOUT, async {
+                let line = self.read_line().await?;
+                parse_hub_info(&line)
+            })
+            .await
+            .map_err(|_| ServerError::InvalidProtocol("Leafnode INFO timeout".into()))??,
+        };
 
         if info.server_id == self.leafnodes.server_id {
             return Err(ServerError::InvalidProtocol("Leafnode to self".into()));
@@ -891,9 +1240,9 @@ impl<R: AsyncRead + Unpin, H: NatsServerHandler + Clone> Session<'_, R, H> {
                 "Loop detected: remote hub shares cluster name".into(),
             ));
         }
-        if info.tls_required == Some(true) {
+        if !self.encrypted && info.tls_required == Some(true) {
             return Err(ServerError::InvalidProtocol(
-                "Remote hub requires TLS; leafnode TLS is not supported".into(),
+                "Remote hub requires TLS; configure leafnodes.remotes[].tls".into(),
             ));
         }
         if let Some(urls) = &info.leafnode_urls {
@@ -909,7 +1258,9 @@ impl<R: AsyncRead + Unpin, H: NatsServerHandler + Clone> Session<'_, R, H> {
 
         // 2. Send CONNECT followed by PING to confirm acceptance before
         // registering interest or marking the link established.
-        let connect = self.leafnodes.connect_frame(&remote, &url, &local_account);
+        let connect = self
+            .leafnodes
+            .connect_frame(&remote, &url, &local_account, self.encrypted);
         self.send(connect)?;
         self.send_immediate(Bytes::from_static(b"PING\r\n"))?;
 
@@ -1021,6 +1372,7 @@ impl<R: AsyncRead + Unpin, H: NatsServerHandler + Clone> Session<'_, R, H> {
             account = local_account,
             target = %url.host_port(),
             solicited = true,
+            tls = self.encrypted,
             connection = self.connection,
             "Leafnode established"
         );
