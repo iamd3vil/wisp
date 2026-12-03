@@ -1,0 +1,26 @@
+{
+  "versions": {
+    "before": {
+      "path": "/tmp/wisp-prof/wisp-f9ee160",
+      "sha256": "a944275b873b5ef1556fb88498eea196551bb54b081fa8dbdf788419b4668640"
+    },
+    "after": {
+      "path": "/tmp/wisp-prof/wisp-routebatch",
+      "sha256": "076b8c579af3c419f4660b1823ba9c9f477f977ab4b6cae479cf49a57842acc6"
+    },
+    "nats": {
+      "path": "/tmp/wisp-bench-tools/nats-server",
+      "sha256": "81d6ed3650a68d4a27018a073eea60f1b39b0262f774b445661fff53add96756"
+    }
+  },
+  "bench_sha256": "2ad9963a5f2adcb563e823417d06ae4fdb5e8bf066c72dbf5dcc19a8eebc07f2",
+  "server_cpus": "0-3,8-11",
+  "client_cpus": "4-7,12-15",
+  "msgs": 100000000,
+  "subs": 1,
+  "pubs": 8,
+  "size": 64,
+  "repeats": 5,
+  "version_env": {},
+  "machine": "Linux hercules 7.0.0-43-generic #43~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Sat Oct 31 06:52:47 UTC 2 x86_64 x86_64 x86_64 GNU/Linux"
+}

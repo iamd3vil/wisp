@@ -1,0 +1,29 @@
+{
+  "server_cpus": "0-3,8-11",
+  "client_cpus": "4-7,12-15",
+  "nats_version": "nats-server: v2.14.6",
+  "wisp_sha256": "076b8c579af3c419f4660b1823ba9c9f477f977ab4b6cae479cf49a57842acc6",
+  "bench_sha256": "2ad9963a5f2adcb563e823417d06ae4fdb5e8bf066c72dbf5dcc19a8eebc07f2",
+  "source_sha256": {
+    "src/metrics.rs": "a5b16a1cf8f9c1f1b1c16996d1c18fe8d11194a410ac76f036cfd9200f14746c",
+    "src/cluster.rs": "f460424e6549a82df8ca83632087567e13622aaccb109714ec2be55ef918bff9",
+    "src/config.rs": "765a14414ce4b826b27671e34d3470b52603ccaf8f9cac1b17e048e54efceeb6",
+    "src/server.rs": "1cd6e80be5f7cf15de5337e7acec37ea9192d15757424167c5913dddb56fb7de",
+    "src/security.rs": "d2f5d08ed869c32fd5b6bdd0cb574df0977f29757fcd8c66b878dc885518ed8e",
+    "src/monitoring.rs": "0fedb365125fb19c68fe187143fe1e6c558bdb05c8bd9b22a2816cf64a66b3be",
+    "src/protocol.rs": "167d54f99342817d08fa8e1634793f453a9ffca6c931fa8c84cc98d4c1ba5eea",
+    "src/handler.rs": "11155a2877fc58c84c50aee82b4ee605024db2ebf94d2248970cacf1fcb1aa25",
+    "src/error.rs": "32f15a56696b12265b39f4c030f22a5b7d5d17c18b3f3367e1d359b3ad48ba57",
+    "src/dispatch_cache.rs": "4fb4b11def9e1113d3efe2df3c05dbb98e707cef2bd948173967275faaabc7db",
+    "src/heartbeat.rs": "5d17aa39bbc39313ee7097e7399ccb6ad751affda88af15b2534cfbea844be97",
+    "src/command.rs": "74020c4f1cad59484a9497733eed652839d3ee34e8d93cdeb9db929de8a771e7",
+    "src/resources.rs": "b912f238320c12426431eb267460033777a223ba6febdf8d1092ec6e03ca01df",
+    "src/outbound.rs": "24cdda4fcc56fb08bbe7b22ed86932f71e3ea9d73b22c09ec12d0d2dd1ab0ae2",
+    "src/main.rs": "2d2ebd70e6dd1fe8ffd1a3759e5d2ed012e01665cdfbe4f3c2501bb1a51ce55e",
+    "src/transport.rs": "ecf84c9b6c5e0e4078b494b6397faf2dc51734d4e0c4dcacaa05a78591330bea"
+  },
+  "overrides": {
+    "WISP_BIN": "/tmp/wisp-prof/wisp-routebatch"
+  },
+  "msgs_multiplier": "1"
+}
