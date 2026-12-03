@@ -3,9 +3,44 @@
 use crate::config_format::Format;
 use crate::error::{ServerError, ServerResult};
 use crate::{heartbeat, outbound, resources, security::Security, transport::TlsSettings};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc, time::Duration};
+
+/// Accept either a single path string or a list of path strings in JSON, TOML and HUML.
+fn deserialize_path_list<'de, D>(deserializer: D) -> Result<Vec<PathBuf>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct PathListVisitor;
+    impl<'de> serde::de::Visitor<'de> for PathListVisitor {
+        type Value = Vec<PathBuf>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a path string or a list of path strings")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(vec![PathBuf::from(value)])
+        }
+
+        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+            Ok(vec![PathBuf::from(value)])
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut paths = Vec::new();
+            while let Some(path) = seq.next_element::<PathBuf>()? {
+                paths.push(path);
+            }
+            Ok(paths)
+        }
+    }
+    deserializer.deserialize_any(PathListVisitor)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -17,6 +52,9 @@ pub struct Config {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub tls_client_ca: Option<PathBuf>,
+    #[serde(deserialize_with = "deserialize_path_list")]
+    pub tls_crl: Vec<PathBuf>,
+    pub tls_handshake_first: bool,
     pub tls_timeout_ms: u64,
     pub auth_timeout_ms: u64,
     pub ping_interval_ms: u64,
@@ -127,6 +165,8 @@ impl Default for Config {
             tls_cert: None,
             tls_key: None,
             tls_client_ca: None,
+            tls_crl: Vec::new(),
+            tls_handshake_first: false,
             tls_timeout_ms: 1000,
             auth_timeout_ms: 1000,
             ping_interval_ms: 120_000,
@@ -160,6 +200,11 @@ impl Config {
         };
         // Relative paths in a config file are resolved beside that file.
         if let Some(parent) = path.as_ref().and_then(|p| p.parent()) {
+            let resolve = |p: &mut PathBuf| {
+                if p.is_relative() {
+                    *p = parent.join(&*p);
+                }
+            };
             for p in [
                 &mut c.security_config,
                 &mut c.tls_cert,
@@ -169,9 +214,10 @@ impl Config {
             .into_iter()
             .flatten()
             {
-                if p.is_relative() {
-                    *p = parent.join(&*p);
-                }
+                resolve(p);
+            }
+            for p in &mut c.tls_crl {
+                resolve(p);
             }
         }
         macro_rules! number {
@@ -181,6 +227,21 @@ impl Config {
                         $field = v
                             .parse()
                             .map_err(|_| invalid(concat!($name, " must be an integer")))?
+                    }
+                    Err(std::env::VarError::NotPresent) => {}
+                    Err(_) => return Err(invalid(concat!($name, " must contain valid text"))),
+                }
+            };
+        }
+        macro_rules! boolean {
+            ($field:expr,$name:literal) => {
+                match std::env::var($name) {
+                    Ok(v) => {
+                        $field = match v.trim().to_ascii_lowercase().as_str() {
+                            "1" | "true" => true,
+                            "0" | "false" => false,
+                            _ => return Err(invalid(concat!($name, " must be true or false"))),
+                        };
                     }
                     Err(std::env::VarError::NotPresent) => {}
                     Err(_) => return Err(invalid(concat!($name, " must contain valid text"))),
@@ -208,6 +269,19 @@ impl Config {
         optional!(c.tls_cert, "WISP_TLS_CERT");
         optional!(c.tls_key, "WISP_TLS_KEY");
         optional!(c.tls_client_ca, "WISP_TLS_CLIENT_CA");
+        match std::env::var("WISP_TLS_CRL") {
+            Ok(v) => {
+                c.tls_crl = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+            }
+            Err(std::env::VarError::NotPresent) => {}
+            Err(_) => return Err(invalid("WISP_TLS_CRL must contain valid text")),
+        }
+        boolean!(c.tls_handshake_first, "WISP_TLS_HANDSHAKE_FIRST");
         number!(c.port, "WISP_PORT");
         number!(c.tls_timeout_ms, "WISP_TLS_TIMEOUT_MS");
         number!(c.auth_timeout_ms, "WISP_AUTH_TIMEOUT_MS");
@@ -390,6 +464,8 @@ impl Runtime {
             config.tls_cert.as_deref(),
             config.tls_key.as_deref(),
             config.tls_client_ca.as_deref(),
+            &config.tls_crl,
+            config.tls_handshake_first,
             config.tls_timeout_ms,
         )?;
         Ok(Self {
@@ -446,6 +522,8 @@ mod tests {
         "port": 4333,
         "monitor_addr": "127.0.0.1:8222",
         "security_config": "security.toml",
+        "tls_crl": ["a.crl", "b.crl"],
+        "tls_handshake_first": true,
         "ping_max": 3,
         "max_pending_bytes": 33554432,
         "shutdown_grace_ms": 2500,
@@ -463,6 +541,8 @@ host = "127.0.0.1"
 port = 4333
 monitor_addr = "127.0.0.1:8222"
 security_config = "security.toml"
+tls_crl = ["a.crl", "b.crl"]
+tls_handshake_first = true
 ping_max = 3
 max_pending_bytes = 33554432
 shutdown_grace_ms = 2500
@@ -483,6 +563,10 @@ host: "127.0.0.1"
 port: 4333
 monitor_addr: "127.0.0.1:8222"
 security_config: "security.toml"
+tls_crl::
+  - "a.crl"
+  - "b.crl"
+tls_handshake_first: true
 ping_max: 3
 max_pending_bytes: 33554432
 shutdown_grace_ms: 2500
@@ -505,6 +589,11 @@ cluster::
         assert_eq!(json.port, 4333);
         assert_eq!(json.resources.max_connections, 1000);
         assert_eq!(json.cluster.as_ref().unwrap().routes.len(), 2);
+        assert_eq!(
+            json.tls_crl,
+            vec![PathBuf::from("a.crl"), PathBuf::from("b.crl")]
+        );
+        assert!(json.tls_handshake_first);
         // Unset keys keep their defaults in every format.
         assert_eq!(json.ping_interval_ms, Config::default().ping_interval_ms);
         assert_eq!(
@@ -512,6 +601,14 @@ cluster::
             Some(json.clone())
         );
         assert_eq!(Format::Huml.parse::<Config>(HUML.as_bytes()), Some(json));
+
+        // Single-string CRL path also works in every format.
+        let single_json: Config = Format::Json.parse(br#"{"tls_crl":"one.crl"}"#).unwrap();
+        let single_toml: Config = Format::Toml.parse(b"tls_crl = \"one.crl\"\n").unwrap();
+        let single_huml: Config = Format::Huml.parse(b"tls_crl: \"one.crl\"\n").unwrap();
+        assert_eq!(single_json.tls_crl, vec![PathBuf::from("one.crl")]);
+        assert_eq!(single_toml, single_json);
+        assert_eq!(single_huml, single_json);
     }
 
     #[test]

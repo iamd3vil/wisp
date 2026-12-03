@@ -137,7 +137,9 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         let revoke = replacement.security_hash != self.runtime.security_hash
             || replacement.tls.is_some() != self.runtime.tls.is_some()
             || replacement.tls.as_ref().and_then(|t| t.client_ca_hash)
-                != self.runtime.tls.as_ref().and_then(|t| t.client_ca_hash);
+                != self.runtime.tls.as_ref().and_then(|t| t.client_ca_hash)
+            || replacement.tls.as_ref().and_then(|t| t.client_crl_hash)
+                != self.runtime.tls.as_ref().and_then(|t| t.client_crl_hash);
         let accounts = replacement
             .security
             .accounts()
@@ -253,15 +255,18 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                         let client_id = generate_client_id();
 
                         let encrypted = tls.is_some();
+                        let send_initial_info = tls.as_ref().is_none_or(|t| t.handshake_first);
                         let (read_stream, write_stream) = if let Some(tls) = tls {
                             let handshake = async {
                                 let mut stream = stream;
-                                let info = server_info_clone.to_wire_string()?;
-                                stream.write_all(info.as_bytes()).await?;
-                                resources
-                                    .metrics
-                                    .output_bytes
-                                    .fetch_add(info.len() as u64, Ordering::Relaxed);
+                                if !tls.handshake_first {
+                                    let info = server_info_clone.to_wire_string()?;
+                                    stream.write_all(info.as_bytes()).await?;
+                                    resources
+                                        .metrics
+                                        .output_bytes
+                                        .fetch_add(info.len() as u64, Ordering::Relaxed);
+                                }
                                 let stream = tls.acceptor.accept(stream).await?;
                                 Ok::<_, ServerError>(tokio::io::split(stream))
                             };
@@ -335,6 +340,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             resources,
                             account_lease,
                             encrypted,
+                            send_initial_info,
                             security,
                             accounts,
                             identity: None,
@@ -503,6 +509,7 @@ struct ClientConnectionLogic<H: NatsServerHandler> {
     account_lease: Option<Lease>,
     reader: Reader,
     encrypted: bool,
+    send_initial_info: bool,
     // Complete payloads are shared slices of socket-read chunks, avoiding a
     // separate allocation and copy for every published message.
     read_buffer: BytesMut,
@@ -559,7 +566,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
 
     /// Processes incoming commands from the client's reader half.
     async fn process_incoming(&mut self) -> ServerResult<()> {
-        if !self.encrypted {
+        if self.send_initial_info {
             let info = self.server_info.to_wire_string()?;
             self.sender_to_writer
                 .send(ServerCommand::Send(Bytes::from(info)))
