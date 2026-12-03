@@ -37,6 +37,21 @@ pub trait NatsServerHandler: Send + Sync + 'static {
     fn route_unsubscribe(&self, route_id: u64, subject: &str, queue: Option<&str>);
     /// Send this account's current local interest to a newly connected route.
     fn send_interest(&self, sender: &Sender);
+    /// Register an established leafnode connection for this account and send
+    /// the initial loop-detection and interest snapshot on `sender`.
+    fn leaf_register(&self, leaf_id: u64, origin_cluster: Option<Arc<str>>, sender: &Sender);
+    /// Remote interest learned from a leafnode (`LS+`). Returns an error on
+    /// invalid syntax or when this account's loop-detection subject returns.
+    fn leaf_subscribe(
+        &self,
+        leaf_id: u64,
+        subject: &str,
+        queue: Option<&str>,
+        weight: u32,
+        sender: &Sender,
+    ) -> ServerResult<()>;
+    /// Remote interest withdrawn by a leafnode (`LS-`).
+    fn leaf_unsubscribe(&self, leaf_id: u64, subject: &str, queue: Option<&str>);
     /// Called when a client issues a CONNECT command.
     fn handle_connect(
         &self,
@@ -97,6 +112,13 @@ pub trait NatsServerHandler: Send + Sync + 'static {
     fn flush(&self);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubKind {
+    Local,
+    Route,
+    Leaf,
+}
+
 #[derive(Debug)]
 struct Subscription {
     id: u64,
@@ -108,10 +130,12 @@ struct Subscription {
     echo: Arc<AtomicBool>,
     headers: Arc<AtomicBool>,
     permission: Option<Arc<Permission>>,
-    /// Interest learned from a route rather than a local client.
-    route: bool,
-    /// Queue members behind a route subscription, as advertised by `RS+`.
-    /// Local subscriptions weigh one.
+    kind: SubKind,
+    /// Remote cluster name for leafnode subscriptions, used to avoid echoing
+    /// interest or messages back to the same remote cluster.
+    origin_cluster: Option<Arc<str>>,
+    /// Queue members behind a route or leaf subscription, as advertised by
+    /// `RS+` or `LS+`. Local subscriptions weigh one.
     weight: AtomicU32,
     active: AtomicBool,
     delivered: AtomicU64,
@@ -142,12 +166,16 @@ struct SubscriberDispatch {
 
 #[derive(Debug, Default)]
 struct QueueDispatch {
-    /// Local members; a routed message reaches a group only through these.
+    name: String,
+    /// Local members.
     members: Vec<SubscriberDispatch>,
     /// Routes with members of this group as (route, queue) indices into the
-    /// plan's routes. Each counts its advertised weight when a local
+    /// plan's routes. Each counts its advertised weight when a local or leaf
     /// publication selects one member across the cluster.
     remotes: Vec<(usize, usize)>,
+    /// Leafnodes with members of this group as (leaf, queue) indices into the
+    /// plan's leaves. Selected only when no local or cluster member exists.
+    leaves: Vec<(usize, usize)>,
     next: AtomicUsize,
 }
 
@@ -164,11 +192,55 @@ struct RouteDispatch {
     queues: Vec<(String, Arc<Subscription>)>,
 }
 
+/// One leafnode message per publication reaches each leafnode with any
+/// interest (excluding the sender and its origin cluster).
+#[derive(Debug)]
+struct LeafDispatch {
+    leaf_id: u64,
+    origin_cluster: Option<Arc<str>>,
+    /// `LMSG <subject> `; the reply field carries queue names.
+    header: Bytes,
+    /// `MSG <subject> `: with the encoder's `H` prefix this is the `HMSG` form
+    /// nats-server uses for leafnode messages with headers.
+    header_with_headers: Bytes,
+    sender: Sender,
+    plain: Option<Arc<Subscription>>,
+    queues: Vec<(String, Arc<Subscription>)>,
+}
+
 #[derive(Debug, Default)]
 struct DispatchPlan {
     broadcast: Vec<SubscriberDispatch>,
     queues: Vec<QueueDispatch>,
     routes: Vec<RouteDispatch>,
+    leaves: Vec<LeafDispatch>,
+}
+
+#[derive(Debug, Default)]
+struct InterestEntry {
+    local: usize,
+    routes: AHashMap<u64, u32>,
+    leaves: AHashMap<u64, (u32, Option<Arc<str>>)>,
+}
+
+#[derive(Debug)]
+struct LeafPeer {
+    leaf_id: u64,
+    sender: Sender,
+    origin_cluster: Option<Arc<str>>,
+}
+
+enum InterestDelta {
+    LocalAdd,
+    LocalRemove,
+    RouteSet(u64, u32),
+    RouteRemove(u64),
+    LeafSet(u64, u32, Option<Arc<str>>),
+    LeafRemove(u64),
+}
+
+fn same_cluster(a: Option<&str>, b: Option<&str>) -> bool {
+    matches!((a, b), (Some(x), Some(y)) if x == y)
 }
 
 #[derive(Debug)]
@@ -185,9 +257,13 @@ struct RoutingTable {
     resources: Arc<Resources>,
     account: Arc<str>,
     cluster: Option<Arc<Cluster>>,
-    /// Local subscriptions per (subject, queue). Routes learn only the
-    /// transitions to and from zero.
-    interest: AHashMap<(String, Option<String>), usize>,
+    /// Interest per (subject, queue) across local clients, cluster routes, and
+    /// leafnodes. Transitions drive `RS+`/`RS-` and `LS+`/`LS-` updates.
+    interest: AHashMap<(String, Option<String>), InterestEntry>,
+    /// Active leafnode connections bound to this account.
+    leaves: AHashMap<u64, LeafPeer>,
+    /// Unique `$LDS.<id>` loop-detection subject advertised to leafnodes.
+    loop_subject: String,
 }
 
 impl RoutingTable {
@@ -197,6 +273,8 @@ impl RoutingTable {
             account,
             cluster,
             interest: AHashMap::new(),
+            leaves: AHashMap::new(),
+            loop_subject: format!("$LDS.{}", uuid::Uuid::new_v4().simple()),
             next_id: 1,
             index: submap::SubMap::new()
                 .separator('.')
@@ -207,6 +285,46 @@ impl RoutingTable {
             echo: AHashMap::new(),
             headers: AHashMap::new(),
             permissions: AHashMap::new(),
+        }
+    }
+
+    fn route_weight(entry: &InterestEntry, queue: Option<&str>) -> usize {
+        if queue.is_some() {
+            if entry.local > 0 {
+                entry.local
+            } else {
+                entry.leaves.values().map(|(w, _)| *w as usize).sum()
+            }
+        } else {
+            usize::from(entry.local > 0 || !entry.leaves.is_empty())
+        }
+    }
+
+    fn leaf_weight_for(
+        entry: &InterestEntry,
+        peer: &LeafPeer,
+        subject: &str,
+        queue: Option<&str>,
+    ) -> usize {
+        // Loop-detection subjects propagate to every other leafnode regardless
+        // of origin cluster so direct and multi-hop loops are always caught.
+        let is_lds = subject.starts_with("$LDS.");
+        let route_total: usize = entry.routes.values().map(|&w| w as usize).sum();
+        let other_leaves: usize = entry
+            .leaves
+            .iter()
+            .filter(|&(&lid, (_, src_cluster))| {
+                lid != peer.leaf_id
+                    && (is_lds
+                        || !same_cluster(src_cluster.as_deref(), peer.origin_cluster.as_deref()))
+            })
+            .map(|(_, (w, _))| *w as usize)
+            .sum();
+        let total = entry.local + route_total + other_leaves;
+        if queue.is_some() {
+            total
+        } else {
+            usize::from(total > 0)
         }
     }
 
@@ -223,46 +341,116 @@ impl RoutingTable {
                 self.by_client.remove(&sub.client_id);
             }
         }
-        if !sub.route {
-            self.interest_changed(&sub.subject, sub.queue.as_deref(), false);
-        }
+        let delta = match sub.kind {
+            SubKind::Local => InterestDelta::LocalRemove,
+            SubKind::Route => InterestDelta::RouteRemove(sub.client_id),
+            SubKind::Leaf => InterestDelta::LeafRemove(sub.client_id),
+        };
+        self.update_interest(&sub.subject, sub.queue.as_deref(), delta);
         true
     }
 
-    /// Track local interest and tell routes. Plain subjects report only the
-    /// transitions to and from zero; queue groups report every count change as
-    /// their weight, as nats-server does. Called under the write lock so
-    /// interest updates reach every route in table order.
-    fn interest_changed(&mut self, subject: &str, queue: Option<&str>, added: bool) {
+    /// Update interest for `(subject, queue)` and propagate transitions to
+    /// cluster routes (`RS+`/`RS-`) and leafnodes (`LS+`/`LS-`). Called under
+    /// the write lock so updates reach every peer in table order.
+    fn update_interest(&mut self, subject: &str, queue: Option<&str>, delta: InterestDelta) {
         let key = (subject.to_owned(), queue.map(str::to_owned));
-        let count = if added {
-            let count = self.interest.entry(key).or_insert(0);
-            *count += 1;
-            *count
+        let prev_route = self
+            .interest
+            .get(&key)
+            .map_or(0, |e| Self::route_weight(e, queue));
+        let prev_leaves: Vec<(u64, usize)> = if self.leaves.is_empty() {
+            Vec::new()
         } else {
-            match self.interest.get_mut(&key) {
-                Some(count) if *count > 1 => {
-                    *count -= 1;
-                    *count
-                }
-                Some(_) => {
-                    self.interest.remove(&key);
-                    0
-                }
-                None => return,
+            self.leaves
+                .values()
+                .map(|peer| {
+                    let w = self.interest.get(&key).map_or(0, |e| {
+                        Self::leaf_weight_for(e, peer, subject, queue)
+                    });
+                    (peer.leaf_id, w)
+                })
+                .collect()
+        };
+
+        let remove_entry = match delta {
+            InterestDelta::LocalAdd => {
+                self.interest.entry(key.clone()).or_default().local += 1;
+                false
+            }
+            InterestDelta::LocalRemove => {
+                let Some(entry) = self.interest.get_mut(&key) else {
+                    return;
+                };
+                entry.local = entry.local.saturating_sub(1);
+                entry.local == 0 && entry.routes.is_empty() && entry.leaves.is_empty()
+            }
+            InterestDelta::RouteSet(route_id, weight) => {
+                self.interest
+                    .entry(key.clone())
+                    .or_default()
+                    .routes
+                    .insert(route_id, weight);
+                false
+            }
+            InterestDelta::RouteRemove(route_id) => {
+                let Some(entry) = self.interest.get_mut(&key) else {
+                    return;
+                };
+                entry.routes.remove(&route_id);
+                entry.local == 0 && entry.routes.is_empty() && entry.leaves.is_empty()
+            }
+            InterestDelta::LeafSet(leaf_id, weight, origin_cluster) => {
+                self.interest
+                    .entry(key.clone())
+                    .or_default()
+                    .leaves
+                    .insert(leaf_id, (weight, origin_cluster));
+                false
+            }
+            InterestDelta::LeafRemove(leaf_id) => {
+                let Some(entry) = self.interest.get_mut(&key) else {
+                    return;
+                };
+                entry.leaves.remove(&leaf_id);
+                entry.local == 0 && entry.routes.is_empty() && entry.leaves.is_empty()
             }
         };
-        let report = queue.is_some() || count == 0 || (added && count == 1);
-        if report && let Some(cluster) = &self.cluster {
+        if remove_entry {
+            self.interest.remove(&key);
+        }
+
+        let new_route = self
+            .interest
+            .get(&key)
+            .map_or(0, |e| Self::route_weight(e, queue));
+        if new_route != prev_route
+            && let Some(cluster) = &self.cluster
+        {
             cluster.broadcast(crate::cluster::interest_frame(
                 &self.account,
                 subject,
                 queue,
-                count,
+                new_route,
             ));
+        }
+
+        for (leaf_id, prev_w) in prev_leaves {
+            let Some(peer) = self.leaves.get(&leaf_id) else {
+                continue;
+            };
+            let new_w = self
+                .interest
+                .get(&key)
+                .map_or(0, |e| Self::leaf_weight_for(e, peer, subject, queue));
+            if new_w != prev_w {
+                let frame = protocol::leaf_interest_frame(subject, queue, new_w);
+                let _ = peer.sender.try_send(ServerCommand::Send(frame));
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert(
         &mut self,
         client_id: u64,
@@ -270,10 +458,13 @@ impl RoutingTable {
         queue: Option<&str>,
         sid: &str,
         sender: &Sender,
-        route: bool,
+        kind: SubKind,
+        weight: u32,
+        origin_cluster: Option<Arc<str>>,
     ) {
         let id = self.next_id;
         self.next_id += 1;
+        let is_remote = kind != SubKind::Local;
         let echo = self
             .echo
             .entry(client_id)
@@ -282,7 +473,7 @@ impl RoutingTable {
         let headers = self
             .headers
             .entry(client_id)
-            .or_insert_with(|| Arc::new(AtomicBool::new(route)))
+            .or_insert_with(|| Arc::new(AtomicBool::new(is_remote)))
             .clone();
         let sub = Arc::new(Subscription {
             id,
@@ -294,8 +485,9 @@ impl RoutingTable {
             echo,
             headers,
             permission: self.permissions.get(&client_id).cloned(),
-            route,
-            weight: AtomicU32::new(1),
+            kind,
+            origin_cluster: origin_cluster.clone(),
+            weight: AtomicU32::new(weight),
             active: AtomicBool::new(true),
             delivered: AtomicU64::new(0),
             limit: AtomicU64::new(u64::MAX),
@@ -308,9 +500,12 @@ impl RoutingTable {
             .entry(client_id)
             .or_default()
             .insert(sid.into(), id);
-        if !route {
-            self.interest_changed(subject, queue, true);
-        }
+        let delta = match kind {
+            SubKind::Local => InterestDelta::LocalAdd,
+            SubKind::Route => InterestDelta::RouteSet(client_id, weight),
+            SubKind::Leaf => InterestDelta::LeafSet(client_id, weight, origin_cluster),
+        };
+        self.update_interest(subject, queue, delta);
     }
 }
 
@@ -572,6 +767,7 @@ impl ClientHandler {
         let mut plan = DispatchPlan::default();
         let mut queues: AHashMap<&str, QueueDispatch> = AHashMap::new();
         let mut routes_by_id: AHashMap<u64, usize> = AHashMap::new();
+        let mut leaves_by_id: AHashMap<u64, usize> = AHashMap::new();
         for id in routing.index.get_subscribers(subject) {
             let sub = &routing.subscriptions[&id];
             // submap permits a zero-token trailing wildcard. NATS requires at
@@ -581,42 +777,84 @@ impl ClientHandler {
             {
                 continue;
             }
-            if sub.route {
-                let route = *routes_by_id.entry(sub.client_id).or_insert_with(|| {
-                    plan.routes.push(RouteDispatch {
-                        header: Bytes::from(format!("RMSG {} {subject} ", routing.account)),
-                        header_with_headers: Bytes::from(format!(
-                            "MSG {} {subject} ",
-                            routing.account
-                        )),
-                        sender: sub.sender.clone(),
-                        plain: None,
-                        queues: Vec::new(),
+            match sub.kind {
+                SubKind::Route => {
+                    let route = *routes_by_id.entry(sub.client_id).or_insert_with(|| {
+                        plan.routes.push(RouteDispatch {
+                            header: Bytes::from(format!("RMSG {} {subject} ", routing.account)),
+                            header_with_headers: Bytes::from(format!(
+                                "MSG {} {subject} ",
+                                routing.account
+                            )),
+                            sender: sub.sender.clone(),
+                            plain: None,
+                            queues: Vec::new(),
+                        });
+                        plan.routes.len() - 1
                     });
-                    plan.routes.len() - 1
-                });
-                let dispatch = &mut plan.routes[route];
-                match sub.queue.as_deref() {
-                    Some(queue) => {
-                        dispatch.queues.push((queue.to_owned(), sub.clone()));
+                    let dispatch = &mut plan.routes[route];
+                    match sub.queue.as_deref() {
+                        Some(queue) => {
+                            dispatch.queues.push((queue.to_owned(), sub.clone()));
+                            queues
+                                .entry(queue)
+                                .or_insert_with(|| QueueDispatch {
+                                    name: queue.to_owned(),
+                                    ..QueueDispatch::default()
+                                })
+                                .remotes
+                                .push((route, dispatch.queues.len() - 1));
+                        }
+                        None => dispatch.plain = Some(sub.clone()),
+                    }
+                }
+                SubKind::Leaf => {
+                    let leaf = *leaves_by_id.entry(sub.client_id).or_insert_with(|| {
+                        plan.leaves.push(LeafDispatch {
+                            leaf_id: sub.client_id,
+                            origin_cluster: sub.origin_cluster.clone(),
+                            header: Bytes::from(format!("LMSG {subject} ")),
+                            header_with_headers: Bytes::from(format!("MSG {subject} ")),
+                            sender: sub.sender.clone(),
+                            plain: None,
+                            queues: Vec::new(),
+                        });
+                        plan.leaves.len() - 1
+                    });
+                    let dispatch = &mut plan.leaves[leaf];
+                    match sub.queue.as_deref() {
+                        Some(queue) => {
+                            dispatch.queues.push((queue.to_owned(), sub.clone()));
+                            queues
+                                .entry(queue)
+                                .or_insert_with(|| QueueDispatch {
+                                    name: queue.to_owned(),
+                                    ..QueueDispatch::default()
+                                })
+                                .leaves
+                                .push((leaf, dispatch.queues.len() - 1));
+                        }
+                        None => dispatch.plain = Some(sub.clone()),
+                    }
+                }
+                SubKind::Local => {
+                    let dispatch = SubscriberDispatch {
+                        subscription: sub.clone(),
+                        header: protocol::format_msg_header_prefix(subject, &sub.sid),
+                    };
+                    if let Some(queue) = sub.queue.as_deref() {
                         queues
                             .entry(queue)
-                            .or_default()
-                            .remotes
-                            .push((route, dispatch.queues.len() - 1));
+                            .or_insert_with(|| QueueDispatch {
+                                name: queue.to_owned(),
+                                ..QueueDispatch::default()
+                            })
+                            .members
+                            .push(dispatch);
+                    } else {
+                        plan.broadcast.push(dispatch);
                     }
-                    None => dispatch.plain = Some(sub.clone()),
                 }
-                continue;
-            }
-            let dispatch = SubscriberDispatch {
-                subscription: sub.clone(),
-                header: protocol::format_msg_header_prefix(subject, &sub.sid),
-            };
-            if let Some(queue) = sub.queue.as_deref() {
-                queues.entry(queue).or_default().members.push(dispatch);
-            } else {
-                plan.broadcast.push(dispatch);
             }
         }
         plan.queues = queues.into_values().collect();
@@ -824,12 +1062,19 @@ impl NatsServerHandler for ClientHandler {
             routing.subscriptions[id]
                 .weight
                 .store(weight, Ordering::Relaxed);
+            routing.update_interest(subject, queue, InterestDelta::RouteSet(route_id, weight));
             return Ok(());
         }
-        routing.insert(route_id, subject, queue, &sid, sender, true);
-        routing.subscriptions[&(routing.next_id - 1)]
-            .weight
-            .store(weight, Ordering::Relaxed);
+        routing.insert(
+            route_id,
+            subject,
+            queue,
+            &sid,
+            sender,
+            SubKind::Route,
+            weight,
+            None,
+        );
         self.invalidate();
         Ok(())
     }
@@ -851,13 +1096,107 @@ impl NatsServerHandler for ClientHandler {
         // Held under the read lock so no concurrent RS- can be sent ahead of
         // an already-stale RS+ from this snapshot.
         let routing = self.routing.read().unwrap();
-        for ((subject, queue), count) in &routing.interest {
+        for ((subject, queue), entry) in &routing.interest {
+            let count = RoutingTable::route_weight(entry, queue.as_deref());
+            if count == 0 {
+                continue;
+            }
             let frame =
-                crate::cluster::interest_frame(&routing.account, subject, queue.as_deref(), *count);
+                crate::cluster::interest_frame(&routing.account, subject, queue.as_deref(), count);
             if sender.try_send(ServerCommand::Send(frame)).is_err() {
                 return;
             }
         }
+    }
+    fn leaf_register(&self, leaf_id: u64, origin_cluster: Option<Arc<str>>, sender: &Sender) {
+        // Held under the write lock so registration and initial snapshot are
+        // atomic with respect to concurrent LS+/LS- updates.
+        let mut routing = self.routing.write().unwrap();
+        let peer = LeafPeer {
+            leaf_id,
+            sender: sender.clone(),
+            origin_cluster,
+        };
+        let loop_frame = protocol::leaf_interest_frame(&routing.loop_subject, None, 1);
+        if sender.try_send(ServerCommand::Send(loop_frame)).is_err() {
+            return;
+        }
+        for ((subject, queue), entry) in &routing.interest {
+            let count = RoutingTable::leaf_weight_for(entry, &peer, subject, queue.as_deref());
+            if count == 0 {
+                continue;
+            }
+            let frame = protocol::leaf_interest_frame(subject, queue.as_deref(), count);
+            if sender.try_send(ServerCommand::Send(frame)).is_err() {
+                return;
+            }
+        }
+        routing.leaves.insert(leaf_id, peer);
+    }
+    fn leaf_subscribe(
+        &self,
+        leaf_id: u64,
+        subject: &str,
+        queue: Option<&str>,
+        weight: u32,
+        sender: &Sender,
+    ) -> ServerResult<()> {
+        if !valid_subscription(subject)
+            || queue.is_some_and(|q| !protocol::valid_publish_subject(q))
+        {
+            return Err(ServerError::InvalidProtocol(
+                "Invalid leafnode subscription".into(),
+            ));
+        }
+        let sid = route_sid(subject, queue);
+        let mut routing = self.routing.write().unwrap();
+        if subject == routing.loop_subject {
+            return Err(ServerError::InvalidProtocol(format!(
+                "Loop detected for leafnode account=\"{}\"",
+                routing.account
+            )));
+        }
+        let origin_cluster = routing
+            .leaves
+            .get(&leaf_id)
+            .and_then(|peer| peer.origin_cluster.clone());
+        if let Some(id) = routing.by_client.get(&leaf_id).and_then(|s| s.get(&sid)) {
+            routing.subscriptions[id]
+                .weight
+                .store(weight, Ordering::Relaxed);
+            routing.update_interest(
+                subject,
+                queue,
+                InterestDelta::LeafSet(leaf_id, weight, origin_cluster),
+            );
+            return Ok(());
+        }
+        routing.insert(
+            leaf_id,
+            subject,
+            queue,
+            &sid,
+            sender,
+            SubKind::Leaf,
+            weight,
+            origin_cluster,
+        );
+        self.invalidate();
+        Ok(())
+    }
+    fn leaf_unsubscribe(&self, leaf_id: u64, subject: &str, queue: Option<&str>) {
+        let sid = route_sid(subject, queue);
+        let mut routing = self.routing.write().unwrap();
+        let Some(id) = routing
+            .by_client
+            .get(&leaf_id)
+            .and_then(|s| s.get(&sid))
+            .copied()
+        else {
+            return;
+        };
+        routing.remove(id);
+        self.invalidate();
     }
     fn set_subscribe_permission(&self, client_id: u64, permission: Arc<Permission>) {
         self.routing
@@ -895,14 +1234,22 @@ impl NatsServerHandler for ClientHandler {
         _sender: &Sender,
     ) -> ServerResult<()> {
         let plan = self.dispatches(subject);
-        // A message from a route stops here; its queue list is authoritative.
-        let forward = !payload.origin.is_route() && !plan.routes.is_empty();
-        // A client publisher pauses for any pressured recipient. A route
-        // carries every subject from its peer, so a pause for one slow
-        // subscriber holds up all traffic behind it: routes pause only for a
-        // recipient within a quarter of its limits, a last chance before it
-        // is disconnected as a slow consumer (nats-server never pauses them).
-        let routed = payload.origin.is_remote();
+        // A message from a route stops at routes (full mesh, one hop), but still
+        // forwards to local subscribers and leafnodes. A message from a leaf
+        // forwards to local subscribers, routes, and other leafnodes outside its
+        // origin cluster.
+        let forward_routes = !payload.origin.is_route() && !plan.routes.is_empty();
+        let origin_cluster = payload.origin.leaf_cluster();
+        let leaf_eligible = |leaf: &LeafDispatch| {
+            leaf.leaf_id != client_id
+                && !same_cluster(origin_cluster, leaf.origin_cluster.as_deref())
+        };
+        let forward_leaves = !plan.leaves.is_empty() && plan.leaves.iter().any(leaf_eligible);
+        // A client publisher pauses for any pressured recipient. Routes and
+        // leafnodes carry every subject from their peers, so a pause for one
+        // slow subscriber would hold up all traffic behind it: remote origins
+        // pause only for a recipient within a quarter of its limits.
+        let is_remote = payload.origin.is_remote();
         if self.resources.metrics.pressured.load(Ordering::Acquire) != 0 {
             let recipient = plan
                 .broadcast
@@ -914,9 +1261,20 @@ impl NatsServerHandler for ClientHandler {
                             || d.subscription.echo.load(Ordering::Relaxed))
                 })
                 .map(|d| &d.subscription.sender)
-                .chain(plan.routes.iter().filter(|_| forward).map(|r| &r.sender))
+                .chain(
+                    plan.routes
+                        .iter()
+                        .filter(|_| forward_routes)
+                        .map(|r| &r.sender),
+                )
+                .chain(
+                    plan.leaves
+                        .iter()
+                        .filter(|l| forward_leaves && leaf_eligible(l))
+                        .map(|l| &l.sender),
+                )
                 .find(|sender| {
-                    if routed {
+                    if is_remote {
                         sender.is_critical()
                     } else {
                         sender.is_pressured()
@@ -945,13 +1303,23 @@ impl NatsServerHandler for ClientHandler {
         }
         let reply = reply_to.map(|s| Bytes::copy_from_slice(s.as_bytes()));
         let mut delivered = 0u64;
-        // One local subscriber, or one route and nothing else, batches.
-        let route_batch = forward
+        // One local subscriber, or one route or leaf and nothing else, batches.
+        let route_batch = forward_routes
+            && !forward_leaves
             && plan.broadcast.is_empty()
             && plan.queues.is_empty()
             && plan.routes.len() == 1;
-        let batch =
-            (plan.broadcast.len() == 1 && plan.queues.is_empty() && !forward) || route_batch;
+        let leaf_batch = forward_leaves
+            && !forward_routes
+            && plan.broadcast.is_empty()
+            && plan.queues.is_empty()
+            && plan.leaves.len() == 1;
+        let batch = (plan.broadcast.len() == 1
+            && plan.queues.is_empty()
+            && !forward_routes
+            && !forward_leaves)
+            || route_batch
+            || leaf_batch;
         if !batch {
             // Direct admissions, including a no-responders reply to the
             // publisher itself, must not overtake this publisher's held deliveries.
@@ -960,29 +1328,19 @@ impl NatsServerHandler for ClientHandler {
         for dispatch in &plan.broadcast {
             delivered += u64::from(self.deliver(dispatch, client_id, &reply, &payload, batch));
         }
-        // Queue groups each route was selected to deliver to.
+        // Queue groups each route or leaf was selected to deliver to.
         let mut route_queues: Vec<Vec<&str>> = Vec::new();
+        let mut leaf_queues: Vec<Vec<&str>> = Vec::new();
         for queue in &plan.queues {
-            if let Some(routed) = payload.origin.queues() {
-                // Only local members exist for a routed message, and only the
-                // groups the origin selected for this server receive it.
-                let Some(name) = queue
-                    .members
-                    .first()
-                    .and_then(|m| m.subscription.queue.as_deref())
-                else {
-                    continue;
-                };
-                if !routed.iter().any(|q| q.as_ref() == name.as_bytes()) {
-                    continue;
-                }
+            if let Some(selected) = payload.origin.queues()
+                && !selected.iter().any(|q| q.as_ref() == queue.name.as_bytes())
+            {
+                continue;
             }
-            // One candidate list across the cluster: local members count one
-            // each and a route counts its advertised weight, as nats-server
-            // shadows remote queue members by weight. Rotate through it;
-            // a local member that cannot take the message yields to the next.
+            // Tier 1: local members and cluster routes (weighted as in
+            // nats-server). Local cluster members are preferred over leafnodes.
             let locals = queue.members.len();
-            let weight = |route: usize, index: usize| {
+            let route_weight = |route: usize, index: usize| {
                 let (_, sub) = &plan.routes[route].queues[index];
                 if sub.active.load(Ordering::Acquire) {
                     sub.weight.load(Ordering::Relaxed) as usize
@@ -990,43 +1348,82 @@ impl NatsServerHandler for ClientHandler {
                     0
                 }
             };
-            let remote_total: usize = if forward {
-                queue.remotes.iter().map(|&(r, i)| weight(r, i)).sum()
+            let remote_total: usize = if forward_routes {
+                queue.remotes.iter().map(|&(r, i)| route_weight(r, i)).sum()
             } else {
                 0
             };
             let total = locals + remote_total;
-            if total == 0 {
-                continue;
-            }
-            let start = queue.next.fetch_add(1, Ordering::Relaxed) % total;
-            for offset in 0..total {
-                let slot = (start + offset) % total;
-                if slot < locals {
-                    if self.deliver(&queue.members[slot], client_id, &reply, &payload, false) {
-                        delivered += 1;
+            let mut picked_tier1 = false;
+            if total > 0 {
+                let start = queue.next.fetch_add(1, Ordering::Relaxed) % total;
+                for offset in 0..total {
+                    let slot = (start + offset) % total;
+                    if slot < locals {
+                        if self.deliver(&queue.members[slot], client_id, &reply, &payload, false) {
+                            delivered += 1;
+                            picked_tier1 = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    let mut remaining = slot - locals;
+                    let chosen = queue.remotes.iter().find(|&&(r, i)| {
+                        let w = route_weight(r, i);
+                        if remaining < w {
+                            true
+                        } else {
+                            remaining -= w;
+                            false
+                        }
+                    });
+                    if let Some(&(route, index)) = chosen {
+                        route_queues.resize_with(plan.routes.len(), Vec::new);
+                        route_queues[route].push(plan.routes[route].queues[index].0.as_str());
+                        picked_tier1 = true;
                         break;
                     }
-                    continue;
                 }
-                let mut remaining = slot - locals;
-                let chosen = queue.remotes.iter().find(|&&(r, i)| {
-                    let w = weight(r, i);
-                    if remaining < w {
-                        true
-                    } else {
-                        remaining -= w;
-                        false
+            }
+            // Tier 2: leafnode queue members, used only when no local or
+            // cluster member took the message.
+            if !picked_tier1 && forward_leaves && !queue.leaves.is_empty() {
+                let leaf_weight = |leaf_idx: usize, index: usize| {
+                    let leaf = &plan.leaves[leaf_idx];
+                    if !leaf_eligible(leaf) {
+                        return 0;
                     }
-                });
-                if let Some(&(route, index)) = chosen {
-                    route_queues.resize_with(plan.routes.len(), Vec::new);
-                    route_queues[route].push(plan.routes[route].queues[index].0.as_str());
-                    break;
+                    let (_, sub) = &leaf.queues[index];
+                    if sub.active.load(Ordering::Acquire) {
+                        sub.weight.load(Ordering::Relaxed) as usize
+                    } else {
+                        0
+                    }
+                };
+                let leaf_total: usize = queue
+                    .leaves
+                    .iter()
+                    .map(|&(l, i)| leaf_weight(l, i))
+                    .sum();
+                if leaf_total > 0 {
+                    let mut remaining = queue.next.fetch_add(1, Ordering::Relaxed) % leaf_total;
+                    let chosen = queue.leaves.iter().find(|&&(l, i)| {
+                        let w = leaf_weight(l, i);
+                        if remaining < w {
+                            true
+                        } else {
+                            remaining -= w;
+                            false
+                        }
+                    });
+                    if let Some(&(leaf_idx, index)) = chosen {
+                        leaf_queues.resize_with(plan.leaves.len(), Vec::new);
+                        leaf_queues[leaf_idx].push(plan.leaves[leaf_idx].queues[index].0.as_str());
+                    }
                 }
             }
         }
-        if forward {
+        if forward_routes {
             for (index, route) in plan.routes.iter().enumerate() {
                 let queues = route_queues.get(index).map_or(&[][..], Vec::as_slice);
                 let plain = route
@@ -1063,6 +1460,55 @@ impl NatsServerHandler for ClientHandler {
                 } else {
                     route
                         .sender
+                        .try_send_with_pressure(ServerCommand::SendMessage {
+                            header_prefix: header_prefix.clone(),
+                            reply_to: reply_field,
+                            header_len: payload.header_len,
+                            payload_len: payload.body.len(),
+                            payload: payload.body.clone(),
+                        })
+                        .is_ok()
+                };
+                delivered += u64::from(sent);
+            }
+        }
+        if forward_leaves {
+            for (index, leaf) in plan.leaves.iter().enumerate() {
+                if !leaf_eligible(leaf) {
+                    continue;
+                }
+                let queues = leaf_queues.get(index).map_or(&[][..], Vec::as_slice);
+                let plain = leaf
+                    .plain
+                    .as_ref()
+                    .is_some_and(|sub| sub.active.load(Ordering::Acquire));
+                if !plain && queues.is_empty() {
+                    continue;
+                }
+                let reply_field = match (reply_to, queues.is_empty()) {
+                    (None, true) => None,
+                    (Some(_), true) => reply.clone(),
+                    (Some(reply), false) => {
+                        Some(Bytes::from(format!("+ {reply} {}", queues.join(" "))))
+                    }
+                    (None, false) => Some(Bytes::from(format!("| {}", queues.join(" ")))),
+                };
+                let header_prefix = if payload.header_len.is_some() {
+                    &leaf.header_with_headers
+                } else {
+                    &leaf.header
+                };
+                let sent = if leaf_batch {
+                    self.enqueue_route(&leaf.sender, |frame| {
+                        frame.push_message(
+                            header_prefix,
+                            reply_field.as_deref(),
+                            payload.header_len,
+                            &payload.body,
+                        )
+                    })
+                } else {
+                    leaf.sender
                         .try_send_with_pressure(ServerCommand::SendMessage {
                             header_prefix: header_prefix.clone(),
                             reply_to: reply_field,
@@ -1155,7 +1601,16 @@ impl NatsServerHandler for ClientHandler {
                 },
             });
         }
-        routing.insert(client_id, subject, queue_group, sid, sender, false);
+        routing.insert(
+            client_id,
+            subject,
+            queue_group,
+            sid,
+            sender,
+            SubKind::Local,
+            1,
+            None,
+        );
         self.invalidate();
         Ok(())
     }
@@ -1208,6 +1663,7 @@ impl NatsServerHandler for ClientHandler {
         self.flush();
         self.pending.lock().unwrap().recipient = None;
         let mut routing = self.routing.write().unwrap();
+        routing.leaves.remove(&client_id);
         if let Some(sids) = routing.by_client.remove(&client_id) {
             for id in sids.into_values() {
                 routing.remove(id);
@@ -1244,9 +1700,13 @@ mod tests {
                         let end = rest.windows(2).position(|w| w == b"\r\n").unwrap();
                         let line = std::str::from_utf8(&rest[..end]).unwrap();
                         let parts: Vec<&str> = line.split(' ').collect();
-                        assert!(matches!(parts[0], "MSG" | "HMSG" | "RMSG"), "{line}");
-                        let verb = if parts[0] == "RMSG" { "RMSG" } else { "MSG" };
-                        headers.push(Bytes::from(format!("{verb} {} {} ", parts[1], parts[2])));
+                        assert!(matches!(parts[0], "MSG" | "HMSG" | "RMSG" | "LMSG"), "{line}");
+                        if parts[0] == "LMSG" {
+                            headers.push(Bytes::from(format!("LMSG {} ", parts[1])));
+                        } else {
+                            let verb = if parts[0] == "RMSG" { "RMSG" } else { "MSG" };
+                            headers.push(Bytes::from(format!("{verb} {} {} ", parts[1], parts[2])));
+                        }
                         let payload: usize = parts.last().unwrap().parse().unwrap();
                         rest = &rest[end + 2 + payload + 2..];
                     }
@@ -1753,5 +2213,193 @@ mod tests {
         h.disconnect(1);
         publish(&h, "a", &publisher).await;
         assert_eq!(drain(&mut fast_rx).len(), 2);
+    }
+
+    fn drain_controls(rx: &mut crate::outbound::Receiver) -> Vec<String> {
+        let mut lines = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let ServerCommand::Send(bytes) | ServerCommand::SendImmediate(bytes) = cmd {
+                lines.push(String::from_utf8(bytes.to_vec()).unwrap());
+            }
+        }
+        lines
+    }
+
+    #[tokio::test]
+    async fn leaf_interest_propagates_without_echo_and_detects_loops() {
+        let h = ClientHandler::new();
+        let (local, _local_rx) = crate::outbound::test_channel(64);
+        let (leaf1, mut leaf1_rx) = crate::outbound::test_channel(64);
+        let (leaf2, mut leaf2_rx) = crate::outbound::test_channel(64);
+        let (leaf1_twin, mut leaf1_twin_rx) = crate::outbound::test_channel(64);
+
+        h.handle_sub(1, "pre.existing", None, "1", &local)
+            .await
+            .unwrap();
+        h.leaf_register(10, Some(Arc::from("c1")), &leaf1);
+        let snap1 = drain_controls(&mut leaf1_rx);
+        let lds = snap1
+            .iter()
+            .find(|l| l.starts_with("LS+ $LDS."))
+            .expect("initial $LDS")
+            .trim()
+            .strip_prefix("LS+ ")
+            .unwrap()
+            .to_owned();
+        assert!(snap1.contains(&"LS+ pre.existing\r\n".to_owned()));
+
+        // Loop detection rejects our own $LDS subject.
+        assert!(h.leaf_subscribe(10, &lds, None, 1, &leaf1).is_err());
+
+        // Leaf1 subscribes: never echoed back to leaf1 or same-cluster twin,
+        // but propagated to leaf2 in a different cluster.
+        h.leaf_register(20, Some(Arc::from("c2")), &leaf2);
+        let _ = drain_controls(&mut leaf2_rx);
+        h.leaf_register(30, Some(Arc::from("c1")), &leaf1_twin);
+        let _ = drain_controls(&mut leaf1_twin_rx);
+
+        h.leaf_subscribe(10, "only.leaf1", None, 1, &leaf1).unwrap();
+        assert!(drain_controls(&mut leaf1_rx).is_empty());
+        assert!(drain_controls(&mut leaf1_twin_rx).is_empty());
+        assert_eq!(drain_controls(&mut leaf2_rx), ["LS+ only.leaf1\r\n"]);
+
+        // $LDS from leaf1 DOES propagate even to same-cluster twin so loops are caught.
+        h.leaf_subscribe(10, "$LDS.remote1", None, 1, &leaf1)
+            .unwrap();
+        assert!(drain_controls(&mut leaf1_rx).is_empty());
+        assert_eq!(drain_controls(&mut leaf1_twin_rx), ["LS+ $LDS.remote1\r\n"]);
+        assert_eq!(drain_controls(&mut leaf2_rx), ["LS+ $LDS.remote1\r\n"]);
+
+        // Disconnecting leaf1 withdraws its interest from leaf2 and twin.
+        h.disconnect(10);
+        let l2_after = drain_controls(&mut leaf2_rx);
+        assert!(l2_after.contains(&"LS- only.leaf1\r\n".to_owned()));
+        assert!(l2_after.contains(&"LS- $LDS.remote1\r\n".to_owned()));
+        assert_eq!(drain_controls(&mut leaf1_twin_rx), ["LS- $LDS.remote1\r\n"]);
+    }
+
+    #[tokio::test]
+    async fn queue_groups_prefer_local_and_route_over_leafnodes() {
+        let h = ClientHandler::new();
+        let (local, mut local_rx) = crate::outbound::test_channel(64);
+        let (route, mut route_rx) = crate::outbound::test_channel(64);
+        let (leaf1, mut leaf1_rx) = crate::outbound::test_channel(64);
+        let (leaf2, mut leaf2_rx) = crate::outbound::test_channel(64);
+        let (pub_tx, _pub_rx) = crate::outbound::test_channel(64);
+
+        h.handle_sub(1, "work", Some("workers"), "1", &local)
+            .await
+            .unwrap();
+        h.route_subscribe(2, "work", Some("workers"), 1, &route)
+            .unwrap();
+        h.leaf_register(10, Some(Arc::from("c1")), &leaf1);
+        h.leaf_register(20, Some(Arc::from("c2")), &leaf2);
+        let _ = drain_controls(&mut leaf1_rx);
+        let _ = drain_controls(&mut leaf2_rx);
+        h.leaf_subscribe(10, "work", Some("workers"), 1, &leaf1)
+            .unwrap();
+        h.leaf_subscribe(20, "work", Some("workers"), 2, &leaf2)
+            .unwrap();
+        let _ = drain_controls(&mut leaf1_rx);
+        let _ = drain_controls(&mut leaf2_rx);
+
+        // Local + route both present: leafnodes get 0.
+        for _ in 0..6 {
+            publish(&h, "work", &pub_tx).await;
+        }
+        assert_eq!(drain(&mut local_rx).len(), 3);
+        assert_eq!(drain(&mut route_rx).len(), 3);
+        assert!(drain(&mut leaf1_rx).is_empty());
+        assert!(drain(&mut leaf2_rx).is_empty());
+
+        // Remove local: route still preferred over leafnodes.
+        h.disconnect(1);
+        let _ = drain_controls(&mut leaf1_rx);
+        let _ = drain_controls(&mut leaf2_rx);
+        for _ in 0..4 {
+            publish(&h, "work", &pub_tx).await;
+        }
+        assert_eq!(drain(&mut route_rx).len(), 4);
+        assert!(drain(&mut leaf1_rx).is_empty());
+        assert!(drain(&mut leaf2_rx).is_empty());
+
+        // Remove route: now leafnodes take traffic by weight (1 vs 2).
+        h.disconnect(2);
+        let _ = drain_controls(&mut leaf1_rx);
+        let _ = drain_controls(&mut leaf2_rx);
+        for _ in 0..6 {
+            publish(&h, "work", &pub_tx).await;
+        }
+        assert_eq!(drain(&mut leaf1_rx).len(), 2);
+        assert_eq!(drain(&mut leaf2_rx).len(), 4);
+
+        // A message from leaf1 with queue "workers" forwards only to leaf2, never back to leaf1.
+        let msg = Publication {
+            body: Bytes::from_static(b"q"),
+            origin: Origin::Leaf {
+                queues: vec![Bytes::from_static(b"workers")],
+                cluster: Some(Arc::from("c1")),
+            },
+            ..Default::default()
+        };
+        h.handle_pub(10, "work", None, msg, &leaf1).await.unwrap();
+        h.flush();
+        assert!(drain(&mut leaf1_rx).is_empty());
+        assert_eq!(drain(&mut leaf2_rx).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn lone_leaf_batches_and_leaf_origin_pauses_only_at_critical_mark() {
+        let h = ClientHandler::new();
+        let (leaf, mut leaf_rx) = crate::outbound::test_channel(64);
+        let (pub_tx, _pub_rx) = crate::outbound::test_channel(64);
+        h.leaf_register(10, Some(Arc::from("c1")), &leaf);
+        let _ = drain_controls(&mut leaf_rx);
+        h.leaf_subscribe(10, "remote.only", None, 1, &leaf).unwrap();
+
+        h.handle_pub(99, "remote.only", None, Bytes::from_static(b"a").into(), &pub_tx)
+            .await
+            .unwrap();
+        h.handle_pub(99, "remote.only", None, Bytes::from_static(b"b").into(), &pub_tx)
+            .await
+            .unwrap();
+        assert!(drain(&mut leaf_rx).is_empty()); // Batched until flush.
+        h.flush();
+        match leaf_rx.try_recv() {
+            Ok(ServerCommand::Frame { messages, .. }) => assert_eq!(messages, 2),
+            other => panic!("expected one batched leaf frame, got {other:?}"),
+        }
+
+        // Leaf origin does not pause at the pressured mark, only at critical.
+        let (sub, _sub_rx) = crate::outbound::instrumented_channel(
+            1,
+            crate::outbound::Limits {
+                max_messages: 8,
+                ..Default::default()
+            },
+            h.resources.pending.clone(),
+            h.resources.metrics.clone(),
+        );
+        h.handle_sub(1, "local.only", None, "1", &sub).await.unwrap();
+        for _ in 0..4 {
+            sub.try_send(ServerCommand::Send(Bytes::from_static(b"x")))
+                .unwrap();
+        }
+        assert!(sub.is_pressured() && !sub.is_critical());
+        let from_leaf = Publication {
+            body: Bytes::from_static(b"l"),
+            origin: Origin::Leaf {
+                queues: Vec::new(),
+                cluster: Some(Arc::from("c1")),
+            },
+            ..Default::default()
+        };
+        h.handle_pub(10, "local.only", None, from_leaf, &leaf)
+            .await
+            .unwrap();
+        assert_eq!(
+            h.stall_budget.lock().unwrap().stalled,
+            std::time::Duration::ZERO
+        );
     }
 }

@@ -857,4 +857,13 @@ mod tests {
         drop(ar);
         assert_eq!(budget.used.load(Ordering::Relaxed), 0);
     }
+
+    #[test]
+    fn queued_entry_stays_within_128_bytes() {
+        assert!(
+            std::mem::size_of::<Queued>() <= 128,
+            "Queued grew to {} bytes",
+            std::mem::size_of::<Queued>()
+        );
+    }
 }
