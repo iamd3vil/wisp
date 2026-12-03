@@ -38,13 +38,18 @@ Then point any NATS client at `nats://127.0.0.1:4222`. The server binds
   joins `nats-server` 2.x clusters as an unpooled route, tested against v2.14.6.
   Routes support mutual TLS (with CRLs and SIGHUP certificate rotation) and are
   uncompressed. See [clustering](docs/clustering.md).
+- Leaf node hub listeners and solicited remotes with per-account binding,
+  interest and queue group propagation (preferring local and cluster members),
+  `$LDS.` loop detection, and automatic reconnection. Tested in both directions
+  against `nats-server` v2.14.6. Leafnode links are plaintext (no TLS yet) and uncompressed.
+  See [leaf nodes](docs/leafnodes.md).
 - Prometheus metrics, health probes, and `nats-server`-compatible HTTP JSON
   monitoring (`/varz`, `/connz`, `/subsz`, `/routez`, `/accountz`, `/leafz`,
   `/gatewayz`), config files in JSON, TOML or HUML, reload on SIGHUP (including
   certificate rotation) and a bounded drain on SIGTERM or SIGINT. Signal
   handling is Unix-only. See [operations](docs/operations.md).
 
-Leaf nodes, gateways, WebSocket and MQTT are not implemented.
+Gateways, WebSocket and MQTT are not implemented.
 
 ## Performance
 
@@ -106,8 +111,8 @@ The most common settings:
 | `WISP_CLUSTER_ROUTES` | unset | Comma-separated route URLs; any `WISP_CLUSTER_*` variable enables clustering |
 
 The other limits, timeouts and the file key for each are in
-[operations](docs/operations.md), [security](docs/security.md) and
-[clustering](docs/clustering.md).
+[operations](docs/operations.md), [security](docs/security.md),
+[clustering](docs/clustering.md) and [leaf nodes](docs/leafnodes.md).
 
 ## Delivery and slow consumers
 

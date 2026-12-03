@@ -4,6 +4,7 @@ use crate::command::{Publication, ServerCommand}; // Import ServerCommand
 use crate::error::{ServerError, ServerResult};
 use crate::handler::NatsServerHandler;
 use crate::heartbeat::Heartbeat;
+use crate::leafnode::LeafNodes;
 use crate::monitor_state::{
     ClientRegistry, ClientUpdater, DEFAULT_MAX_CLOSED_CLIENTS, MonitorState, RuntimeSnapshot,
     close_reason_label,
@@ -89,6 +90,8 @@ pub struct NatsServer<H: NatsServerHandler> {
     directory: Arc<Accounts<H>>,
     cluster: Option<Arc<Cluster>>,
     route_listener: Option<TcpListener>,
+    leafnodes: Option<(Arc<LeafNodes>, Option<TcpListener>)>,
+    leafnodes_handle: Option<Arc<LeafNodes>>,
     runtime: Arc<crate::config::Runtime>,
     resources: Arc<Resources>,
     clients: Arc<ClientRegistry>,
@@ -114,6 +117,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         runtime: Arc<crate::config::Runtime>,
         resources: Arc<Resources>,
         cluster: Option<Arc<Cluster>>,
+        leafnodes: Option<Arc<LeafNodes>>,
     ) -> ServerResult<Self> {
         let listener = TcpListener::bind(runtime.config.listen_addr()).await?;
         server_info.port = listener.local_addr()?.port();
@@ -126,14 +130,38 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             }
             None => None,
         };
+        let leafnodes_handle = leafnodes.clone();
+        let leafnodes = match leafnodes {
+            Some(leafnodes) => {
+                let leaf_listener = if let Some(addr) = leafnodes.config.listen_addr() {
+                    let l = TcpListener::bind(addr).await?;
+                    info!(address=%l.local_addr()?, "Leafnode listener");
+                    Some(l)
+                } else {
+                    None
+                };
+                Some((leafnodes, leaf_listener))
+            }
+            None => None,
+        };
         let security = runtime.security.clone();
-        let accounts: Arc<HashMap<String, Arc<H>>> = Arc::new(
-            security
-                .accounts()
-                .map(|name| (name.to_owned(), Arc::new(handler.isolated(name))))
-                .collect(),
-        );
         let handler = Arc::new(handler);
+        let mut account_map: HashMap<String, Arc<H>> = HashMap::new();
+        for name in security.accounts().chain(
+            leafnodes_handle
+                .as_ref()
+                .into_iter()
+                .flat_map(|l| l.config.referenced_accounts()),
+        ) {
+            account_map.entry(name.to_owned()).or_insert_with(|| {
+                if name == "$G" {
+                    handler.clone()
+                } else {
+                    Arc::new(handler.isolated(name))
+                }
+            });
+        }
+        let accounts = Arc::new(account_map);
         let runtime_snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
             server_info: server_info.clone(),
             config: runtime.config.clone(),
@@ -147,6 +175,8 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             accounts,
             cluster,
             route_listener,
+            leafnodes,
+            leafnodes_handle,
             listener,
             handler,
             server_info: Arc::new(server_info),
@@ -169,19 +199,24 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             || replacement.tls.as_ref().and_then(|t| t.client_crl_hash)
                 != self.runtime.tls.as_ref().and_then(|t| t.client_crl_hash)
             || replacement.config.tls_verify_and_map != self.runtime.config.tls_verify_and_map;
-        let accounts = replacement
-            .security
-            .accounts()
-            .map(|name| {
-                (
-                    name.to_owned(),
+        let mut accounts: HashMap<String, Arc<H>> = HashMap::new();
+        for name in replacement.security.accounts().chain(
+            self.leafnodes_handle
+                .as_ref()
+                .into_iter()
+                .flat_map(|l| l.config.referenced_accounts()),
+        ) {
+            accounts.entry(name.to_owned()).or_insert_with(|| {
+                if name == "$G" {
+                    self.handler.clone()
+                } else {
                     self.accounts
                         .get(name)
                         .cloned()
-                        .unwrap_or_else(|| Arc::new(self.handler.isolated(name))),
-                )
-            })
-            .collect();
+                        .unwrap_or_else(|| Arc::new(self.handler.isolated(name)))
+                }
+            });
+        }
         let mut info = (*self.server_info).clone();
         info.auth_required = Some(replacement.security.advertises_auth_required());
         info.tls_required = replacement.tls.as_ref().map(|_| true);
@@ -191,6 +226,9 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         }
         self.server_info = Arc::new(info.clone());
         self.security = replacement.security.clone();
+        if let Some(leafnodes) = &self.leafnodes_handle {
+            leafnodes.update_security(self.security.clone());
+        }
         self.accounts = Arc::new(accounts);
         self.directory.replace(self.accounts.clone());
         {
@@ -224,6 +262,16 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             }
             _ => None,
         };
+        let leafnodes_task = self.leafnodes.take().map(|(leafnodes, listener)| {
+            let settings = self.runtime.config.leafnodes();
+            tokio::spawn(crate::leafnode::run(
+                leafnodes,
+                self.directory.clone(),
+                listener,
+                settings,
+                shutdown_rx.clone(),
+            ))
+        });
         self.resources.metrics.ready.store(true, Ordering::Release);
 
         loop {
@@ -614,6 +662,9 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         if let Some(task) = &cluster_task {
             task.abort();
         }
+        if let Some(task) = &leafnodes_task {
+            task.abort();
+        }
         info!(
             grace_ms = self.runtime.config.shutdown_grace_ms,
             "Draining connections"
@@ -840,7 +891,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
             body,
             header_len,
             no_responders: options.is_some_and(|o| o.no_responders == Some(true)),
-            routed: None,
+            origin: crate::command::Origin::Local,
         };
         self.handler
             .handle_pub(self.id, subject, reply, payload, &self.sender_to_writer)

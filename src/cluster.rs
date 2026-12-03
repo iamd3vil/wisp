@@ -1228,7 +1228,7 @@ impl<H: NatsServerHandler + Clone, R: AsyncRead + Unpin> Session<'_, H, R> {
             body,
             header_len: parsed.header_len,
             no_responders: false,
-            routed: Some(
+            origin: crate::command::Origin::Route(
                 parsed
                     .queues
                     .iter()

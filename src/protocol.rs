@@ -30,9 +30,20 @@ pub struct ConnectOptions {
     pub headers: Option<bool>,
     #[serde(default)]
     pub nkey: Option<String>,
-    /// Route CONNECT: the dialer's cluster name.
+    /// Route or leafnode CONNECT: the peer's cluster name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<String>,
+    /// Leafnode CONNECT: the remote server's unique ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+    /// Leafnode CONNECT: remote account hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_account: Option<String>,
+    /// Leafnode CONNECT: negotiated compression mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compress_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -59,6 +70,10 @@ impl Default for ConnectOptions {
             headers: None,
             nkey: None,
             cluster: None,
+            server_id: None,
+            remote_account: None,
+            compress_mode: None,
+            domain: None,
         }
     }
 }
@@ -106,8 +121,23 @@ pub struct ServerInfo {
     /// Wisp extension in route INFO: this server settles a mutual dial by
     /// keeping the connection dialed by the smaller server ID. nats-server
     /// ignores the field and keeps whichever connection it registered first.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialer_tiebreak: Option<bool>,
+    /// Leafnode INFO: leafnode listener URLs of this server or cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leafnode_urls: Option<Vec<String>>,
+    /// Leafnode INFO: hub sends a second INFO after CONNECT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info_on_connect: Option<bool>,
+    /// Leafnode INFO: marks the post-CONNECT INFO line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_info: Option<bool>,
+    /// Leafnode INFO: account assigned to the leaf on the hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_account: Option<String>,
+    /// Leafnode INFO: compression mode offered by the hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
 }
 
 impl ServerInfo {
@@ -487,6 +517,125 @@ pub fn parse_rs_minus_args(args: &str) -> ServerResult<(&str, &str, Option<&str>
     }
 }
 
+/// Leafnode message arguments: `LMSG <subject> [reply] <size>`, or with queue
+/// groups `LMSG <subject> + <reply> <queue>... <size>` and
+/// `LMSG <subject> | <queue>... <size>`. The header form is `HMSG` with
+/// `<header_len> <total>` instead of `<size>`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LeafMessageArgs<'a> {
+    pub subject: &'a str,
+    pub reply: Option<&'a str>,
+    pub queues: Vec<&'a str>,
+    pub header_len: Option<usize>,
+    pub size: usize,
+}
+
+pub fn parse_lmsg_args(args: &str, headers: bool) -> ServerResult<LeafMessageArgs<'_>> {
+    // Up to four tokens (subject, reply, header_len, total) cover every leaf
+    // message without queue names; split those without allocating.
+    let mut fixed = [""; 4];
+    let mut count = 0;
+    for token in args.split_ascii_whitespace() {
+        if count == fixed.len() {
+            let tokens: Vec<&str> = args.split_ascii_whitespace().collect();
+            return parse_lmsg_tokens(&tokens, headers);
+        }
+        fixed[count] = token;
+        count += 1;
+    }
+    parse_lmsg_tokens(&fixed[..count], headers)
+}
+
+fn parse_lmsg_tokens<'a>(tokens: &[&'a str], headers: bool) -> ServerResult<LeafMessageArgs<'a>> {
+    let error = || ServerError::InvalidProtocol("Invalid LMSG arguments".into());
+    let parse = |s: &str| s.parse::<usize>().map_err(|_| error());
+    let sizes = if headers { 2 } else { 1 };
+    if tokens.len() < 1 + sizes {
+        return Err(error());
+    }
+    let (middle, size_tokens) = tokens[1..].split_at(tokens.len() - 1 - sizes);
+    let (header_len, size) = if headers {
+        (Some(parse(size_tokens[0])?), parse(size_tokens[1])?)
+    } else {
+        (None, parse(size_tokens[0])?)
+    };
+    if header_len.is_some_and(|h| h < 12 || h > size) {
+        return Err(error());
+    }
+    let (reply, queues) = match middle {
+        [] => (None, Vec::new()),
+        [reply] if *reply != "|" && *reply != "+" => (Some(*reply), Vec::new()),
+        ["+", reply, queues @ ..] if !queues.is_empty() => (Some(*reply), queues.to_vec()),
+        ["|", queues @ ..] if !queues.is_empty() => (None, queues.to_vec()),
+        _ => return Err(error()),
+    };
+    if !valid_publish_subject(tokens[0])
+        || reply.is_some_and(|r| !valid_publish_subject(r))
+        || queues.iter().any(|q| q.is_empty())
+    {
+        return Err(error());
+    }
+    Ok(LeafMessageArgs {
+        subject: tokens[0],
+        reply,
+        queues,
+        header_len,
+        size,
+    })
+}
+
+/// `LS+ <subject> [<queue> [<weight>]]`; a zero weight withdraws.
+/// Returns (subject, queue, weight).
+pub fn parse_ls_plus_args(args: &str) -> ServerResult<(&str, Option<&str>, u32)> {
+    let mut parts = args.split_ascii_whitespace();
+    let subject = parts.next();
+    let queue = parts.next();
+    let weight = parts.next();
+    let extra = parts.next();
+    match (subject, queue, weight, extra) {
+        (Some(subject), None, None, None) => Ok((subject, None, 1)),
+        (Some(subject), Some(queue), None, None) => Ok((subject, Some(queue), 1)),
+        (Some(subject), Some(queue), Some(weight), None) => {
+            let weight = weight
+                .parse()
+                .map_err(|_| ServerError::InvalidProtocol("Invalid LS+ weight".into()))?;
+            Ok((subject, Some(queue), weight))
+        }
+        _ => Err(ServerError::InvalidProtocol("Invalid LS+ arguments".into())),
+    }
+}
+
+/// `LS- <subject> [<queue>]`.
+pub fn parse_ls_minus_args(args: &str) -> ServerResult<(&str, Option<&str>)> {
+    let mut parts = args.split_ascii_whitespace();
+    let subject = parts.next();
+    let queue = parts.next();
+    let extra = parts.next();
+    match (subject, queue, extra) {
+        (Some(subject), None, None) => Ok((subject, None)),
+        (Some(subject), Some(queue), None) => Ok((subject, Some(queue))),
+        _ => Err(ServerError::InvalidProtocol("Invalid LS- arguments".into())),
+    }
+}
+
+/// Encode leafnode interest for one subject: `LS-` when `count` is zero,
+/// otherwise `LS+` with the queue weight for queue groups.
+pub fn leaf_interest_frame(subject: &str, queue: Option<&str>, count: usize) -> Bytes {
+    let mut frame = String::with_capacity(12 + subject.len() + queue.map_or(0, |q| q.len() + 8));
+    frame.push_str(if count > 0 { "LS+ " } else { "LS- " });
+    frame.push_str(subject);
+    if let Some(queue) = queue {
+        frame.push(' ');
+        frame.push_str(queue);
+        if count > 0 {
+            frame.push(' ');
+            frame.push_str(itoa::Buffer::new().format(count));
+        }
+    }
+    frame.push_str("\r\n");
+    Bytes::from(frame)
+}
+
 pub fn validate_headers(headers: &[u8]) -> ServerResult<()> {
     if !(headers.starts_with(b"NATS/1.0\r\n") || headers.starts_with(b"NATS/1.0 "))
         || !headers.ends_with(b"\r\n\r\n")
@@ -551,5 +700,85 @@ mod tests {
             ("$G", "a.b", Some("q"))
         );
         assert!(parse_rs_minus_args("$G").is_err());
+    }
+
+    #[test]
+    fn leafnode_messages_and_interest_follow_the_nats_leaf_protocol() {
+        let plain = parse_lmsg_args("a.b 3", false).unwrap();
+        assert_eq!(
+            (plain.subject, plain.reply, plain.size, plain.header_len),
+            ("a.b", None, 3, None)
+        );
+        assert!(plain.queues.is_empty());
+
+        let reply = parse_lmsg_args("a.b inbox 3", false).unwrap();
+        assert_eq!(reply.reply, Some("inbox"));
+
+        let both = parse_lmsg_args("a.b + inbox q1 q2 3", false).unwrap();
+        assert_eq!(
+            (both.reply, both.queues.as_slice()),
+            (Some("inbox"), ["q1", "q2"].as_slice())
+        );
+
+        let queues = parse_lmsg_args("a.b | q1 3", false).unwrap();
+        assert_eq!(
+            (queues.reply, queues.queues.as_slice()),
+            (None, ["q1"].as_slice())
+        );
+
+        let headers = parse_lmsg_args("a.b | q1 12 20", true).unwrap();
+        assert_eq!(
+            (headers.header_len, headers.size, headers.queues.as_slice()),
+            (Some(12), 20, ["q1"].as_slice())
+        );
+
+        let headers_reply_q = parse_lmsg_args("a.b + inbox q1 12 20", true).unwrap();
+        assert_eq!(
+            (
+                headers_reply_q.reply,
+                headers_reply_q.queues.as_slice(),
+                headers_reply_q.header_len,
+                headers_reply_q.size
+            ),
+            (Some("inbox"), ["q1"].as_slice(), Some(12), 20)
+        );
+
+        for bad in [
+            "",
+            "a.b",
+            "a.* 3",
+            "a.b | 3",
+            "a.b + inbox 3",
+            "a.b x inbox 3",
+            "a.b ? inbox q 3",
+        ] {
+            assert!(parse_lmsg_args(bad, false).is_err(), "{bad}");
+        }
+        assert!(parse_lmsg_args("a.b 30 12", true).is_err());
+        assert!(parse_lmsg_args("a.b 10 20", true).is_err());
+
+        assert_eq!(parse_ls_plus_args("a.b").unwrap(), ("a.b", None, 1));
+        assert_eq!(parse_ls_plus_args("a.b q").unwrap(), ("a.b", Some("q"), 1));
+        assert_eq!(
+            parse_ls_plus_args("a.b q 3").unwrap(),
+            ("a.b", Some("q"), 3)
+        );
+        assert_eq!(
+            parse_ls_plus_args("a.b q 0").unwrap(),
+            ("a.b", Some("q"), 0)
+        );
+        assert!(parse_ls_plus_args("").is_err());
+        assert!(parse_ls_plus_args("a.b q notanumber").is_err());
+        assert!(parse_ls_plus_args("a.b q 1 extra").is_err());
+
+        assert_eq!(parse_ls_minus_args("a.b").unwrap(), ("a.b", None));
+        assert_eq!(parse_ls_minus_args("a.b q").unwrap(), ("a.b", Some("q")));
+        assert!(parse_ls_minus_args("").is_err());
+        assert!(parse_ls_minus_args("a.b q extra").is_err());
+
+        assert_eq!(leaf_interest_frame("a.b", None, 1), "LS+ a.b\r\n");
+        assert_eq!(leaf_interest_frame("a.b", None, 0), "LS- a.b\r\n");
+        assert_eq!(leaf_interest_frame("a.b", Some("q"), 2), "LS+ a.b q 2\r\n");
+        assert_eq!(leaf_interest_frame("a.b", Some("q"), 0), "LS- a.b q\r\n");
     }
 }
