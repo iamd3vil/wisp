@@ -25,9 +25,11 @@ Then point any NATS client at `nats://127.0.0.1:4222`. The server binds
   headers.
 - `verbose` and `pedantic` modes. Both default to on when CONNECT omits them,
   as in nats-server.
-- Token or user/password authentication, per-user subject permissions and
-  account isolation, set in a config file. NKey and JWT authentication are not
-  supported. See [security](docs/security.md).
+- Token, user/password (plaintext or bcrypt), NKey, and TLS client
+  certificate-to-user mapping (`tls_verify_and_map`), plus `no_auth_user`,
+  per-user subject and queue-group permissions, dynamic `allow_responses`, and
+  account isolation, set in a config file. JWT operator mode and auth callouts
+  are not supported. See [security](docs/security.md).
 - TLS 1.2 and 1.3 with optional client certificates, negotiated the way NATS
   clients expect.
 - Full-mesh clustering with gossip discovery, interest propagation per account,
@@ -92,6 +94,7 @@ The most common settings:
 | `WISP_SECURITY_CONFIG` | unset | File with users, permissions and accounts |
 | `WISP_TLS_CERT`, `WISP_TLS_KEY` | unset | PEM certificate chain and key; set both to enable TLS |
 | `WISP_TLS_CLIENT_CA` | unset | PEM CA bundle; requires client certificates |
+| `WISP_TLS_VERIFY_AND_MAP` | `false` | Map verified client certificates to configured users |
 | `WISP_MAX_PAYLOAD` | `1048576` | Largest message, headers included (1 MiB) |
 | `WISP_MAX_PENDING_BYTES` | `67108864` | Output a connection may have queued before it is disconnected (64 MiB) |
 | `WISP_MAX_PENDING_MESSAGES` | `524288` | The same limit counted in messages |

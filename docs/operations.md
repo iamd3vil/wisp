@@ -197,8 +197,9 @@ cannot pick up environment changes made in another shell.
 - Output limits, writer batching/deadlines, heartbeat, and authentication/TLS
   timeouts apply to newly accepted connections. Existing connections retain their
   snapshots. The shutdown grace period applies to the next shutdown.
-- Any security-file content change, TLS enable/disable, or client-CA content change
-  disconnects all existing clients, including pending handshakes.
+- Any security-file content change, TLS enable/disable, `tls_verify_and_map`
+  toggle, or client-CA content change disconnects all existing clients,
+  including pending handshakes.
   Clients must reconnect and authenticate under the new policy. Even formatting-only
   security/CA changes trigger this conservative revocation. Pending output can be lost.
 - Server certificate/key rotation alone preserves established TLS connections;
