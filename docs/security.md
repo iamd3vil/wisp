@@ -89,31 +89,48 @@ WISP_SECURITY_CONFIG=/etc/wisp/security.json \
 cargo run --release
 ```
 
-A configured TLS listener requires TLS for every connection: it sends plaintext
-INFO advertising `tls_required`, then performs the TLS handshake before reading
-CONNECT. This is the standard NATS upgrade sequence, not TLS-handshake-first mode.
+A configured TLS listener requires TLS for every connection. By default it uses
+the standard NATS upgrade sequence: it sends plaintext `INFO` advertising
+`tls_required`, then performs the TLS handshake before reading `CONNECT`. Set
+`tls_handshake_first: true` in the configuration file (or
+`WISP_TLS_HANDSHAKE_FIRST=true`) to expect the TLS handshake immediately on
+connect and send `INFO` over TLS instead, matching `nats-server`'s
+`handshake_first` option and `nats.go`'s `TLSHandshakeFirst()`. Enabling
+`tls_handshake_first` without `tls_cert` and `tls_key` fails startup.
+
 TLS 1.2 and 1.3 are enabled. Configure the client's trusted CA and connect using
 `tls://hostname:4222`; the certificate must cover that hostname. Certificates,
-private keys, and security settings are loaded at startup and can be reloaded
-with SIGHUP. See [reload behavior](operations.md#configuration-and-reload-unix):
-security/client-CA changes disconnect existing clients; server certificate rotation
-alone preserves established sessions. Plaintext listeners reject CONNECT options that require TLS.
+private keys, CRLs, and security settings are loaded at startup and can be
+reloaded with SIGHUP. See [reload behavior](operations.md#configuration-and-reload-unix):
+security, client-CA, and CRL changes disconnect existing clients; server
+certificate rotation alone preserves established sessions. Plaintext listeners
+reject CONNECT options that require TLS.
 
-Set `WISP_TLS_CLIENT_CA` to a PEM CA bundle to require a client certificate signed
-by a trusted CA. Missing or untrusted certificates fail the handshake. Certificate
-validation does not map a certificate to an account/user: configure static
-credentials as well to assign account identity and permissions. Without static
-authentication, all clients with trusted certificates share the global account.
+Set `WISP_TLS_CLIENT_CA` (file key `tls_client_ca`) to a PEM CA bundle to
+require a client certificate signed by a trusted CA. Missing or untrusted
+certificates fail the handshake. Set `WISP_TLS_CRL` (comma-separated) or
+`tls_crl` (a single path or a list of paths in JSON, TOML, or HUML) to check
+client certificates against PEM certificate revocation lists using rustls's
+`WebPkiClientVerifier`. `tls_crl` requires `tls_client_ca`, and an empty or
+malformed CRL file fails startup or reload. Certificate validation does not map
+a certificate to an account/user: configure static credentials as well to assign
+account identity and permissions. Without static authentication, all clients
+with trusted certificates share the global account.
 
-`WISP_TLS_TIMEOUT_MS` defaults to 1000 ms and bounds initial INFO transmission and
-the handshake. Authentication's separate CONNECT deadline starts afterward.
-Incomplete TLS configuration, invalid keys/certificates, or an empty client CA
-bundle fail startup. Buffered TLS writes and their flushes share the existing
-write deadline and pending-byte accounting.
+Cluster route TLS (`cluster.tls`) uses its own certificate, CA bundle, and
+optional CRL files; see [clustering](clustering.md#route-tls).
 
-The TLS tests generate temporary certificates using `openssl`; no test keys are
-committed. They verify TLS 1.2/1.3, hostname/CA validation, mTLS rejection, combined
-certificate/token authentication, handshake deadlines, and the NATS Go client's
-TLS upgrade when the benchmark binary is available.
+`WISP_TLS_TIMEOUT_MS` defaults to 1000 ms and bounds initial INFO transmission
+(when not in handshake-first mode) and the handshake. Authentication's separate
+CONNECT deadline starts afterward. Incomplete TLS configuration, invalid
+keys/certificates, an empty client CA bundle, or invalid CRL files fail startup.
+Buffered TLS writes and their flushes share the existing write deadline and
+pending-byte accounting.
+
+The TLS tests generate temporary certificates and CRLs using `openssl`; no test
+keys are committed. They verify TLS 1.2/1.3, hostname/CA validation,
+handshake-first mode, mTLS rejection, CRL enforcement and SIGHUP revocation,
+combined certificate/token authentication, handshake deadlines, and the NATS Go
+client's TLS upgrade and `TLSHandshakeFirst()` modes.
 
 Reference: [NATS TLS configuration](https://docs.nats.io/reference/config/tls).

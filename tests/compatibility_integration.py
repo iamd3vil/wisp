@@ -8,15 +8,28 @@ from slow_consumer_integration import server
 
 
 class Peer:
-    def __init__(self, port, tls_context=None, server_hostname="localhost", **options):
+    def __init__(self, port, tls_context=None, server_hostname="localhost", tls_first=False, **options):
         self.socket = socket.create_connection(('127.0.0.1', port), timeout=3)
-        self.stream = self.socket.makefile('rb')
-        self.info = json.loads(self.stream.readline()[5:])
-        if tls_context is not None:
-            self.stream.close()
-            self.socket = tls_context.wrap_socket(self.socket, server_hostname=server_hostname)
-            self.stream = self.socket.makefile('rb')
-        self.send(b'CONNECT ' + json.dumps(dict(verbose=False, **options)).encode() + b'\r\n')
+        self.stream = None
+        try:
+            if tls_context is not None and tls_first:
+                self.socket = tls_context.wrap_socket(self.socket, server_hostname=server_hostname)
+                self.stream = self.socket.makefile('rb')
+                self.info = json.loads(self.stream.readline()[5:])
+            else:
+                self.stream = self.socket.makefile('rb')
+                self.info = json.loads(self.stream.readline()[5:])
+                if tls_context is not None:
+                    self.stream.close()
+                    self.stream = None
+                    self.socket = tls_context.wrap_socket(self.socket, server_hostname=server_hostname)
+                    self.stream = self.socket.makefile('rb')
+            self.send(b'CONNECT ' + json.dumps(dict(verbose=False, **options)).encode() + b'\r\n')
+        except Exception:
+            if self.stream is not None:
+                self.stream.close()
+            self.socket.close()
+            raise
 
     def send(self, data):
         self.socket.sendall(data)

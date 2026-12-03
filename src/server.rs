@@ -82,7 +82,8 @@ pub struct NatsServer<H: NatsServerHandler> {
     security: Arc<Security>,
     accounts: Arc<HashMap<String, Arc<H>>>,
     directory: Arc<Accounts<H>>,
-    cluster: Option<(Arc<Cluster>, TcpListener)>,
+    cluster: Option<Arc<Cluster>>,
+    route_listener: Option<TcpListener>,
     runtime: Arc<crate::config::Runtime>,
     resources: Arc<Resources>,
 }
@@ -98,11 +99,11 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         let listener = TcpListener::bind(runtime.config.listen_addr()).await?;
         server_info.port = listener.local_addr()?.port();
         info!(address=%listener.local_addr()?, "NATS server listening");
-        let cluster = match cluster {
+        let route_listener = match &cluster {
             Some(cluster) => {
                 let routes = TcpListener::bind(cluster.config.listen_addr()).await?;
                 info!(address=%routes.local_addr()?, cluster=%cluster.config.name, "Cluster route listener");
-                Some((cluster, routes))
+                Some(routes)
             }
             None => None,
         };
@@ -121,6 +122,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             directory: Arc::new(Accounts::new(handler.clone(), accounts.clone())),
             accounts,
             cluster,
+            route_listener,
             listener,
             handler,
             server_info: Arc::new(server_info),
@@ -137,7 +139,9 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         let revoke = replacement.security_hash != self.runtime.security_hash
             || replacement.tls.is_some() != self.runtime.tls.is_some()
             || replacement.tls.as_ref().and_then(|t| t.client_ca_hash)
-                != self.runtime.tls.as_ref().and_then(|t| t.client_ca_hash);
+                != self.runtime.tls.as_ref().and_then(|t| t.client_ca_hash)
+            || replacement.tls.as_ref().and_then(|t| t.client_crl_hash)
+                != self.runtime.tls.as_ref().and_then(|t| t.client_crl_hash);
         let accounts = replacement
             .security
             .accounts()
@@ -155,6 +159,9 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         info.auth_required = Some(replacement.security.enabled());
         info.tls_required = replacement.tls.as_ref().map(|_| true);
         info.tls_verify = replacement.tls.as_ref().map(|t| t.verify);
+        if let Some(cluster) = &self.cluster {
+            cluster.reload_tls(replacement.route_tls.clone())?;
+        }
         self.server_info = Arc::new(info);
         self.security = replacement.security.clone();
         self.accounts = Arc::new(accounts);
@@ -171,17 +178,19 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
         let (revoke, revoke_rx) = tokio::sync::watch::channel(0u64);
         let mut connections = tokio::task::JoinSet::new();
-        let cluster = self.cluster.take().map(|(cluster, routes)| {
-            let settings = self.runtime.config.routes();
-            let task = tokio::spawn(crate::cluster::run(
-                cluster.clone(),
-                self.directory.clone(),
-                routes,
-                settings,
-                shutdown_rx.clone(),
-            ));
-            (cluster, task)
-        });
+        let cluster_task = match (self.cluster.clone(), self.route_listener.take()) {
+            (Some(cluster), Some(routes)) => {
+                let settings = self.runtime.config.routes();
+                Some(tokio::spawn(crate::cluster::run(
+                    cluster,
+                    self.directory.clone(),
+                    routes,
+                    settings,
+                    shutdown_rx.clone(),
+                )))
+            }
+            _ => None,
+        };
         self.resources.metrics.ready.store(true, Ordering::Release);
 
         loop {
@@ -228,7 +237,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                     debug!("Accepted connection from: {}", addr);
                     stream.set_nodelay(true)?;
                     let handler_clone = Arc::new((*self.handler).clone());
-                    let mut membership = cluster.as_ref().map(|(c, _)| c.membership());
+                    let mut membership = self.cluster.as_ref().map(|c| c.membership());
                     let server_info_clone = match &membership {
                         Some(membership) => {
                             let mut info = (*self.server_info).clone();
@@ -253,15 +262,18 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                         let client_id = generate_client_id();
 
                         let encrypted = tls.is_some();
+                        let send_initial_info = tls.as_ref().is_none_or(|t| t.handshake_first);
                         let (read_stream, write_stream) = if let Some(tls) = tls {
                             let handshake = async {
                                 let mut stream = stream;
-                                let info = server_info_clone.to_wire_string()?;
-                                stream.write_all(info.as_bytes()).await?;
-                                resources
-                                    .metrics
-                                    .output_bytes
-                                    .fetch_add(info.len() as u64, Ordering::Relaxed);
+                                if !tls.handshake_first {
+                                    let info = server_info_clone.to_wire_string()?;
+                                    stream.write_all(info.as_bytes()).await?;
+                                    resources
+                                        .metrics
+                                        .output_bytes
+                                        .fetch_add(info.len() as u64, Ordering::Relaxed);
+                                }
                                 let stream = tls.acceptor.accept(stream).await?;
                                 Ok::<_, ServerError>(tokio::io::split(stream))
                             };
@@ -335,6 +347,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             resources,
                             account_lease,
                             encrypted,
+                            send_initial_info,
                             security,
                             accounts,
                             identity: None,
@@ -467,7 +480,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         self.resources.metrics.ready.store(false, Ordering::Release);
         drop(self.listener);
         shutdown.send_replace(true);
-        if let Some((_, task)) = &cluster {
+        if let Some(task) = &cluster_task {
             task.abort();
         }
         info!(
@@ -503,6 +516,7 @@ struct ClientConnectionLogic<H: NatsServerHandler> {
     account_lease: Option<Lease>,
     reader: Reader,
     encrypted: bool,
+    send_initial_info: bool,
     // Complete payloads are shared slices of socket-read chunks, avoiding a
     // separate allocation and copy for every published message.
     read_buffer: BytesMut,
@@ -559,7 +573,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
 
     /// Processes incoming commands from the client's reader half.
     async fn process_incoming(&mut self) -> ServerResult<()> {
-        if !self.encrypted {
+        if self.send_initial_info {
             let info = self.server_info.to_wire_string()?;
             self.sender_to_writer
                 .send(ServerCommand::Send(Bytes::from(info)))

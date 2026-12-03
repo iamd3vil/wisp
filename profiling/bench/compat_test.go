@@ -137,3 +137,33 @@ func TestWispClusterRequestReply(t *testing.T) {
 		t.Fatalf("expected %s among discovered servers, got %v", b, discovered)
 	}
 }
+
+func TestWispClientTLSHandshakeFirst(t *testing.T) {
+	url := os.Getenv("WISP_TEST_TLS_URL")
+	ca := os.Getenv("WISP_TEST_CA")
+	if url == "" || ca == "" {
+		t.Skip("run through tests/tls_integration.py")
+	}
+	nc, err := nats.Connect(url, nats.RootCAs(ca), nats.TLSHandshakeFirst(), nats.NoReconnect(), nats.Timeout(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	sub, err := nc.SubscribeSync("tls.first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.FlushTimeout(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Publish("tls.first", []byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := sub.NextMsg(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(msg.Data) != "ok" {
+		t.Fatalf("unexpected payload %q", msg.Data)
+	}
+}

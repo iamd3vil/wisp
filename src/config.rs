@@ -2,10 +2,49 @@
 //! No env mutation.
 use crate::config_format::Format;
 use crate::error::{ServerError, ServerResult};
-use crate::{heartbeat, outbound, resources, security::Security, transport::TlsSettings};
-use serde::Deserialize;
+use crate::{
+    heartbeat, outbound, resources,
+    security::Security,
+    transport::{RouteTls, TlsSettings},
+};
+use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc, time::Duration};
+
+/// Accept either a single path string or a list of path strings in JSON, TOML and HUML.
+fn deserialize_path_list<'de, D>(deserializer: D) -> Result<Vec<PathBuf>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct PathListVisitor;
+    impl<'de> serde::de::Visitor<'de> for PathListVisitor {
+        type Value = Vec<PathBuf>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a path string or a list of path strings")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(vec![PathBuf::from(value)])
+        }
+
+        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+            Ok(vec![PathBuf::from(value)])
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut paths = Vec::new();
+            while let Some(path) = seq.next_element::<PathBuf>()? {
+                paths.push(path);
+            }
+            Ok(paths)
+        }
+    }
+    deserializer.deserialize_any(PathListVisitor)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -17,6 +56,9 @@ pub struct Config {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub tls_client_ca: Option<PathBuf>,
+    #[serde(deserialize_with = "deserialize_path_list")]
+    pub tls_crl: Vec<PathBuf>,
+    pub tls_handshake_first: bool,
     pub tls_timeout_ms: u64,
     pub auth_timeout_ms: u64,
     pub ping_interval_ms: u64,
@@ -29,6 +71,55 @@ pub struct Config {
     pub shutdown_grace_ms: u64,
     pub resources: resources::Settings,
     pub cluster: Option<ClusterConfig>,
+}
+
+/// TLS configuration for cluster routes (`cluster.tls`). Mutual verification is
+/// enabled by default: accepted routes must present a certificate signed by `ca`
+/// (`verify: true`) and dialed routes verify the peer against `ca` (`insecure: false`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClusterTlsConfig {
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    pub ca: Option<PathBuf>,
+    #[serde(deserialize_with = "deserialize_path_list")]
+    pub crl: Vec<PathBuf>,
+    pub verify: bool,
+    pub insecure: bool,
+    pub timeout_ms: Option<u64>,
+}
+
+impl Default for ClusterTlsConfig {
+    fn default() -> Self {
+        Self {
+            cert: None,
+            key: None,
+            ca: None,
+            crl: Vec::new(),
+            verify: true,
+            insecure: false,
+            timeout_ms: None,
+        }
+    }
+}
+
+impl ClusterTlsConfig {
+    fn validate(&self) -> ServerResult<()> {
+        if self.cert.is_none() || self.key.is_none() {
+            return Err(invalid(
+                "cluster.tls requires both cert and key certificate paths",
+            ));
+        }
+        if self.timeout_ms == Some(0) {
+            return Err(invalid("cluster.tls.timeout_ms must be positive"));
+        }
+        if (self.verify || !self.insecure || !self.crl.is_empty()) && self.ca.is_none() {
+            return Err(invalid(
+                "cluster.tls.ca is required unless verify is false and insecure is true",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Full-mesh routes speaking the NATS route protocol. Absent means standalone.
@@ -46,6 +137,7 @@ pub struct ClusterConfig {
     pub client_advertise: Option<String>,
     pub user: Option<String>,
     pub password: Option<String>,
+    pub tls: Option<ClusterTlsConfig>,
 }
 impl Default for ClusterConfig {
     fn default() -> Self {
@@ -58,6 +150,7 @@ impl Default for ClusterConfig {
             client_advertise: None,
             user: None,
             password: None,
+            tls: None,
         }
     }
 }
@@ -99,7 +192,21 @@ impl ClusterConfig {
                 return Err(invalid(format!("Invalid route address '{url}'")));
             }
         }
+        if let Some(tls) = &self.tls {
+            tls.validate()?;
+        }
         Ok(())
+    }
+
+    fn same_structure(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.host == other.host
+            && self.port == other.port
+            && self.routes == other.routes
+            && self.advertise == other.advertise
+            && self.client_advertise == other.client_advertise
+            && self.user == other.user
+            && self.password == other.password
     }
 }
 /// Accept `nats-route://host:port`, `nats://host:port`, or `host:port`.
@@ -127,6 +234,8 @@ impl Default for Config {
             tls_cert: None,
             tls_key: None,
             tls_client_ca: None,
+            tls_crl: Vec::new(),
+            tls_handshake_first: false,
             tls_timeout_ms: 1000,
             auth_timeout_ms: 1000,
             ping_interval_ms: 120_000,
@@ -160,6 +269,11 @@ impl Config {
         };
         // Relative paths in a config file are resolved beside that file.
         if let Some(parent) = path.as_ref().and_then(|p| p.parent()) {
+            let resolve = |p: &mut PathBuf| {
+                if p.is_relative() {
+                    *p = parent.join(&*p);
+                }
+            };
             for p in [
                 &mut c.security_config,
                 &mut c.tls_cert,
@@ -169,8 +283,20 @@ impl Config {
             .into_iter()
             .flatten()
             {
-                if p.is_relative() {
-                    *p = parent.join(&*p);
+                resolve(p);
+            }
+            for p in &mut c.tls_crl {
+                resolve(p);
+            }
+            if let Some(tls) = c.cluster.as_mut().and_then(|c| c.tls.as_mut()) {
+                for p in [&mut tls.cert, &mut tls.key, &mut tls.ca]
+                    .into_iter()
+                    .flatten()
+                {
+                    resolve(p);
+                }
+                for p in &mut tls.crl {
+                    resolve(p);
                 }
             }
         }
@@ -181,6 +307,21 @@ impl Config {
                         $field = v
                             .parse()
                             .map_err(|_| invalid(concat!($name, " must be an integer")))?
+                    }
+                    Err(std::env::VarError::NotPresent) => {}
+                    Err(_) => return Err(invalid(concat!($name, " must contain valid text"))),
+                }
+            };
+        }
+        macro_rules! boolean {
+            ($field:expr,$name:literal) => {
+                match std::env::var($name) {
+                    Ok(v) => {
+                        $field = match v.trim().to_ascii_lowercase().as_str() {
+                            "1" | "true" => true,
+                            "0" | "false" => false,
+                            _ => return Err(invalid(concat!($name, " must be true or false"))),
+                        };
                     }
                     Err(std::env::VarError::NotPresent) => {}
                     Err(_) => return Err(invalid(concat!($name, " must contain valid text"))),
@@ -208,6 +349,19 @@ impl Config {
         optional!(c.tls_cert, "WISP_TLS_CERT");
         optional!(c.tls_key, "WISP_TLS_KEY");
         optional!(c.tls_client_ca, "WISP_TLS_CLIENT_CA");
+        match std::env::var("WISP_TLS_CRL") {
+            Ok(v) => {
+                c.tls_crl = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+            }
+            Err(std::env::VarError::NotPresent) => {}
+            Err(_) => return Err(invalid("WISP_TLS_CRL must contain valid text")),
+        }
+        boolean!(c.tls_handshake_first, "WISP_TLS_HANDSHAKE_FIRST");
         number!(c.port, "WISP_PORT");
         number!(c.tls_timeout_ms, "WISP_TLS_TIMEOUT_MS");
         number!(c.auth_timeout_ms, "WISP_AUTH_TIMEOUT_MS");
@@ -240,6 +394,15 @@ impl Config {
         number!(c.resources.max_payload, "WISP_MAX_PAYLOAD");
         number!(c.resources.max_control_line, "WISP_MAX_CONTROL_LINE");
         // Any cluster variable enables clustering with defaults for the rest.
+        let cluster_tls_env = [
+            "WISP_CLUSTER_TLS_CERT",
+            "WISP_CLUSTER_TLS_KEY",
+            "WISP_CLUSTER_TLS_CA",
+            "WISP_CLUSTER_TLS_CRL",
+            "WISP_CLUSTER_TLS_VERIFY",
+            "WISP_CLUSTER_TLS_INSECURE",
+            "WISP_CLUSTER_TLS_TIMEOUT_MS",
+        ];
         let cluster_env = [
             "WISP_CLUSTER_NAME",
             "WISP_CLUSTER_HOST",
@@ -247,9 +410,13 @@ impl Config {
             "WISP_CLUSTER_ROUTES",
             "WISP_CLUSTER_ADVERTISE",
         ];
-        if cluster_env
+        let has_cluster_tls_env = cluster_tls_env
             .iter()
-            .any(|name| std::env::var_os(name).is_some())
+            .any(|name| std::env::var_os(name).is_some());
+        if has_cluster_tls_env
+            || cluster_env
+                .iter()
+                .any(|name| std::env::var_os(name).is_some())
         {
             let cluster = c.cluster.get_or_insert_with(ClusterConfig::default);
             let text = |name: &'static str| match std::env::var(name) {
@@ -275,6 +442,28 @@ impl Config {
                     .collect();
             }
             number!(cluster.port, "WISP_CLUSTER_PORT");
+            if has_cluster_tls_env {
+                let tls = cluster.tls.get_or_insert_with(ClusterTlsConfig::default);
+                optional!(tls.cert, "WISP_CLUSTER_TLS_CERT");
+                optional!(tls.key, "WISP_CLUSTER_TLS_KEY");
+                optional!(tls.ca, "WISP_CLUSTER_TLS_CA");
+                if let Some(v) = text("WISP_CLUSTER_TLS_CRL")? {
+                    tls.crl = v
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .collect();
+                }
+                boolean!(tls.verify, "WISP_CLUSTER_TLS_VERIFY");
+                boolean!(tls.insecure, "WISP_CLUSTER_TLS_INSECURE");
+                if let Some(v) = text("WISP_CLUSTER_TLS_TIMEOUT_MS")? {
+                    tls.timeout_ms =
+                        Some(v.parse().map_err(|_| {
+                            invalid("WISP_CLUSTER_TLS_TIMEOUT_MS must be an integer")
+                        })?);
+                }
+            }
         }
         c.validate()?;
         Ok(c)
@@ -328,12 +517,17 @@ impl Config {
         Ok(())
     }
     pub fn check_reload(&self, previous: &Self) -> ServerResult<()> {
+        let same_cluster = match (&self.cluster, &previous.cluster) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_structure(b),
+            _ => false,
+        };
         if self.host != previous.host
             || self.port != previous.port
             || self.monitor_addr != previous.monitor_addr
             || self.resources != previous.resources
             || self.dispatch_cache_capacity != previous.dispatch_cache_capacity
-            || self.cluster != previous.cluster
+            || !same_cluster
         {
             return Err(invalid(
                 "Listener, resource, cache and cluster changes require a restart",
@@ -373,6 +567,7 @@ pub struct Runtime {
     pub security: Arc<Security>,
     pub security_hash: Option<[u8; 32]>,
     pub tls: Option<TlsSettings>,
+    pub route_tls: Option<RouteTls>,
 }
 impl Runtime {
     pub fn load(config: Config) -> ServerResult<Self> {
@@ -390,13 +585,28 @@ impl Runtime {
             config.tls_cert.as_deref(),
             config.tls_key.as_deref(),
             config.tls_client_ca.as_deref(),
+            &config.tls_crl,
+            config.tls_handshake_first,
             config.tls_timeout_ms,
         )?;
+        let route_tls = match config.cluster.as_ref().and_then(|c| c.tls.as_ref()) {
+            Some(tls) => Some(RouteTls::load(
+                tls.cert.as_deref(),
+                tls.key.as_deref(),
+                tls.ca.as_deref(),
+                &tls.crl,
+                tls.verify,
+                tls.insecure,
+                tls.timeout_ms.unwrap_or(config.tls_timeout_ms),
+            )?),
+            None => None,
+        };
         Ok(Self {
             config,
             security: Arc::new(security),
             security_hash,
             tls,
+            route_tls,
         })
     }
 }
@@ -439,6 +649,48 @@ mod tests {
         cluster.password = Some("secret".into());
         assert!(cluster.validate().is_ok());
         assert!(serde_json::from_str::<Config>(r#"{"cluster":{"name":"c","bogus":1}}"#).is_err());
+        assert!(
+            serde_json::from_str::<Config>(r#"{"cluster":{"name":"c","tls":{"bogus":1}}}"#)
+                .is_err()
+        );
+
+        let mut tls = ClusterTlsConfig::default();
+        assert!(tls.verify && !tls.insecure);
+        assert!(tls.validate().is_err());
+        tls.cert = Some("a.pem".into());
+        tls.key = Some("a.key".into());
+        // Mutual verification by default requires a CA bundle.
+        assert!(tls.validate().is_err());
+        tls.ca = Some("ca.pem".into());
+        assert!(tls.validate().is_ok());
+        tls.timeout_ms = Some(0);
+        assert!(tls.validate().is_err());
+        tls.timeout_ms = Some(500);
+        assert!(tls.validate().is_ok());
+        // CA may only be omitted when both verify is false and insecure is true and no CRLs are set.
+        tls.ca = None;
+        tls.verify = false;
+        assert!(tls.validate().is_err());
+        tls.insecure = true;
+        assert!(tls.validate().is_ok());
+        tls.crl.push("revoked.crl".into());
+        assert!(tls.validate().is_err());
+
+        // Reload permits cluster.tls changes while keeping structural cluster fields restart-only.
+        let mut a = Config {
+            cluster: Some(ClusterConfig::default()),
+            ..Config::default()
+        };
+        let mut b = a.clone();
+        b.cluster.as_mut().unwrap().tls = Some(ClusterTlsConfig {
+            cert: Some("a.pem".into()),
+            key: Some("a.key".into()),
+            ca: Some("ca.pem".into()),
+            ..ClusterTlsConfig::default()
+        });
+        assert!(b.check_reload(&a).is_ok());
+        a.cluster.as_mut().unwrap().port = 6223;
+        assert!(b.check_reload(&a).is_err());
     }
 
     const JSON: &str = r#"{
@@ -446,6 +698,8 @@ mod tests {
         "port": 4333,
         "monitor_addr": "127.0.0.1:8222",
         "security_config": "security.toml",
+        "tls_crl": ["a.crl", "b.crl"],
+        "tls_handshake_first": true,
         "ping_max": 3,
         "max_pending_bytes": 33554432,
         "shutdown_grace_ms": 2500,
@@ -455,7 +709,16 @@ mod tests {
             "port": 6333,
             "routes": ["nats-route://10.0.0.2:6222", "10.0.0.3:6222"],
             "user": "route",
-            "password": "secret"
+            "password": "secret",
+            "tls": {
+                "cert": "route.pem",
+                "key": "route.key",
+                "ca": "ca.pem",
+                "crl": ["r1.crl"],
+                "verify": true,
+                "insecure": false,
+                "timeout_ms": 1500
+            }
         }
     }"#;
     const TOML: &str = r#"
@@ -463,6 +726,8 @@ host = "127.0.0.1"
 port = 4333
 monitor_addr = "127.0.0.1:8222"
 security_config = "security.toml"
+tls_crl = ["a.crl", "b.crl"]
+tls_handshake_first = true
 ping_max = 3
 max_pending_bytes = 33554432
 shutdown_grace_ms = 2500
@@ -477,12 +742,25 @@ port = 6333
 routes = ["nats-route://10.0.0.2:6222", "10.0.0.3:6222"]
 user = "route"
 password = "secret"
+
+[cluster.tls]
+cert = "route.pem"
+key = "route.key"
+ca = "ca.pem"
+crl = ["r1.crl"]
+verify = true
+insecure = false
+timeout_ms = 1500
 "#;
     const HUML: &str = r#"%HUML v0.2.0
 host: "127.0.0.1"
 port: 4333
 monitor_addr: "127.0.0.1:8222"
 security_config: "security.toml"
+tls_crl::
+  - "a.crl"
+  - "b.crl"
+tls_handshake_first: true
 ping_max: 3
 max_pending_bytes: 33554432
 shutdown_grace_ms: 2500
@@ -497,6 +775,15 @@ cluster::
     - "10.0.0.3:6222"
   user: "route"
   password: "secret"
+  tls::
+    cert: "route.pem"
+    key: "route.key"
+    ca: "ca.pem"
+    crl::
+      - "r1.crl"
+    verify: true
+    insecure: false
+    timeout_ms: 1500
 "#;
 
     #[test]
@@ -505,6 +792,11 @@ cluster::
         assert_eq!(json.port, 4333);
         assert_eq!(json.resources.max_connections, 1000);
         assert_eq!(json.cluster.as_ref().unwrap().routes.len(), 2);
+        assert_eq!(
+            json.tls_crl,
+            vec![PathBuf::from("a.crl"), PathBuf::from("b.crl")]
+        );
+        assert!(json.tls_handshake_first);
         // Unset keys keep their defaults in every format.
         assert_eq!(json.ping_interval_ms, Config::default().ping_interval_ms);
         assert_eq!(
@@ -512,6 +804,14 @@ cluster::
             Some(json.clone())
         );
         assert_eq!(Format::Huml.parse::<Config>(HUML.as_bytes()), Some(json));
+
+        // Single-string CRL path also works in every format.
+        let single_json: Config = Format::Json.parse(br#"{"tls_crl":"one.crl"}"#).unwrap();
+        let single_toml: Config = Format::Toml.parse(b"tls_crl = \"one.crl\"\n").unwrap();
+        let single_huml: Config = Format::Huml.parse(b"tls_crl: \"one.crl\"\n").unwrap();
+        assert_eq!(single_json.tls_crl, vec![PathBuf::from("one.crl")]);
+        assert_eq!(single_toml, single_json);
+        assert_eq!(single_huml, single_json);
     }
 
     #[test]

@@ -12,6 +12,7 @@ use crate::handler::NatsServerHandler;
 use crate::heartbeat::Heartbeat;
 use crate::outbound::{self, CloseReason, Sender};
 use crate::protocol::{self, ConnectOptions, ServerInfo};
+use crate::transport::RouteTls;
 use ahash::{AHashMap, AHashSet};
 use bytes::{Bytes, BytesMut};
 use sha2::{Digest, Sha256};
@@ -20,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
@@ -132,7 +134,10 @@ pub struct Cluster {
     pub server_id: String,
     route_url: String,
     client_url: Option<String>,
-    info: Bytes,
+    base_info: ServerInfo,
+    info: RwLock<Bytes>,
+    tls: RwLock<Option<RouteTls>>,
+    revoke: tokio::sync::watch::Sender<u64>,
     auth: Option<([u8; 32], [u8; 32])>,
     routes: Mutex<AHashMap<String, RouteEntry>>,
     dialing: Mutex<AHashSet<String>>,
@@ -157,11 +162,18 @@ fn digest(s: &str) -> [u8; 32] {
 fn normalize(url: &str) -> Option<String> {
     route_host_port(url).map(|(host, port)| format!("{host}:{port}"))
 }
+fn route_info_wire(base: &ServerInfo, tls: Option<&RouteTls>) -> ServerResult<Bytes> {
+    let mut info = base.clone();
+    info.tls_required = tls.map(|_| true);
+    info.tls_verify = tls.map(|t| t.verify);
+    Ok(Bytes::from(info.to_wire_string()?))
+}
 
 impl Cluster {
     pub fn new(
         config: ClusterConfig,
         server_info: &ServerInfo,
+        route_tls: Option<RouteTls>,
         resources: Arc<crate::resources::Resources>,
     ) -> ServerResult<Arc<Self>> {
         let route_url = format!("nats-route://{}/", config.advertised_route());
@@ -180,22 +192,27 @@ impl Cluster {
             (Some(user), Some(password)) => Some((digest(user), digest(password))),
             _ => None,
         };
-        let mut info = server_info.clone();
-        info.host = config.host.clone();
-        info.port = config.port;
-        info.cluster = Some(config.name.clone());
-        info.ip = Some(route_url.clone());
+        let mut base_info = server_info.clone();
+        base_info.host = config.host.clone();
+        base_info.port = config.port;
+        base_info.cluster = Some(config.name.clone());
+        base_info.ip = Some(route_url.clone());
         // In a route INFO, nats-server carries its client URLs in connect_urls.
-        info.connect_urls = client_url.clone().map(|url| vec![url]);
-        info.auth_required = Some(auth.is_some());
-        info.tls_required = None;
-        info.tls_verify = None;
-        info.dialer_tiebreak = Some(true);
+        base_info.connect_urls = client_url.clone().map(|url| vec![url]);
+        base_info.auth_required = Some(auth.is_some());
+        base_info.tls_required = None;
+        base_info.tls_verify = None;
+        base_info.dialer_tiebreak = Some(true);
+        let wire_info = route_info_wire(&base_info, route_tls.as_ref())?;
         let (membership, _) =
             tokio::sync::watch::channel(Arc::new(client_url.iter().cloned().collect::<Vec<_>>()));
+        let (revoke, _) = tokio::sync::watch::channel(0u64);
         Ok(Arc::new(Self {
             server_id: server_info.server_id.clone(),
-            info: Bytes::from(info.to_wire_string()?),
+            base_info,
+            info: RwLock::new(wire_info),
+            tls: RwLock::new(route_tls),
+            revoke,
             route_url,
             client_url,
             auth,
@@ -206,6 +223,34 @@ impl Cluster {
             resources,
             membership,
         }))
+    }
+
+    pub fn reload_tls(&self, next: Option<RouteTls>) -> ServerResult<()> {
+        let wire_info = route_info_wire(&self.base_info, next.as_ref())?;
+        let revoke = {
+            let mut current = self.tls.write().unwrap();
+            let changed = RouteTls::policy_changed(current.as_ref(), next.as_ref());
+            *current = next;
+            changed
+        };
+        *self.info.write().unwrap() = wire_info;
+        if revoke {
+            self.revoke
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+        Ok(())
+    }
+
+    fn tls(&self) -> Option<RouteTls> {
+        self.tls.read().unwrap().clone()
+    }
+
+    fn info(&self) -> Bytes {
+        self.info.read().unwrap().clone()
+    }
+
+    fn subscribe_revoke(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.revoke.subscribe()
     }
 
     /// Send a control frame to every established route.
@@ -347,11 +392,11 @@ impl Cluster {
 
     /// nats-server treats a route CONNECT carrying `lang` as a misdirected
     /// client and requires the cluster name; `name` is the server ID.
-    fn connect_frame(&self) -> Bytes {
+    fn connect_frame(&self, encrypted: bool) -> Bytes {
         let mut options = serde_json::json!({
             "verbose": false,
             "pedantic": false,
-            "tls_required": false,
+            "tls_required": encrypted,
             "echo": true,
             "headers": true,
             "name": self.server_id,
@@ -515,8 +560,77 @@ async fn run_route<H: NatsServerHandler + Clone>(
     if stream.set_nodelay(true).is_err() {
         return Outcome::Failed;
     }
+    let mut revoke = cluster.subscribe_revoke();
+    revoke.borrow_and_update();
+    let tls = cluster.tls();
+    if let Some(tls) = tls {
+        // nats-server routes always run the TLS handshake immediately on connect,
+        // before exchanging INFO or CONNECT.
+        let handshake = async {
+            if let Some(url) = &solicited {
+                let (host, _) = route_host_port(url)
+                    .ok_or_else(|| ServerError::InvalidProtocol("Invalid route address".into()))?;
+                let server_name =
+                    tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_owned())
+                        .map_err(|_| ServerError::InvalidProtocol("Invalid route host".into()))?;
+                let stream = tls.connector.connect(server_name, stream).await?;
+                Ok::<_, ServerError>(tokio_rustls::TlsStream::Client(stream))
+            } else {
+                let stream = tls.acceptor.accept(stream).await?;
+                Ok::<_, ServerError>(tokio_rustls::TlsStream::Server(stream))
+            }
+        };
+        let tls_stream = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Outcome::Shutdown,
+            _ = revoke.changed() => return Outcome::Failed,
+            result = tokio::time::timeout(tls.timeout, handshake) => match result {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => {
+                    warn!(solicited = solicited.is_some(), error=%e, "Route TLS handshake failed");
+                    cluster.resources.metrics.tls_errors.fetch_add(1, Ordering::Relaxed);
+                    return Outcome::Failed;
+                }
+                Err(_) => {
+                    warn!(solicited = solicited.is_some(), "Route TLS handshake timed out");
+                    cluster.resources.metrics.tls_errors.fetch_add(1, Ordering::Relaxed);
+                    return Outcome::Failed;
+                }
+            }
+        };
+        let (read_half, write_half) = tokio::io::split(tls_stream);
+        run_route_io(
+            cluster, accounts, read_half, write_half, solicited, settings, true, shutdown, revoke,
+        )
+        .await
+    } else {
+        // Plaintext routes keep unboxed owned TCP halves for zero-overhead IO.
+        let (read_half, write_half) = stream.into_split();
+        run_route_io(
+            cluster, accounts, read_half, write_half, solicited, settings, false, shutdown, revoke,
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_route_io<H, R, W>(
+    cluster: Arc<Cluster>,
+    accounts: Arc<Accounts<H>>,
+    read_half: R,
+    write_half: W,
+    solicited: Option<String>,
+    settings: RouteSettings,
+    encrypted: bool,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut revoke: tokio::sync::watch::Receiver<u64>,
+) -> Outcome
+where
+    H: NatsServerHandler + Clone,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let connection = cluster.next_connection.fetch_add(1, Ordering::Relaxed);
-    let (read_half, write_half) = stream.into_split();
     let (sender, mut receiver) = outbound::instrumented_channel(
         u64::MAX - connection,
         settings.limits,
@@ -539,6 +653,7 @@ async fn run_route<H: NatsServerHandler + Clone>(
         sender: sender.clone(),
         solicited,
         settings,
+        encrypted,
         connection,
         reader: read_half,
         buffer: BytesMut::with_capacity(64 * 1024),
@@ -555,6 +670,7 @@ async fn run_route<H: NatsServerHandler + Clone>(
     let result = tokio::select! {
         biased;
         _ = shutdown.changed() => { interrupted = true; Ok(()) }
+        _ = revoke.changed() => Err(ServerError::ClientDisconnected),
         result = session.process() => result,
         _ = &mut writer_task => Err(ServerError::ClientDisconnected),
         _ = sender.closed() => Err(ServerError::ClientDisconnected),
@@ -601,14 +717,15 @@ async fn run_route<H: NatsServerHandler + Clone>(
     outcome
 }
 
-struct Session<'a, H: NatsServerHandler + Clone> {
+struct Session<'a, H: NatsServerHandler + Clone, R: AsyncRead + Unpin> {
     cluster: Arc<Cluster>,
     accounts: Arc<Accounts<H>>,
     sender: Sender,
     solicited: Option<String>,
     settings: RouteSettings,
+    encrypted: bool,
     connection: u64,
-    reader: tokio::net::tcp::OwnedReadHalf,
+    reader: R,
     buffer: BytesMut,
     /// Connection-local handler clones per account, for batching state.
     publishers: AHashMap<String, H>,
@@ -625,7 +742,7 @@ struct Session<'a, H: NatsServerHandler + Clone> {
     route_id: u64,
 }
 
-impl<H: NatsServerHandler + Clone> Session<'_, H> {
+impl<H: NatsServerHandler + Clone, R: AsyncRead + Unpin> Session<'_, H, R> {
     fn flush(&self) {
         for handler in self.publishers.values() {
             handler.flush();
@@ -669,9 +786,9 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
 
     async fn process(&mut self) -> ServerResult<()> {
         if self.solicited.is_some() {
-            self.send(self.cluster.connect_frame())?;
+            self.send(self.cluster.connect_frame(self.encrypted))?;
         }
-        self.send(self.cluster.info.clone())?;
+        self.send(self.cluster.info())?;
         let mut processed = 0;
         loop {
             // As on client connections: hand held deliveries over and yield
@@ -770,6 +887,9 @@ impl<H: NatsServerHandler + Clone> Session<'_, H> {
                 }
             } else if command.eq_ignore_ascii_case(b"CONNECT") {
                 let options = protocol::parse_connect_args(args)?;
+                if options.tls_required && !self.encrypted {
+                    return Err(ServerError::InvalidProtocol("TLS Required".into()));
+                }
                 if !self.cluster.authenticate(&options) {
                     return Err(ServerError::InvalidProtocol(
                         "Authorization Violation".into(),

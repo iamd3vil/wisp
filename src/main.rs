@@ -68,6 +68,7 @@ async fn main() -> ServerResult<()> {
         Some(config) => Some(cluster::Cluster::new(
             config.clone(),
             &server_info,
+            runtime.route_tls.clone(),
             resources.clone(),
         )?),
         None => None,
