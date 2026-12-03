@@ -1,5 +1,5 @@
 use crate::cluster::Cluster;
-use crate::command::{Origin, Publication, ServerCommand};
+use crate::command::{Publication, ServerCommand};
 use crate::dispatch_cache::DispatchCache;
 use crate::error::{ServerError, ServerResult};
 use crate::outbound::Sender;
@@ -365,9 +365,10 @@ impl RoutingTable {
             self.leaves
                 .values()
                 .map(|peer| {
-                    let w = self.interest.get(&key).map_or(0, |e| {
-                        Self::leaf_weight_for(e, peer, subject, queue)
-                    });
+                    let w = self
+                        .interest
+                        .get(&key)
+                        .map_or(0, |e| Self::leaf_weight_for(e, peer, subject, queue));
                     (peer.leaf_id, w)
                 })
                 .collect()
@@ -1400,11 +1401,7 @@ impl NatsServerHandler for ClientHandler {
                         0
                     }
                 };
-                let leaf_total: usize = queue
-                    .leaves
-                    .iter()
-                    .map(|&(l, i)| leaf_weight(l, i))
-                    .sum();
+                let leaf_total: usize = queue.leaves.iter().map(|&(l, i)| leaf_weight(l, i)).sum();
                 if leaf_total > 0 {
                     let mut remaining = queue.next.fetch_add(1, Ordering::Relaxed) % leaf_total;
                     let chosen = queue.leaves.iter().find(|&&(l, i)| {
@@ -1679,6 +1676,7 @@ impl NatsServerHandler for ClientHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::Origin;
 
     async fn publish(h: &ClientHandler, subject: &str, sender: &Sender) {
         h.handle_pub(99, subject, None, Bytes::from_static(b"x").into(), sender)
@@ -1700,7 +1698,10 @@ mod tests {
                         let end = rest.windows(2).position(|w| w == b"\r\n").unwrap();
                         let line = std::str::from_utf8(&rest[..end]).unwrap();
                         let parts: Vec<&str> = line.split(' ').collect();
-                        assert!(matches!(parts[0], "MSG" | "HMSG" | "RMSG" | "LMSG"), "{line}");
+                        assert!(
+                            matches!(parts[0], "MSG" | "HMSG" | "RMSG" | "LMSG"),
+                            "{line}"
+                        );
                         if parts[0] == "LMSG" {
                             headers.push(Bytes::from(format!("LMSG {} ", parts[1])));
                         } else {
@@ -2357,12 +2358,24 @@ mod tests {
         let _ = drain_controls(&mut leaf_rx);
         h.leaf_subscribe(10, "remote.only", None, 1, &leaf).unwrap();
 
-        h.handle_pub(99, "remote.only", None, Bytes::from_static(b"a").into(), &pub_tx)
-            .await
-            .unwrap();
-        h.handle_pub(99, "remote.only", None, Bytes::from_static(b"b").into(), &pub_tx)
-            .await
-            .unwrap();
+        h.handle_pub(
+            99,
+            "remote.only",
+            None,
+            Bytes::from_static(b"a").into(),
+            &pub_tx,
+        )
+        .await
+        .unwrap();
+        h.handle_pub(
+            99,
+            "remote.only",
+            None,
+            Bytes::from_static(b"b").into(),
+            &pub_tx,
+        )
+        .await
+        .unwrap();
         assert!(drain(&mut leaf_rx).is_empty()); // Batched until flush.
         h.flush();
         match leaf_rx.try_recv() {
@@ -2380,7 +2393,9 @@ mod tests {
             h.resources.pending.clone(),
             h.resources.metrics.clone(),
         );
-        h.handle_sub(1, "local.only", None, "1", &sub).await.unwrap();
+        h.handle_sub(1, "local.only", None, "1", &sub)
+            .await
+            .unwrap();
         for _ in 0..4 {
             sub.try_send(ServerCommand::Send(Bytes::from_static(b"x")))
                 .unwrap();

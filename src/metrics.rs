@@ -26,6 +26,8 @@ pub struct Metrics {
     pub reload_failure: AtomicU64,
     pub routes: AtomicUsize,
     pub routed_messages: AtomicU64,
+    pub leafnodes: AtomicUsize,
+    pub leafnode_messages: AtomicU64,
     started: Instant,
     epoch: u64,
 }
@@ -53,6 +55,8 @@ impl Default for Metrics {
             reload_failure: AtomicU64::new(0),
             routes: AtomicUsize::new(0),
             routed_messages: AtomicU64::new(0),
+            leafnodes: AtomicUsize::new(0),
+            leafnode_messages: AtomicU64::new(0),
             started: Instant::now(),
             epoch: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -243,6 +247,17 @@ impl Metrics {
             "routed_messages_received_total",
             "Messages received from cluster routes.",
             routed_messages
+        );
+        metric!(
+            "leafnodes",
+            "gauge",
+            "Established leafnode connections.",
+            self.leafnodes.load(Ordering::Relaxed)
+        );
+        counter!(
+            "leafnode_messages_received_total",
+            "Messages received from leafnode connections.",
+            leafnode_messages
         );
         counter!(
             "reload_failure_total",

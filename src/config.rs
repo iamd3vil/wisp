@@ -208,10 +208,6 @@ impl LeafRemoteConfig {
 }
 
 impl LeafAuthorizationConfig {
-    pub fn has_credentials(&self) -> bool {
-        self.user.is_some() || self.token.is_some() || !self.users.is_empty()
-    }
-
     fn validate(&self) -> ServerResult<()> {
         if self.user.is_some() != self.password.is_some()
             || self.user.as_ref().is_some_and(|u| u.is_empty())
@@ -228,7 +224,9 @@ impl LeafAuthorizationConfig {
             return Err(invalid("leafnodes.authorization.account must be non-empty"));
         }
         if self.timeout_ms == Some(0) {
-            return Err(invalid("leafnodes.authorization.timeout_ms must be positive"));
+            return Err(invalid(
+                "leafnodes.authorization.timeout_ms must be positive",
+            ));
         }
         let methods = usize::from(self.user.is_some())
             + usize::from(self.token.is_some())
@@ -719,6 +717,16 @@ impl Config {
             write_batch_bytes: self.write_batch_bytes,
             max_control_line: self.resources.max_control_line,
             max_payload: self.resources.max_payload,
+        }
+    }
+    pub fn leafnodes(&self) -> crate::leafnode::LeafSettings {
+        crate::leafnode::LeafSettings {
+            limits: self.outbound(),
+            heartbeat: self.heartbeat(),
+            write_batch_bytes: self.write_batch_bytes,
+            max_control_line: self.resources.max_control_line,
+            max_payload: self.resources.max_payload,
+            auth_timeout: Duration::from_millis(self.auth_timeout_ms),
         }
     }
     pub fn heartbeat(&self) -> heartbeat::Settings {

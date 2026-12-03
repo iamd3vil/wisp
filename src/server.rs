@@ -4,6 +4,7 @@ use crate::command::{Publication, ServerCommand}; // Import ServerCommand
 use crate::error::{ServerError, ServerResult};
 use crate::handler::NatsServerHandler;
 use crate::heartbeat::Heartbeat;
+use crate::leafnode::LeafNodes;
 use crate::outbound::{self, CloseReason, Receiver, Sender};
 use crate::protocol::{self, ConnectOptions, ServerInfo}; // Add ServerCommand
 use crate::resources::{Lease, Resources};
@@ -83,6 +84,8 @@ pub struct NatsServer<H: NatsServerHandler> {
     accounts: Arc<HashMap<String, Arc<H>>>,
     directory: Arc<Accounts<H>>,
     cluster: Option<(Arc<Cluster>, TcpListener)>,
+    leafnodes: Option<(Arc<LeafNodes>, Option<TcpListener>)>,
+    leafnodes_handle: Option<Arc<LeafNodes>>,
     runtime: Arc<crate::config::Runtime>,
     resources: Arc<Resources>,
 }
@@ -94,6 +97,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         runtime: Arc<crate::config::Runtime>,
         resources: Arc<Resources>,
         cluster: Option<Arc<Cluster>>,
+        leafnodes: Option<Arc<LeafNodes>>,
     ) -> ServerResult<Self> {
         let listener = TcpListener::bind(runtime.config.listen_addr()).await?;
         server_info.port = listener.local_addr()?.port();
@@ -106,14 +110,38 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             }
             None => None,
         };
+        let leafnodes_handle = leafnodes.clone();
+        let leafnodes = match leafnodes {
+            Some(leafnodes) => {
+                let leaf_listener = if let Some(addr) = leafnodes.config.listen_addr() {
+                    let l = TcpListener::bind(addr).await?;
+                    info!(address=%l.local_addr()?, "Leafnode listener");
+                    Some(l)
+                } else {
+                    None
+                };
+                Some((leafnodes, leaf_listener))
+            }
+            None => None,
+        };
         let security = runtime.security.clone();
-        let accounts: Arc<HashMap<String, Arc<H>>> = Arc::new(
-            security
-                .accounts()
-                .map(|name| (name.to_owned(), Arc::new(handler.isolated(name))))
-                .collect(),
-        );
         let handler = Arc::new(handler);
+        let mut account_map: HashMap<String, Arc<H>> = HashMap::new();
+        for name in security.accounts().chain(
+            leafnodes_handle
+                .as_ref()
+                .into_iter()
+                .flat_map(|l| l.config.referenced_accounts()),
+        ) {
+            account_map.entry(name.to_owned()).or_insert_with(|| {
+                if name == "$G" {
+                    handler.clone()
+                } else {
+                    Arc::new(handler.isolated(name))
+                }
+            });
+        }
+        let accounts = Arc::new(account_map);
         Ok(NatsServer {
             resources,
             runtime,
@@ -121,6 +149,8 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             directory: Arc::new(Accounts::new(handler.clone(), accounts.clone())),
             accounts,
             cluster,
+            leafnodes,
+            leafnodes_handle,
             listener,
             handler,
             server_info: Arc::new(server_info),
@@ -138,25 +168,33 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             || replacement.tls.is_some() != self.runtime.tls.is_some()
             || replacement.tls.as_ref().and_then(|t| t.client_ca_hash)
                 != self.runtime.tls.as_ref().and_then(|t| t.client_ca_hash);
-        let accounts = replacement
-            .security
-            .accounts()
-            .map(|name| {
-                (
-                    name.to_owned(),
+        let mut accounts: HashMap<String, Arc<H>> = HashMap::new();
+        for name in replacement.security.accounts().chain(
+            self.leafnodes_handle
+                .as_ref()
+                .into_iter()
+                .flat_map(|l| l.config.referenced_accounts()),
+        ) {
+            accounts.entry(name.to_owned()).or_insert_with(|| {
+                if name == "$G" {
+                    self.handler.clone()
+                } else {
                     self.accounts
                         .get(name)
                         .cloned()
-                        .unwrap_or_else(|| Arc::new(self.handler.isolated(name))),
-                )
-            })
-            .collect();
+                        .unwrap_or_else(|| Arc::new(self.handler.isolated(name)))
+                }
+            });
+        }
         let mut info = (*self.server_info).clone();
         info.auth_required = Some(replacement.security.enabled());
         info.tls_required = replacement.tls.as_ref().map(|_| true);
         info.tls_verify = replacement.tls.as_ref().map(|t| t.verify);
         self.server_info = Arc::new(info);
         self.security = replacement.security.clone();
+        if let Some(leafnodes) = &self.leafnodes_handle {
+            leafnodes.update_security(self.security.clone());
+        }
         self.accounts = Arc::new(accounts);
         self.directory.replace(self.accounts.clone());
         self.runtime = Arc::new(replacement);
@@ -181,6 +219,16 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                 shutdown_rx.clone(),
             ));
             (cluster, task)
+        });
+        let leafnodes_task = self.leafnodes.take().map(|(leafnodes, listener)| {
+            let settings = self.runtime.config.leafnodes();
+            tokio::spawn(crate::leafnode::run(
+                leafnodes,
+                self.directory.clone(),
+                listener,
+                settings,
+                shutdown_rx.clone(),
+            ))
         });
         self.resources.metrics.ready.store(true, Ordering::Release);
 
@@ -468,6 +516,9 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         drop(self.listener);
         shutdown.send_replace(true);
         if let Some((_, task)) = &cluster {
+            task.abort();
+        }
+        if let Some(task) = &leafnodes_task {
             task.abort();
         }
         info!(

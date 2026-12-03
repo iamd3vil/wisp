@@ -9,6 +9,7 @@ mod dispatch_cache;
 mod error;
 mod handler;
 mod heartbeat;
+mod leafnode;
 mod metrics;
 mod monitoring;
 mod outbound;
@@ -77,6 +78,14 @@ async fn main() -> ServerResult<()> {
         )?),
         None => None,
     };
+    let leafnodes = runtime.config.leafnodes.as_ref().map(|config| {
+        leafnode::LeafNodes::new(
+            config.clone(),
+            &server_info,
+            runtime.security.clone(),
+            resources.clone(),
+        )
+    });
     let handler = ClientHandler::for_account(
         resources.clone(),
         runtime.config.dispatch_cache_capacity,
@@ -91,6 +100,7 @@ async fn main() -> ServerResult<()> {
         runtime.clone(),
         resources.clone(),
         cluster,
+        leafnodes,
     )
     .await?;
     let monitor = if let Some(addr) = &runtime.config.monitor_addr {
