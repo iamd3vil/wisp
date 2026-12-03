@@ -4,14 +4,53 @@ import contextlib
 import json
 import os
 import pathlib
+import shutil
 import socket
 import ssl
 import subprocess
 import tempfile
 import unittest
 from compatibility_integration import Peer
+from protocol_integration import ROOT
 from security_integration import secured
 from slow_consumer_integration import server
+
+
+def init_ca(root):
+    """Create a temporary OpenSSL CA database capable of issuing certs and CRLs."""
+    def run(*args):
+        subprocess.run(['openssl', *args], cwd=root, check=True, capture_output=True)
+    (root / 'ca-ext.cnf').write_text(
+        '[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n'
+        '[dn]\nCN=Wisp Test CA\n'
+        '[v3_ca]\nbasicConstraints=critical,CA:TRUE\n'
+        'keyUsage=critical,keyCertSign,cRLSign\n'
+        'subjectKeyIdentifier=hash\n'
+    )
+    run('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
+        '-keyout', 'ca.key', '-out', 'ca.pem', '-config', 'ca-ext.cnf', '-days', '2')
+    (root / 'index.txt').write_text('')
+    (root / 'serial').write_text('1000\n')
+    (root / 'crlnumber').write_text('1000\n')
+    (root / 'ca.cnf').write_text(
+        '[ca]\ndefault_ca = test_ca\n[test_ca]\ndir = .\ndatabase = $dir/index.txt\n'
+        'new_certs_dir = $dir\ncertificate = $dir/ca.pem\nprivate_key = $dir/ca.key\n'
+        'serial = $dir/serial\ncrlnumber = $dir/crlnumber\ndefault_days = 2\n'
+        'default_crl_days = 2\ndefault_md = sha256\npolicy = policy_anything\n'
+        'unique_subject = no\ncopy_extensions = copy\n[policy_anything]\ncommonName = supplied\n'
+    )
+    return run
+
+
+def issue_cert(root, run, name, usage, cn='localhost', san='DNS:localhost,IP:127.0.0.1'):
+    run('req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
+        '-keyout', f'{name}.key', '-out', f'{name}.csr', '-subj', f'/CN={cn}')
+    ext = f'basicConstraints=CA:FALSE\nextendedKeyUsage={usage}\n'
+    if san:
+        ext += f'subjectAltName={san}\n'
+    (root / f'{name}.ext').write_text(ext)
+    run('ca', '-batch', '-config', 'ca.cnf', '-in', f'{name}.csr',
+        '-out', f'{name}.pem', '-extfile', f'{name}.ext')
 
 
 class TlsTests(unittest.TestCase):
@@ -20,16 +59,13 @@ class TlsTests(unittest.TestCase):
         cls.folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.folder.cleanup)
         cls.root = pathlib.Path(cls.folder.name)
-        def run(*args):
-            subprocess.run(['openssl', *args], cwd=cls.root, check=True, capture_output=True)
-        run('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
-            '-keyout', 'ca.key', '-out', 'ca.pem', '-subj', '/CN=Wisp Test CA', '-days', '1')
-        for name, usage in [('server','serverAuth'), ('client','clientAuth')]:
-            run('req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
-                '-keyout', name+'.key', '-out', name+'.csr', '-subj', '/CN=localhost')
-            (cls.root/(name+'.ext')).write_text(f'basicConstraints=CA:FALSE\nextendedKeyUsage={usage}\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n')
-            run('x509', '-req', '-in', name+'.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial',
-                '-out', name+'.pem', '-days', '1', '-extfile', name+'.ext')
+        run = init_ca(cls.root)
+        issue_cert(cls.root, run, 'server', 'serverAuth')
+        issue_cert(cls.root, run, 'client', 'clientAuth', cn='client-good')
+        issue_cert(cls.root, run, 'revoked', 'clientAuth', cn='client-revoked')
+        run('ca', '-batch', '-config', 'ca.cnf', '-gencrl', '-out', 'empty.crl')
+        run('ca', '-batch', '-config', 'ca.cnf', '-revoke', 'revoked.pem')
+        run('ca', '-batch', '-config', 'ca.cnf', '-gencrl', '-out', 'revoked.crl')
         run('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
             '-keyout', 'rogue.key', '-out', 'rogue.pem', '-subj', '/CN=rogue', '-days', '1')
 
@@ -98,10 +134,88 @@ class TlsTests(unittest.TestCase):
     def test_incomplete_tls_configuration_fails_startup(self):
         for env in [dict(WISP_TLS_CERT=self.root/'server.pem'),
                     dict(WISP_TLS_CLIENT_CA=self.root/'ca.pem'),
+                    dict(WISP_TLS_HANDSHAKE_FIRST='true'),
+                    {**self.env, 'WISP_TLS_CRL': self.root/'empty.crl'},
                     {**self.env, 'WISP_TLS_KEY': self.root/'client.key'}]:
             with self.assertRaises(RuntimeError):
                 with server(**env):
                     self.fail('invalid TLS configuration started')
+
+    def test_tls_handshake_first_and_mtls(self):
+        port, _ = self.stack.enter_context(server(**self.env, WISP_TLS_HANDSHAKE_FIRST='true'))
+        for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+            ctx = self.context(); ctx.minimum_version = ctx.maximum_version = version
+            p = self.peer(port, tls_context=ctx, tls_first=True, headers=True, tls_required=True)
+            self.assertTrue(p.info['tls_required']); self.assertFalse(p.info['tls_verify'])
+            p.send(b'SUB a 1\r\n'); p.flush()
+            p.send(b'HPUB a 12 13\r\nNATS/1.0\r\n\r\nx\r\n')
+            self.assertEqual(p.flush()[0][1], b'NATS/1.0\r\n\r\nx')
+        # Standard NATS clients waiting for plaintext INFO or sending plaintext fail.
+        for payload in (None, b'CONNECT {}\r\nPING\r\n'):
+            s = socket.create_connection(('127.0.0.1', port), timeout=3); self.stack.callback(s.close)
+            s.settimeout(2)
+            if payload:
+                s.sendall(payload)
+            try:
+                data = s.recv(4096)
+                self.assertFalse(data.startswith(b'INFO '))
+                self.assertNotIn(b'PONG', data)
+            except (ConnectionResetError, TimeoutError):
+                pass
+        # mTLS also works in handshake-first mode.
+        mport, _ = self.stack.enter_context(server(
+            **self.env, WISP_TLS_CLIENT_CA=self.root/'ca.pem', WISP_TLS_HANDSHAKE_FIRST='true'))
+        good = self.peer(mport, tls_context=self.context('client'), tls_first=True)
+        self.assertTrue(good.info['tls_verify']); self.assertEqual(good.flush(), [])
+        with self.assertRaises((ssl.SSLError, OSError, AssertionError)):
+            bad = self.peer(mport, tls_context=self.context(None), tls_first=True); bad.flush()
+
+    @unittest.skipUnless(shutil.which('go'), 'requires Go')
+    def test_nats_go_client_tls_handshake_first(self):
+        port, _ = self.stack.enter_context(server(**self.env, WISP_TLS_HANDSHAKE_FIRST='true'))
+        result = subprocess.run(
+            ['go', 'test', '-run', 'TestWispClientTLSHandshakeFirst', '-count=1', '-v'],
+            cwd=ROOT / 'profiling/bench', capture_output=True, text=True, timeout=120,
+            env={**os.environ, 'WISP_TEST_TLS_URL': f'tls://localhost:{port}',
+                 'WISP_TEST_CA': str(self.root/'ca.pem')})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_client_crl_enforcement_and_sighup_reload(self):
+        from operations_integration import configured, reload
+        from monitoring_integration import wait_sample
+        process, path, config, port, http = self.stack.enter_context(configured({
+            'tls_cert': str(self.root/'server.pem'),
+            'tls_key': str(self.root/'server.key'),
+            'tls_client_ca': str(self.root/'ca.pem'),
+            'tls_crl': [str(self.root/'empty.crl')],
+            'tls_timeout_ms': 500,
+        }))
+        good = self.peer(port, tls_context=self.context('client'))
+        soon_revoked = self.peer(port, tls_context=self.context('revoked'))
+        self.assertEqual(good.flush(), [])
+        self.assertEqual(soon_revoked.flush(), [])
+        # Reloading a CRL that revokes `revoked.pem` disconnects existing sessions
+        # and rejects the revoked certificate on reconnect.
+        config['tls_crl'] = [str(self.root/'revoked.crl')]
+        reload(process, path, config)
+        wait_sample(http, 'wisp_reload_success_total', 1)
+        self.assertEqual(good.read(), b'')
+        self.assertEqual(soon_revoked.read(), b'')
+        reconnected = self.peer(port, tls_context=self.context('client'))
+        self.assertEqual(reconnected.flush(), [])
+        with self.assertRaises((ssl.SSLError, OSError, AssertionError)):
+            rejected = self.peer(port, tls_context=self.context('revoked'))
+            rejected.flush()
+        # A malformed or empty CRL fails reload atomically without affecting active policy.
+        bad_crl = path.parent / 'bad.crl'
+        bad_crl.write_text('not a crl\n')
+        config['tls_crl'] = [str(bad_crl)]
+        reload(process, path, config)
+        wait_sample(http, 'wisp_reload_failure_total', 1)
+        self.assertEqual(reconnected.flush(), [])
+        with self.assertRaises((ssl.SSLError, OSError, AssertionError)):
+            rejected = self.peer(port, tls_context=self.context('revoked'))
+            rejected.flush()
 
     def test_certificate_reload_is_atomic_and_preserves_established_sessions(self):
         from operations_integration import configured, reload
