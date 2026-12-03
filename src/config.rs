@@ -316,7 +316,7 @@ impl LeafRemoteConfig {
         }
         if self.credentials.is_some() {
             return Err(invalid(
-                "leafnodes.remotes.credentials (.creds files) require NKey/JWT auth, which is not yet supported; use user/password or token",
+                "leafnodes.remotes.credentials (.creds files) are not supported on leafnodes; use user/password or token",
             ));
         }
         if self.user.is_some() != self.password.is_some()

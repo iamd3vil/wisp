@@ -99,8 +99,12 @@ a secured proxy.
   and `subs=1|detail`.
 - `GET /accountz`: list of known accounts, or per-account connection and sublist
   details with `?acc=<account>`. Returns 400 if the account does not exist.
-- `GET /leafz` and `GET /gatewayz`: valid empty `nats-server` structures
-  (`leafnodes: 0`, `leafs: []`, and empty `outbound_gateways`/`inbound_gateways`).
+- `GET /leafz`: active leafnode connections with peer name, `is_spoke`, bound
+  account, `ip`, `port`, batched `in_msgs`/`out_msgs`/`in_bytes`/`out_bytes`,
+  subscription count, and optional `?subs=1` (`subscriptions_list`) and
+  `?acc=<account>` filtering.
+- `GET /gatewayz`: valid empty `nats-server` structure (empty
+  `outbound_gateways`/`inbound_gateways`).
 
 All JSON endpoints accept an optional `callback=<identifier>` query parameter for
 JSONP (`application/javascript`). Responses are computed on demand when scraped.
@@ -117,14 +121,16 @@ Top-level JSON keys on `/varz`, `/connz`, `/subsz`, `/routez`, `/accountz`,
 unimplemented features are omitted or zeroed:
 
 - `/varz` omits `gomaxprocs`, `config_digest`, `feature_flags`, `system_account`,
-  and `disk_io_wait_stats`, and leaves `gateway`, `leaf`, `mqtt`, `websocket`, and
-  `jetstream` as empty objects (`remotes: 0`, `leafnodes: 0`). `go` is `"rustc"`.
+  and `disk_io_wait_stats`, and leaves `gateway`, `mqtt`, `websocket`, and
+  `jetstream` as empty objects (`remotes: 0`). `leaf` is populated when
+  leafnodes are configured (with sanitized remote `host:port` URLs and no
+  credentials), and `leafnodes` reports active leaf connections. `go` is `"rustc"`.
 - `/connz` omits `rtt` and `name_tag`. When `auth=1` is passed, `account` is
   always included (for example `"$G"`), and `authorized_user` is included only for
   username/password logins.
 - `/subsz` reports `cache_hit_rate`, `max_fanout`, and `avg_fanout` from Wisp's
   dispatch cache rather than nats-server's sublist tree.
-- `/routez` omits `rtt` and always reports `compression: "off"`.
+- `/routez` and `/leafz` omit `rtt` and always report `compression: "off"`.
 - `/accountz` omits `system_account`, `imports`, `exports`, and `name_tag`.
 - `/healthz` keeps Wisp's plain-text `200 OK` (`ok\n`) liveness behaviour during
   shutdown draining instead of returning JSON `{"status":"ok"}` or 503.

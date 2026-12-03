@@ -87,8 +87,10 @@ Each entry in `leafnodes.remotes` accepts:
     (default `false`).
   - `timeout_ms`: TLS handshake timeout in milliseconds (defaults to
     `tls_timeout_ms`).
-- `credentials`: reserved for NKey/JWT `.creds` files; currently rejected at
-  startup because NKey/JWT authentication is not yet implemented.
+- `credentials`: reserved for JWT `.creds` files; currently rejected at startup
+  because JWT `.creds` files and NKey/JWT leafnode authentication are not
+  implemented (NKey user authentication is currently supported on client
+  connections only; use `user`/`password` or `token` for leafnode remotes).
 
 Structural leafnode settings (enabling or disabling `leafnodes`, `host`, `port`,
 `advertise`, `authorization`, or adding, removing, or modifying remote URLs,
@@ -228,7 +230,9 @@ Protocol details observed from `nats-server -DV` traces:
 
 Not covered yet:
 
-- NKey/JWT `.creds` files (`remotes[].credentials`).
+- JWT `.creds` files (`remotes[].credentials`) and NKey/JWT authentication on
+  leafnode connections (NKey user authentication is supported on client
+  connections only).
 - Leafnode stream compression (`s2_auto`).
 - Leafnode certificate-to-user mapping (`verify_and_map`).
 
@@ -254,11 +258,21 @@ or bind the listener to a private network with `leafnodes.authorization`.
 
 ## Monitoring
 
-- `wisp_leafnodes`: established leafnode connections.
-- `wisp_leafnode_messages_received_total`: messages received over leafnode
-  connections.
-- `wisp_tls_handshake_errors_total`: failed or timed-out TLS handshakes
-  (shared across client, route, and leafnode listeners/dialers).
+- Prometheus metrics:
+  - `wisp_leafnodes`: established leafnode connections.
+  - `wisp_leafnode_messages_received_total`: messages received over leafnode
+    connections.
+  - `wisp_tls_handshake_errors_total`: failed or timed-out TLS handshakes
+    (shared across client, route, and leafnode listeners/dialers).
+- NATS-compatible HTTP JSON endpoints:
+  - `GET /leafz` (and `/leafz?subs=1`, `/leafz?acc=<account>`): active leafnode
+    connections with peer name, `is_spoke`, bound account, `ip`, `port`,
+    batched `in_msgs`/`out_msgs`/`in_bytes`/`out_bytes`, subscription count,
+    and optional `subscriptions_list`.
+  - `GET /varz`: reports active `leafnodes` count and sanitized `leaf`
+    configuration (listener host/port/timeouts/TLS flags and remote
+    `local_account`/sanitized `host:port` URLs, never credentials).
+  - `GET /accountz?acc=<account>`: reports per-account `leafnode_connections`.
 
 Leafnode establishment, disconnection, loop detection, TLS handshake failures,
 and authentication errors are logged with the remote identifier and account name.
