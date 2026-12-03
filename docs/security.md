@@ -1,9 +1,11 @@
 # Security
 
-Set `WISP_SECURITY_CONFIG` to a JSON file to enable static authentication. Without
-it, authentication is disabled. A configured file must contain exactly one of a
+Set `WISP_SECURITY_CONFIG` to a JSON, TOML or HUML file to enable static
+authentication; the extension picks the format, as for the
+[main configuration](operations.md#configuration-and-reload-unix). Without it,
+authentication is disabled. A configured file must contain exactly one of a
 nonempty token or a nonempty users list. Invalid configuration fails startup.
-Unknown fields are rejected. This is Wisp's configuration format, not NATS's
+Unknown fields are rejected. This is Wisp's own format, not NATS's
 configuration-file syntax.
 
 ```json
@@ -18,6 +20,32 @@ configuration-file syntax.
     }
   ]
 }
+```
+
+The same users in `security.toml`:
+
+```toml
+[[users]]
+user = "publisher"
+password = "replace-this-example-password"
+account = "orders"
+publish = { allow = ["orders.>"], deny = ["orders.secret"] }
+subscribe = { allow = ["_INBOX.>"] }
+```
+
+And in `security.huml`:
+
+```
+users::
+  - ::
+    user: "publisher"
+    password: "replace-this-example-password"
+    account: "orders"
+    publish::
+      allow:: "orders.>"
+      deny:: "orders.secret"
+    subscribe::
+      allow:: "_INBOX.>"
 ```
 
 Alternatively, use `{"token":"replace-this-example-token"}` and connect with

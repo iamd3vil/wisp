@@ -1,4 +1,6 @@
-//! Configuration snapshots: defaults < JSON file < environment. No env mutation.
+//! Configuration snapshots: defaults < file (JSON, TOML or HUML) < environment.
+//! No env mutation.
+use crate::config_format::Format;
 use crate::error::{ServerError, ServerResult};
 use crate::{heartbeat, outbound, resources, security::Security, transport::TlsSettings};
 use serde::Deserialize;
@@ -149,8 +151,10 @@ impl Config {
     pub fn load() -> ServerResult<Self> {
         let path = std::env::var_os("WISP_CONFIG").map(PathBuf::from);
         let mut c = if let Some(path) = &path {
-            serde_json::from_slice::<Self>(&std::fs::read(path)?)
-                .map_err(|_| invalid("Invalid WISP_CONFIG JSON"))?
+            let format = Format::of(path);
+            format
+                .parse::<Self>(&std::fs::read(path)?)
+                .ok_or_else(|| invalid(format!("Invalid WISP_CONFIG {}", format.name())))?
         } else {
             Self::default()
         };
@@ -376,7 +380,7 @@ impl Runtime {
         let (security, security_hash) = if let Some(path) = &config.security_config {
             let bytes = std::fs::read(path)?;
             (
-                Security::from_json(&bytes)?,
+                Security::from_bytes(&bytes, Format::of(path))?,
                 Some(Sha256::digest(&bytes).into()),
             )
         } else {
@@ -435,5 +439,122 @@ mod tests {
         cluster.password = Some("secret".into());
         assert!(cluster.validate().is_ok());
         assert!(serde_json::from_str::<Config>(r#"{"cluster":{"name":"c","bogus":1}}"#).is_err());
+    }
+
+    const JSON: &str = r#"{
+        "host": "127.0.0.1",
+        "port": 4333,
+        "monitor_addr": "127.0.0.1:8222",
+        "security_config": "security.toml",
+        "ping_max": 3,
+        "max_pending_bytes": 33554432,
+        "shutdown_grace_ms": 2500,
+        "resources": {"max_connections": 1000, "max_payload": 65536},
+        "cluster": {
+            "name": "prod",
+            "port": 6333,
+            "routes": ["nats-route://10.0.0.2:6222", "10.0.0.3:6222"],
+            "user": "route",
+            "password": "secret"
+        }
+    }"#;
+    const TOML: &str = r#"
+host = "127.0.0.1"
+port = 4333
+monitor_addr = "127.0.0.1:8222"
+security_config = "security.toml"
+ping_max = 3
+max_pending_bytes = 33554432
+shutdown_grace_ms = 2500
+
+[resources]
+max_connections = 1000
+max_payload = 65536
+
+[cluster]
+name = "prod"
+port = 6333
+routes = ["nats-route://10.0.0.2:6222", "10.0.0.3:6222"]
+user = "route"
+password = "secret"
+"#;
+    const HUML: &str = r#"%HUML v0.2.0
+host: "127.0.0.1"
+port: 4333
+monitor_addr: "127.0.0.1:8222"
+security_config: "security.toml"
+ping_max: 3
+max_pending_bytes: 33554432
+shutdown_grace_ms: 2500
+resources::
+  max_connections: 1000
+  max_payload: 65536
+cluster::
+  name: "prod"
+  port: 6333
+  routes::
+    - "nats-route://10.0.0.2:6222"
+    - "10.0.0.3:6222"
+  user: "route"
+  password: "secret"
+"#;
+
+    #[test]
+    fn json_toml_and_huml_describe_the_same_configuration() {
+        let json: Config = Format::Json.parse(JSON.as_bytes()).unwrap();
+        assert_eq!(json.port, 4333);
+        assert_eq!(json.resources.max_connections, 1000);
+        assert_eq!(json.cluster.as_ref().unwrap().routes.len(), 2);
+        // Unset keys keep their defaults in every format.
+        assert_eq!(json.ping_interval_ms, Config::default().ping_interval_ms);
+        assert_eq!(
+            Format::Toml.parse::<Config>(TOML.as_bytes()),
+            Some(json.clone())
+        );
+        assert_eq!(Format::Huml.parse::<Config>(HUML.as_bytes()), Some(json));
+    }
+
+    #[test]
+    fn toml_and_huml_reject_unknown_keys_and_wrong_types() {
+        // Each invalid snippet is paired with a valid one that differs only in
+        // the fault, so a rejection cannot come from unrelated syntax.
+        for (valid, invalid) in [
+            ("resources = {}", "resouces = {}"),
+            ("[resources]\nmax_payload = 1", "[resources]\nunknown = 1"),
+            ("port = 4222", "port = \"4222\""),
+            ("port = 4222", "port = 70000"),
+            ("[cluster]\nname = \"c\"", "[cluster]\nbogus = 1"),
+        ] {
+            assert!(
+                Format::Toml.parse::<Config>(valid.as_bytes()).is_some(),
+                "{valid}"
+            );
+            assert!(
+                Format::Toml.parse::<Config>(invalid.as_bytes()).is_none(),
+                "{invalid}"
+            );
+        }
+        for (valid, invalid) in [
+            (
+                "resources::\n  max_payload: 1\n",
+                "resouces::\n  max_payload: 1\n",
+            ),
+            (
+                "resources::\n  max_payload: 1\n",
+                "resources::\n  unknown: 1\n",
+            ),
+            ("port: 4222\n", "port: \"4222\"\n"),
+            ("port: 4222\n", "port: 70000\n"),
+            ("cluster::\n  name: \"c\"\n", "cluster::\n  bogus: 1\n"),
+        ] {
+            assert!(
+                Format::Huml.parse::<Config>(valid.as_bytes()).is_some(),
+                "{valid}"
+            );
+            assert!(
+                Format::Huml.parse::<Config>(invalid.as_bytes()).is_none(),
+                "{invalid}"
+            );
+        }
     }
 }

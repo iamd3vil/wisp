@@ -4,6 +4,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 mod cluster;
 mod command;
 mod config;
+mod config_format;
 mod dispatch_cache;
 mod error;
 mod handler;

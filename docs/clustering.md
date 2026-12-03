@@ -9,7 +9,7 @@ the rest of the mesh.
 
 ## Configuration
 
-Clustering is enabled by a `cluster` block in the JSON configuration or by any
+Clustering is enabled by a `cluster` block in the configuration file or by any
 `WISP_CLUSTER_*` variable. Environment values override the file.
 
 ```json

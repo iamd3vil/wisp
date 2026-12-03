@@ -26,7 +26,7 @@ Then point any NATS client at `nats://127.0.0.1:4222`. The server binds
 - `verbose` and `pedantic` modes. Both default to on when CONNECT omits them,
   as in nats-server.
 - Token or user/password authentication, per-user subject permissions and
-  account isolation, set in a JSON file. NKey and JWT authentication are not
+  account isolation, set in a config file. NKey and JWT authentication are not
   supported. See [security](docs/security.md).
 - TLS 1.2 and 1.3 with optional client certificates, negotiated the way NATS
   clients expect.
@@ -34,9 +34,10 @@ Then point any NATS client at `nats://127.0.0.1:4222`. The server binds
   queue groups that span servers and `connect_urls` for client failover. Wisp
   joins `nats-server` 2.x clusters as an unpooled route, tested against v2.14.6.
   Routes are plaintext and uncompressed. See [clustering](docs/clustering.md).
-- Prometheus metrics and health probes, JSON configuration, reload on SIGHUP
-  (including certificate rotation) and a bounded drain on SIGTERM or SIGINT.
-  Signal handling is Unix-only. See [operations](docs/operations.md).
+- Prometheus metrics and health probes, config files in JSON, TOML or HUML,
+  reload on SIGHUP (including certificate rotation) and a bounded drain on
+  SIGTERM or SIGINT. Signal handling is Unix-only. See
+  [operations](docs/operations.md).
 
 Leaf nodes, gateways, WebSocket and MQTT are not implemented.
 
@@ -67,16 +68,28 @@ every case along with CPU and memory. The
 
 ## Configuration
 
-Environment variables override the JSON file named by `WISP_CONFIG`. The most
-common settings:
+Settings come from a file named by `WISP_CONFIG`, overridden by environment
+variables. The file can be JSON, TOML or HUML; Wisp picks the parser from the
+extension (`.toml`, `.huml`, anything else is JSON).
+
+```toml
+host = "127.0.0.1"
+port = 4222
+security_config = "security.toml"
+
+[resources]
+max_connections = 10000
+```
+
+The most common settings:
 
 | Variable | Default | Purpose |
 |---|---:|---|
 | `WISP_HOST` | `0.0.0.0` | Client listener IP |
 | `WISP_PORT` | `4222` | Client listener port |
-| `WISP_CONFIG` | unset | JSON configuration file |
+| `WISP_CONFIG` | unset | Configuration file (JSON, TOML or HUML) |
 | `WISP_MONITOR_ADDR` | unset | HTTP listener for `/metrics`, `/healthz` and `/readyz` |
-| `WISP_SECURITY_CONFIG` | unset | JSON file with users, permissions and accounts |
+| `WISP_SECURITY_CONFIG` | unset | File with users, permissions and accounts |
 | `WISP_TLS_CERT`, `WISP_TLS_KEY` | unset | PEM certificate chain and key; set both to enable TLS |
 | `WISP_TLS_CLIENT_CA` | unset | PEM CA bundle; requires client certificates |
 | `WISP_MAX_PAYLOAD` | `1048576` | Largest message, headers included (1 MiB) |
@@ -84,7 +97,7 @@ common settings:
 | `WISP_MAX_PENDING_MESSAGES` | `524288` | The same limit counted in messages |
 | `WISP_CLUSTER_ROUTES` | unset | Comma-separated route URLs; any `WISP_CLUSTER_*` variable enables clustering |
 
-The other limits, timeouts and the JSON key for each are in
+The other limits, timeouts and the file key for each are in
 [operations](docs/operations.md), [security](docs/security.md) and
 [clustering](docs/clustering.md).
 

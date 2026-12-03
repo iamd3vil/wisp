@@ -115,13 +115,17 @@ are not supported. Monitoring is separate from the client connection quota.
 
 ## Configuration and reload (Unix)
 
-Configuration precedence is defaults, then the JSON file selected by `WISP_CONFIG`,
-then environment overrides. Unknown JSON fields, invalid addresses, zero limits,
-and malformed security/TLS settings fail startup. `WISP_HOST` selects the client
+Configuration precedence is defaults, then the file selected by `WISP_CONFIG`,
+then environment overrides. The file can be JSON, TOML or HUML, chosen by its
+extension: `.toml` and `.huml` select those formats, and any other name is read as
+JSON. The security file follows the same rule. Unknown keys, values of the wrong
+type, invalid addresses, zero limits and malformed security/TLS settings fail
+startup. Parse errors name the file and format but not the cause, because these
+files can hold passwords and some parsers quote the offending line. `WISP_HOST` selects the client
 bind IP (default `0.0.0.0`); `WISP_PORT` selects its port (default `4222`). IPv6
 addresses are supported. Port zero requests an OS-assigned port, reported in INFO.
 
-Example `wisp.json`:
+The same configuration in each format. `wisp.json`:
 
 ```json
 {
@@ -140,10 +144,44 @@ Example `wisp.json`:
 }
 ```
 
-Start with `WISP_CONFIG=./wisp.json ./target/release/wisp`. Omit security and TLS
-fields if not used. File paths inside JSON resolve relative to the configuration
+`wisp.toml`:
+
+```toml
+host = "127.0.0.1"
+port = 4222
+monitor_addr = "127.0.0.1:8222"
+shutdown_grace_ms = 5000
+security_config = "security.toml"
+tls_cert = "certs/server.pem"
+tls_key = "certs/server.key"
+
+[resources]
+max_connections = 10000
+max_subscriptions = 1000
+max_total_pending_bytes = 536870912
+```
+
+`wisp.huml`:
+
+```
+%HUML v0.2.0
+host: "127.0.0.1"
+port: 4222
+monitor_addr: "127.0.0.1:8222"
+shutdown_grace_ms: 5000
+security_config: "security.huml"
+tls_cert: "certs/server.pem"
+tls_key: "certs/server.key"
+resources::
+  max_connections: 10000
+  max_subscriptions: 1000
+  max_total_pending_bytes: 536870912
+```
+
+Start with `WISP_CONFIG=./wisp.toml ./target/release/wisp`. Omit security and TLS
+keys if not used. Paths inside the file resolve relative to the configuration
 file; environment-provided paths resolve relative to the working directory.
-JSON keys otherwise match the environment variable suffix in lowercase, without
+Keys otherwise match the environment variable suffix in lowercase, without
 `WISP_`. Resource-limit keys live under `resources`; the writer batch setting is
 `write_batch_bytes` (environment: `WISP_WRITEV_FLUSH_THRESHOLD_BYTES`).
 
@@ -176,7 +214,7 @@ already queued output. Protocol-1 clients receive an INFO update with `ldm: true
 when output admission permits it. This is a shutdown notification, not NATS's
 staggered rolling-upgrade migration scheduler.
 
-`WISP_SHUTDOWN_GRACE_MS` (JSON `shutdown_grace_ms`, default 5000) bounds the entire
+`WISP_SHUTDOWN_GRACE_MS` (file key `shutdown_grace_ms`, default 5000) bounds the entire
 drain, including incomplete TLS handshakes and stalled writers. After that deadline,
 remaining tasks are cancelled and sockets closed. A second SIGTERM/SIGINT forces
 cancellation immediately. Normal signal shutdown exits successfully (status 0).

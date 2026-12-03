@@ -1,4 +1,5 @@
 //! Static authentication and immutable, account-local subject permissions.
+use crate::config_format::Format;
 use crate::error::{ServerError, ServerResult};
 use crate::protocol::ConnectOptions;
 use serde::Deserialize;
@@ -8,6 +9,7 @@ use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
 #[derive(Debug, Default, Deserialize)]
+#[cfg_attr(test, derive(PartialEq))]
 #[serde(deny_unknown_fields)]
 pub struct Permission {
     pub allow: Option<Vec<String>>,
@@ -63,6 +65,7 @@ fn valid_pattern(s: &str) -> bool {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     token: Option<String>,
@@ -70,6 +73,7 @@ struct FileConfig {
     users: Vec<FileUser>,
 }
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[serde(deny_unknown_fields)]
 struct FileUser {
     user: String,
@@ -107,9 +111,10 @@ fn failure() -> ServerError {
     ServerError::InvalidProtocol("Authorization Violation".into())
 }
 impl Security {
-    pub fn from_json(bytes: &[u8]) -> ServerResult<Self> {
-        let config: FileConfig = serde_json::from_slice(bytes)
-            .map_err(|_| ServerError::InvalidProtocol("Invalid security configuration".into()))?;
+    pub fn from_bytes(bytes: &[u8], format: Format) -> ServerResult<Self> {
+        let config: FileConfig = format
+            .parse(bytes)
+            .ok_or_else(|| ServerError::InvalidProtocol("Invalid security configuration".into()))?;
         Self::from_config(config)
     }
     fn from_config(config: FileConfig) -> ServerResult<Self> {
@@ -227,5 +232,62 @@ mod tests {
         ] {
             assert!(Security::from_config(serde_json::from_str(json).unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn security_files_parse_the_same_in_json_toml_and_huml() {
+        let json = r#"{"users": [
+            {"user": "publisher", "password": "p1", "account": "orders",
+             "publish": {"allow": ["orders.>"], "deny": ["orders.secret"]},
+             "subscribe": {"allow": ["_INBOX.>"]}},
+            {"user": "reader", "password": "p2"}
+        ]}"#;
+        let toml = r#"
+[[users]]
+user = "publisher"
+password = "p1"
+account = "orders"
+publish = { allow = ["orders.>"], deny = ["orders.secret"] }
+subscribe = { allow = ["_INBOX.>"] }
+
+[[users]]
+user = "reader"
+password = "p2"
+"#;
+        let huml = r#"users::
+  - ::
+    user: "publisher"
+    password: "p1"
+    account: "orders"
+    publish::
+      allow:: "orders.>"
+      deny:: "orders.secret"
+    subscribe::
+      allow:: "_INBOX.>"
+  - ::
+    user: "reader"
+    password: "p2"
+"#;
+        let expected: FileConfig = Format::Json.parse(json.as_bytes()).unwrap();
+        assert_eq!(expected.users[0].publish.deny, ["orders.secret"]);
+        assert_eq!(expected.users[1].account, "$G");
+        assert_eq!(
+            Format::Toml.parse::<FileConfig>(toml.as_bytes()),
+            Some(expected)
+        );
+        let expected: FileConfig = Format::Json.parse(json.as_bytes()).unwrap();
+        assert_eq!(
+            Format::Huml.parse::<FileConfig>(huml.as_bytes()),
+            Some(expected)
+        );
+        for (text, format) in [
+            (json, Format::Json),
+            (toml, Format::Toml),
+            (huml, Format::Huml),
+        ] {
+            assert!(Security::from_bytes(text.as_bytes(), format).is_ok());
+        }
+        let typo = "[[users]]\nuser = \"u\"\npassword = \"p\"\npublsh = {}";
+        assert!(Security::from_bytes(typo.as_bytes(), Format::Toml).is_err());
     }
 }
