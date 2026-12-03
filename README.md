@@ -36,10 +36,11 @@ Then point any NATS client at `nats://127.0.0.1:4222`. The server binds
   joins `nats-server` 2.x clusters as an unpooled route, tested against v2.14.6.
   Routes support mutual TLS (with CRLs and SIGHUP certificate rotation) and are
   uncompressed. See [clustering](docs/clustering.md).
-- Prometheus metrics and health probes, config files in JSON, TOML or HUML,
-  reload on SIGHUP (including certificate rotation) and a bounded drain on
-  SIGTERM or SIGINT. Signal handling is Unix-only. See
-  [operations](docs/operations.md).
+- Prometheus metrics, health probes, and `nats-server`-compatible HTTP JSON
+  monitoring (`/varz`, `/connz`, `/subsz`, `/routez`, `/accountz`, `/leafz`,
+  `/gatewayz`), config files in JSON, TOML or HUML, reload on SIGHUP (including
+  certificate rotation) and a bounded drain on SIGTERM or SIGINT. Signal
+  handling is Unix-only. See [operations](docs/operations.md).
 
 Leaf nodes, gateways, WebSocket and MQTT are not implemented.
 
@@ -90,7 +91,7 @@ The most common settings:
 | `WISP_HOST` | `0.0.0.0` | Client listener IP |
 | `WISP_PORT` | `4222` | Client listener port |
 | `WISP_CONFIG` | unset | Configuration file (JSON, TOML or HUML) |
-| `WISP_MONITOR_ADDR` | unset | HTTP listener for `/metrics`, `/healthz` and `/readyz` |
+| `WISP_MONITOR_ADDR` | unset | HTTP listener for `/metrics`, `/healthz`, `/readyz`, and NATS JSON endpoints (`/varz`, `/connz`, `/subsz`, `/routez`, `/accountz`, `/leafz`, `/gatewayz`) |
 | `WISP_SECURITY_CONFIG` | unset | File with users, permissions and accounts |
 | `WISP_TLS_CERT`, `WISP_TLS_KEY` | unset | PEM certificate chain and key; set both to enable TLS |
 | `WISP_TLS_CLIENT_CA` | unset | PEM CA bundle; requires client certificates |

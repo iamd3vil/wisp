@@ -23,7 +23,11 @@ pub enum ServerCommand {
         payload: Bytes,
     },
     /// Several complete message frames already encoded by a producer.
-    Frame { bytes: Bytes, messages: usize },
+    Frame {
+        bytes: Bytes,
+        messages: usize,
+        payload_bytes: usize,
+    },
 }
 
 impl ServerCommand {
@@ -73,6 +77,19 @@ impl ServerCommand {
         match self {
             Self::Frame { messages, .. } => *messages,
             _ => 1,
+        }
+    }
+
+    /// Delivered message count and payload bytes (excludes protocol controls).
+    pub fn delivery_stats(&self) -> (u64, u64) {
+        match self {
+            Self::Send(_) | Self::SendImmediate(_) => (0, 0),
+            Self::SendMessage { payload_len, .. } => (1, *payload_len as u64),
+            Self::Frame {
+                messages,
+                payload_bytes,
+                ..
+            } => (*messages as u64, *payload_bytes as u64),
         }
     }
 

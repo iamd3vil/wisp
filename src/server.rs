@@ -4,6 +4,10 @@ use crate::command::{Publication, ServerCommand}; // Import ServerCommand
 use crate::error::{ServerError, ServerResult};
 use crate::handler::NatsServerHandler;
 use crate::heartbeat::Heartbeat;
+use crate::monitor_state::{
+    ClientRegistry, ClientUpdater, DEFAULT_MAX_CLOSED_CLIENTS, MonitorState, RuntimeSnapshot,
+    close_reason_label,
+};
 use crate::outbound::{self, CloseReason, Receiver, Sender};
 use crate::protocol::{self, ConnectOptions, ServerInfo}; // Add ServerCommand
 use crate::resources::{Lease, Resources};
@@ -11,8 +15,9 @@ use crate::security::{Identity, Security};
 use crate::transport::{Reader, Writer};
 use bytes::{Bytes, BytesMut};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tracing::{debug, error, info, warn};
@@ -86,6 +91,20 @@ pub struct NatsServer<H: NatsServerHandler> {
     route_listener: Option<TcpListener>,
     runtime: Arc<crate::config::Runtime>,
     resources: Arc<Resources>,
+    clients: Arc<ClientRegistry>,
+    runtime_snapshot: Arc<RwLock<RuntimeSnapshot>>,
+}
+
+impl NatsServer<crate::handler::ClientHandler> {
+    pub fn monitor_state(&self) -> Arc<MonitorState> {
+        MonitorState::from_parts(
+            self.resources.clone(),
+            self.runtime_snapshot.clone(),
+            self.directory.clone(),
+            self.cluster.clone(),
+            self.clients.clone(),
+        )
+    }
 }
 
 impl<H: NatsServerHandler + Clone> NatsServer<H> {
@@ -115,6 +134,11 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                 .collect(),
         );
         let handler = Arc::new(handler);
+        let runtime_snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
+            server_info: server_info.clone(),
+            config: runtime.config.clone(),
+            config_load_time: resources.metrics.start_time(),
+        }));
         Ok(NatsServer {
             resources,
             runtime,
@@ -126,6 +150,8 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
             listener,
             handler,
             server_info: Arc::new(server_info),
+            clients: Arc::new(ClientRegistry::new(DEFAULT_MAX_CLOSED_CLIENTS)),
+            runtime_snapshot,
         })
     }
 
@@ -162,10 +188,16 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
         if let Some(cluster) = &self.cluster {
             cluster.reload_tls(replacement.route_tls.clone())?;
         }
-        self.server_info = Arc::new(info);
+        self.server_info = Arc::new(info.clone());
         self.security = replacement.security.clone();
         self.accounts = Arc::new(accounts);
         self.directory.replace(self.accounts.clone());
+        {
+            let mut snapshot = self.runtime_snapshot.write().unwrap();
+            snapshot.server_info = info;
+            snapshot.config = replacement.config.clone();
+            snapshot.config_load_time = SystemTime::now();
+        }
         self.runtime = Arc::new(replacement);
         Ok(revoke)
     }
@@ -250,6 +282,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                     let config = self.runtime.config.clone();
                     let security = self.security.clone();
                     let accounts = self.accounts.clone();
+                    let clients = self.clients.clone();
 
                     let limits = config.outbound();
                     let heartbeat_settings = config.heartbeat();
@@ -260,6 +293,13 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                     connections.spawn(async move {
                         let _connection_lease = connection_lease;
                         let client_id = generate_client_id();
+                        let registration = clients.register(
+                            client_id,
+                            addr,
+                            SystemTime::now(),
+                            resources.metrics.elapsed_nanos(),
+                        );
+                        handler_clone.attach_stats(registration.stats());
 
                         let encrypted = tls.is_some();
                         let send_initial_info = tls.as_ref().is_none_or(|t| t.handshake_first);
@@ -275,21 +315,51 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                                         .fetch_add(info.len() as u64, Ordering::Relaxed);
                                 }
                                 let stream = tls.acceptor.accept(stream).await?;
-                                Ok::<_, ServerError>(tokio::io::split(stream))
+                                let tls_version =
+                                    stream.get_ref().1.protocol_version().map(|v| match v {
+                                        tokio_rustls::rustls::ProtocolVersion::TLSv1_2 => {
+                                            "1.2".to_owned()
+                                        }
+                                        tokio_rustls::rustls::ProtocolVersion::TLSv1_3 => {
+                                            "1.3".to_owned()
+                                        }
+                                        other => format!("{other:?}"),
+                                    });
+                                let tls_cipher = stream
+                                    .get_ref()
+                                    .1
+                                    .negotiated_cipher_suite()
+                                    .map(|s| format!("{:?}", s.suite()));
+                                Ok::<_, ServerError>((
+                                    tokio::io::split(stream),
+                                    tls_version,
+                                    tls_cipher,
+                                ))
                             };
                             let handshake_result = tokio::select! {
                                 biased;
-                                _ = shutdown_rx.changed() => return,
-                                _ = revoke_rx.changed() => return,
+                                _ = shutdown_rx.changed() => {
+                                    registration.close(resources.metrics.elapsed_nanos(), "Server Shutdown");
+                                    return;
+                                }
+                                _ = revoke_rx.changed() => {
+                                    registration.close(resources.metrics.elapsed_nanos(), "Authorization Revoked");
+                                    return;
+                                }
                                 result = tokio::time::timeout(tls.timeout, handshake) => result,
                             };
                             match handshake_result {
-                                Ok(Ok((r, w))) => {
+                                Ok(Ok(((r, w), tls_version, tls_cipher))) => {
+                                    registration.set_tls(tls_version, tls_cipher);
                                     (Reader::Tls(Box::new(r)), Writer::Tls(Box::new(w)))
                                 }
                                 _ => {
                                     debug!(client_id, "TLS handshake failed or timed out");
                                     resources.metrics.tls_errors.fetch_add(1, Ordering::Relaxed);
+                                    registration.close(
+                                        resources.metrics.elapsed_nanos(),
+                                        "TLS Handshake Error",
+                                    );
                                     return;
                                 }
                             }
@@ -306,6 +376,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             resources.metrics.clone(),
                         );
                         let connection_control = write_task_tx.clone();
+                        registration.set_sender(write_task_tx.clone());
 
                         let mut writer_task = tokio::spawn(async move {
                             let threshold = config.write_batch_bytes;
@@ -339,6 +410,10 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             )
                             .await;
                             writer_task.abort();
+                            registration.close(
+                                resources.metrics.elapsed_nanos(),
+                                "Maximum Account Active Connections Exceeded",
+                            );
                             return;
                         }
                         let protocol_one = Arc::new(AtomicBool::new(false));
@@ -360,13 +435,15 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             server_info: server_info_clone.clone(),
                             connect_options: None,
                             sender_to_writer: write_task_tx,
+                            updater: registration.updater(),
                         };
 
                         let mut draining = false;
+                        let mut revoked = false;
                         let result = tokio::select! {
                             biased;
                             _ = shutdown_rx.changed() => { draining = true; Ok(()) },
-                            _ = revoke_rx.changed() => Err(ServerError::ClientDisconnected),
+                            _ = revoke_rx.changed() => { revoked = true; Err(ServerError::ClientDisconnected) },
                             result = connection_logic.process_incoming() => result,
                             _ = &mut writer_task => Err(ServerError::ClientDisconnected),
                             _ = connection_control.closed() => Err(ServerError::ClientDisconnected),
@@ -395,6 +472,25 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                                     std::future::pending::<()>().await;
                                 }
                             }, if require_auth => Err(ServerError::InvalidProtocol("Authentication Timeout".into())),
+                        };
+                        let close_reason: String = if draining {
+                            "Server Shutdown".to_owned()
+                        } else if revoked {
+                            "Authorization Revoked".to_owned()
+                        } else if let Some(reason) = connection_control
+                            .close_reason()
+                            .filter(|r| *r != CloseReason::Disconnected)
+                        {
+                            close_reason_label(reason).to_owned()
+                        } else if let Err(ref e) = result {
+                            match e {
+                                ServerError::ClientDisconnected | ServerError::Io(_) => {
+                                    "Client Closed".to_owned()
+                                }
+                                other => other.wire_message().to_owned(),
+                            }
+                        } else {
+                            "Client Closed".to_owned()
                         };
                         if let Err(e) = result {
                             match e.wire_message() {
@@ -466,6 +562,10 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                         // to drain into a peer that has stopped reading.
 
                         writer_task.abort();
+                        registration.close(
+                            connection_logic.resources.metrics.elapsed_nanos(),
+                            close_reason,
+                        );
                         debug!(
                             "[Client {} Reader] Reader task finished.",
                             connection_logic.id
@@ -529,6 +629,7 @@ struct ClientConnectionLogic<H: NatsServerHandler> {
     identity: Option<Arc<Identity>>,
     authenticated: Arc<tokio::sync::Notify>,
     sender_to_writer: Sender,
+    updater: ClientUpdater,
 }
 
 impl<H: NatsServerHandler> Drop for ClientConnectionLogic<H> {
@@ -718,6 +819,9 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
         // Only publications batch; anything else observes every earlier delivery.
         if !protocol::command_matches(command_bytes, b"HPUB") {
             self.handler.flush();
+            self.updater
+                .stats()
+                .touch(self.resources.metrics.elapsed_nanos());
         }
         // Use case-insensitive byte comparison instead of string conversion
         if protocol::command_matches(command_bytes, b"CONNECT") {
@@ -760,9 +864,21 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                     .get(&identity.account)
                     .expect("configured account");
                 self.handler = Arc::new((**handler).clone());
+                self.handler.attach_stats(self.updater.stats());
                 self.handler
                     .set_subscribe_permission(self.id, identity.subscribe.clone());
             }
+            let account = identity
+                .as_ref()
+                .map_or_else(|| "$G".to_owned(), |i| i.account.clone());
+            let authorized_user = identity.as_ref().map(|i| i.user.clone());
+            self.updater.set_connect(
+                options.name.clone(),
+                options.lang.clone(),
+                options.version.clone(),
+                account,
+                authorized_user,
+            );
             self.identity = identity;
             // Pass the sender clone to the handler
             self.handler

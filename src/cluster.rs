@@ -10,6 +10,7 @@ use crate::config::{ClusterConfig, route_host_port};
 use crate::error::{ServerError, ServerResult};
 use crate::handler::NatsServerHandler;
 use crate::heartbeat::Heartbeat;
+use crate::monitor_state::ConnStats;
 use crate::outbound::{self, CloseReason, Sender};
 use crate::protocol::{self, ConnectOptions, ServerInfo};
 use crate::transport::RouteTls;
@@ -19,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -103,6 +104,16 @@ impl<H> Accounts<H> {
         }
         all
     }
+    pub fn entries(&self) -> Vec<(String, Arc<H>)> {
+        let named = self.named.read().unwrap();
+        let mut out: Vec<(String, Arc<H>)> =
+            named.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        if !named.contains_key("$G") {
+            out.push(("$G".to_owned(), self.default.clone()));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +125,27 @@ pub struct RouteSettings {
     pub max_payload: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct RouteSnapshot {
+    pub rid: u64,
+    pub route_id: u64,
+    pub remote_id: String,
+    pub remote_name: Option<String>,
+    pub did_solicit: bool,
+    pub is_configured: bool,
+    pub ip: String,
+    pub port: u16,
+    pub start: SystemTime,
+    pub start_ns: u64,
+    pub last_activity: SystemTime,
+    pub last_activity_ns: u64,
+    pub pending_size: usize,
+    pub in_msgs: u64,
+    pub out_msgs: u64,
+    pub in_bytes: u64,
+    pub out_bytes: u64,
+}
+
 struct RouteEntry {
     connection: u64,
     /// Pseudo client id under which this connection's remote interest is registered.
@@ -121,8 +153,16 @@ struct RouteEntry {
     sender: Sender,
     url: String,
     client_urls: Vec<String>,
+    remote_name: Option<String>,
+    ip: String,
+    port: u16,
     /// This server dialed the connection.
     solicited: bool,
+    /// This server dialed a configured route URL (not discovered via gossip).
+    is_configured: bool,
+    start: SystemTime,
+    start_ns: u64,
+    stats: Arc<ConnStats>,
     /// The peer advertised `dialer_tiebreak`.
     tiebreak: bool,
     /// Set when a duplicate from the same peer replaced this connection.
@@ -262,6 +302,46 @@ impl Cluster {
 
     pub fn membership(&self) -> tokio::sync::watch::Receiver<Arc<Vec<String>>> {
         self.membership.subscribe()
+    }
+
+    pub fn connect_urls(&self) -> Vec<String> {
+        self.membership.borrow().as_ref().clone()
+    }
+
+    pub fn route_snapshots(&self) -> Vec<RouteSnapshot> {
+        let server_start = self.resources.metrics.start_time();
+        let routes = self.routes.lock().unwrap();
+        let mut out: Vec<RouteSnapshot> = routes
+            .iter()
+            .map(|(remote_id, r)| {
+                let last_activity_ns = r
+                    .stats
+                    .last_activity_ns()
+                    .max(r.sender.last_write_ns())
+                    .max(r.start_ns);
+                RouteSnapshot {
+                    rid: r.connection,
+                    route_id: r.route_id,
+                    remote_id: remote_id.clone(),
+                    remote_name: r.remote_name.clone(),
+                    did_solicit: r.solicited,
+                    is_configured: r.is_configured,
+                    ip: r.ip.clone(),
+                    port: r.port,
+                    start: r.start,
+                    start_ns: r.start_ns,
+                    last_activity: server_start + Duration::from_nanos(last_activity_ns),
+                    last_activity_ns,
+                    pending_size: r.sender.pending_bytes(),
+                    in_msgs: r.stats.in_msgs(),
+                    out_msgs: r.sender.out_msgs(),
+                    in_bytes: r.stats.in_bytes(),
+                    out_bytes: r.sender.out_bytes(),
+                }
+            })
+            .collect();
+        out.sort_by_key(|r| r.rid);
+        out
     }
 
     fn has_route(&self, server_id: &str) -> bool {
@@ -442,7 +522,7 @@ pub async fn run<H: NatsServerHandler + Clone>(
                     debug!(%addr, "Accepted route connection");
                     let (cluster, accounts, shutdown) = (cluster.clone(), accounts.clone(), shutdown.clone());
                     tasks.spawn(async move {
-                        let _ = run_route(cluster, accounts, stream, None, settings, shutdown).await;
+                        let _ = run_route(cluster, accounts, stream, None, false, settings, shutdown).await;
                     });
                 }
                 Err(e) => warn!(error=%e, "Failed to accept route connection"),
@@ -491,6 +571,7 @@ async fn dial<H: NatsServerHandler + Clone>(
                     accounts.clone(),
                     stream,
                     Some(url.clone()),
+                    !implicit,
                     settings,
                     shutdown.clone(),
                 )
@@ -548,18 +629,37 @@ struct Registered {
     connection: u64,
 }
 
+/// Monitoring facts about a route connection, read from the TCP socket
+/// before any TLS handshake wraps it.
+struct RouteMeta {
+    is_configured: bool,
+    peer_ip: String,
+    peer_port: u16,
+    start: SystemTime,
+    start_ns: u64,
+}
+
 /// Drive one route connection until it closes.
 async fn run_route<H: NatsServerHandler + Clone>(
     cluster: Arc<Cluster>,
     accounts: Arc<Accounts<H>>,
     stream: TcpStream,
     solicited: Option<String>,
+    is_configured: bool,
     settings: RouteSettings,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Outcome {
     if stream.set_nodelay(true).is_err() {
         return Outcome::Failed;
     }
+    let peer = stream.peer_addr().ok();
+    let meta = RouteMeta {
+        is_configured,
+        peer_ip: peer.map_or_else(String::new, |a| a.ip().to_string()),
+        peer_port: peer.map_or(0, |a| a.port()),
+        start: SystemTime::now(),
+        start_ns: cluster.resources.metrics.elapsed_nanos(),
+    };
     let mut revoke = cluster.subscribe_revoke();
     revoke.borrow_and_update();
     let tls = cluster.tls();
@@ -600,14 +700,16 @@ async fn run_route<H: NatsServerHandler + Clone>(
         };
         let (read_half, write_half) = tokio::io::split(tls_stream);
         run_route_io(
-            cluster, accounts, read_half, write_half, solicited, settings, true, shutdown, revoke,
+            cluster, accounts, read_half, write_half, solicited, meta, settings, true, shutdown,
+            revoke,
         )
         .await
     } else {
         // Plaintext routes keep unboxed owned TCP halves for zero-overhead IO.
         let (read_half, write_half) = stream.into_split();
         run_route_io(
-            cluster, accounts, read_half, write_half, solicited, settings, false, shutdown, revoke,
+            cluster, accounts, read_half, write_half, solicited, meta, settings, false, shutdown,
+            revoke,
         )
         .await
     }
@@ -620,6 +722,7 @@ async fn run_route_io<H, R, W>(
     read_half: R,
     write_half: W,
     solicited: Option<String>,
+    meta: RouteMeta,
     settings: RouteSettings,
     encrypted: bool,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -630,8 +733,16 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    let RouteMeta {
+        is_configured,
+        peer_ip,
+        peer_port,
+        start,
+        start_ns,
+    } = meta;
+    let stats = Arc::new(ConnStats::new(start_ns));
     let connection = cluster.next_connection.fetch_add(1, Ordering::Relaxed);
-    let (sender, mut receiver) = outbound::instrumented_channel(
+    let (sender, mut receiver) = outbound::instrumented_route_channel(
         u64::MAX - connection,
         settings.limits,
         cluster.resources.pending.clone(),
@@ -652,6 +763,12 @@ where
         accounts: accounts.clone(),
         sender: sender.clone(),
         solicited,
+        is_configured,
+        peer_ip,
+        peer_port,
+        start,
+        start_ns,
+        stats,
         settings,
         encrypted,
         connection,
@@ -676,6 +793,15 @@ where
         _ = sender.closed() => Err(ServerError::ClientDisconnected),
         result = heartbeat.run(settings.heartbeat, &sender) => result,
     };
+    if let Err(e) = &result
+        && e.wire_message() == "Stale Connection"
+    {
+        cluster
+            .resources
+            .metrics
+            .stale_routes
+            .fetch_add(1, Ordering::Relaxed);
+    }
     let outcome = match &result {
         Err(ServerError::InvalidProtocol(message)) if message == "Duplicate Route" => {
             Outcome::Duplicate(session.remote_id.clone().unwrap_or_default())
@@ -722,6 +848,12 @@ struct Session<'a, H: NatsServerHandler + Clone, R: AsyncRead + Unpin> {
     accounts: Arc<Accounts<H>>,
     sender: Sender,
     solicited: Option<String>,
+    is_configured: bool,
+    peer_ip: String,
+    peer_port: u16,
+    start: SystemTime,
+    start_ns: u64,
+    stats: Arc<ConnStats>,
     settings: RouteSettings,
     encrypted: bool,
     connection: u64,
@@ -833,7 +965,11 @@ impl<H: NatsServerHandler + Clone, R: AsyncRead + Unpin> Session<'_, H, R> {
             let routed_headers = command.eq_ignore_ascii_case(b"HMSG");
             if routed_headers || command.eq_ignore_ascii_case(b"RMSG") {
                 self.routed_message(args, routed_headers).await?;
-            } else if command.eq_ignore_ascii_case(b"RS+") {
+                continue;
+            }
+            self.stats
+                .touch(self.cluster.resources.metrics.elapsed_nanos());
+            if command.eq_ignore_ascii_case(b"RS+") {
                 self.flush();
                 let (account, subject, queue, weight) = protocol::parse_rs_plus_args(args)?;
                 if self.superseded.load(Ordering::Acquire) {
@@ -960,7 +1096,14 @@ impl<H: NatsServerHandler + Clone, R: AsyncRead + Unpin> Session<'_, H, R> {
             sender: self.sender.clone(),
             url,
             client_urls: info.connect_urls.clone().unwrap_or_default(),
+            remote_name: (!info.server_name.is_empty()).then(|| info.server_name.clone()),
+            ip: self.peer_ip.clone(),
+            port: self.peer_port,
             solicited: self.solicited.is_some(),
+            is_configured: self.is_configured,
+            start: self.start,
+            start_ns: self.start_ns,
+            stats: self.stats.clone(),
             tiebreak: info.dialer_tiebreak == Some(true),
             superseded: self.superseded.clone(),
         };
@@ -1076,8 +1219,9 @@ impl<H: NatsServerHandler + Clone, R: AsyncRead + Unpin> Session<'_, H, R> {
                 );
                 return Ok(());
             };
-            self.publishers
-                .insert(parsed.account.to_owned(), (*shared).clone());
+            let cloned = (*shared).clone();
+            cloned.attach_stats(self.stats.clone());
+            self.publishers.insert(parsed.account.to_owned(), cloned);
         }
         let handler = &self.publishers[parsed.account];
         let publication = Publication {

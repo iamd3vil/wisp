@@ -10,6 +10,7 @@ mod error;
 mod handler;
 mod heartbeat;
 mod metrics;
+mod monitor_state;
 mod monitoring;
 mod outbound;
 mod protocol;
@@ -90,7 +91,7 @@ async fn main() -> ServerResult<()> {
     )
     .await?;
     let monitor = if let Some(addr) = &runtime.config.monitor_addr {
-        Some(monitoring::start(addr, resources.clone()).await?)
+        Some(monitoring::start(addr, nats_server.monitor_state()).await?)
     } else {
         None
     };

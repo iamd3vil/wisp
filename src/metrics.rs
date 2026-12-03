@@ -15,22 +15,31 @@ pub struct Metrics {
     pub publications: AtomicU64,
     pub publication_bytes: AtomicU64,
     pub deliveries: AtomicU64,
+    pub delivery_bytes: AtomicU64,
+    pub client_publications: AtomicU64,
+    pub client_publication_bytes: AtomicU64,
+    pub client_deliveries: AtomicU64,
+    pub client_delivery_bytes: AtomicU64,
     pub output_bytes: AtomicU64,
     pub no_responders: AtomicU64,
     pub permission_errors: AtomicU64,
     pub auth_errors: AtomicU64,
     pub stale: AtomicU64,
+    pub stale_routes: AtomicU64,
     pub tls_errors: AtomicU64,
     pub slow: [AtomicU64; 4],
+    pub slow_routes: AtomicU64,
     pub reload_success: AtomicU64,
     pub reload_failure: AtomicU64,
     pub routes: AtomicUsize,
     pub routed_messages: AtomicU64,
     started: Instant,
+    start_time: SystemTime,
     epoch: u64,
 }
 impl Default for Metrics {
     fn default() -> Self {
+        let start_time = SystemTime::now();
         Self {
             ready: AtomicBool::new(false),
             pressured: AtomicUsize::new(0),
@@ -42,26 +51,46 @@ impl Default for Metrics {
             publications: AtomicU64::new(0),
             publication_bytes: AtomicU64::new(0),
             deliveries: AtomicU64::new(0),
+            delivery_bytes: AtomicU64::new(0),
+            client_publications: AtomicU64::new(0),
+            client_publication_bytes: AtomicU64::new(0),
+            client_deliveries: AtomicU64::new(0),
+            client_delivery_bytes: AtomicU64::new(0),
             output_bytes: AtomicU64::new(0),
             no_responders: AtomicU64::new(0),
             permission_errors: AtomicU64::new(0),
             auth_errors: AtomicU64::new(0),
             stale: AtomicU64::new(0),
+            stale_routes: AtomicU64::new(0),
             tls_errors: AtomicU64::new(0),
             slow: std::array::from_fn(|_| AtomicU64::new(0)),
+            slow_routes: AtomicU64::new(0),
             reload_success: AtomicU64::new(0),
             reload_failure: AtomicU64::new(0),
             routes: AtomicUsize::new(0),
             routed_messages: AtomicU64::new(0),
             started: Instant::now(),
-            epoch: SystemTime::now()
+            start_time,
+            epoch: start_time
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs(),
         }
     }
 }
 impl Metrics {
+    pub fn start_time(&self) -> SystemTime {
+        self.start_time
+    }
+    pub fn elapsed(&self) -> std::time::Duration {
+        self.started.elapsed()
+    }
+    pub fn elapsed_nanos(&self) -> u64 {
+        self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+    pub fn slow_consumers_total(&self) -> u64 {
+        self.slow.iter().map(|c| c.load(Ordering::Relaxed)).sum()
+    }
     pub fn render(&self, r: &Resources) -> String {
         use std::fmt::Write;
         let mut text = String::with_capacity(4096);
