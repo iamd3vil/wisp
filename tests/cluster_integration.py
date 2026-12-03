@@ -87,13 +87,12 @@ class NatsNode(Node):
         routes = ', '.join(f'nats-route://127.0.0.1:{p}' for p in seeds)
         tls_block = ''
         if tls is not None:
-            lines = [f'    cert_file: "{tls["cert"]}"', f'    key_file: "{tls["key"]}"']
-            if 'ca' in tls:
-                lines.append(f'    ca_file: "{tls["ca"]}"')
-            if tls.get('verify', True):
-                lines.append('    verify: true')
-            if tls.get('insecure', False):
-                lines.append('    insecure: true')
+            lines = [
+                f'    cert_file: "{tls["cert"]}"',
+                f'    key_file: "{tls["key"]}"',
+                f'    ca_file: "{tls["ca"]}"',
+                '    verify: true',
+            ]
             tls_block = '  tls {\n' + '\n'.join(lines) + '\n  }\n'
         self.path.write_text(f"""
 server_name: {name}
@@ -542,8 +541,7 @@ class ClusterTlsTests(unittest.TestCase):
         # Direction 1: untrusted peer dials trusted server.
         with tempfile.TemporaryDirectory() as folder:
             trusted = Node(folder, 'trusted', tls=self.tls_cfg('node1'))
-            rogue = Node(folder, 'rogue', [trusted.route_port],
-                         tls=self.tls_cfg('rogue', insecure=True))
+            rogue = Node(folder, 'rogue', [trusted.route_port], tls=self.tls_cfg('rogue'))
             self.stack.callback(trusted.close); self.stack.callback(rogue.close)
             trusted.start(); rogue.start()
             wait_sample(trusted.http, 'wisp_tls_handshake_errors_total', 1)
@@ -552,9 +550,7 @@ class ClusterTlsTests(unittest.TestCase):
             self.assertEqual(rogue.routes(), 0)
         # Direction 2: trusted server dials untrusted peer.
         with tempfile.TemporaryDirectory() as folder:
-            rogue = Node(folder, 'rogue',
-                         tls=dict(cert=str(self.root / 'rogue.pem'), key=str(self.root / 'rogue.key'),
-                                  verify=False, insecure=True, timeout_ms=1000))
+            rogue = Node(folder, 'rogue', tls=self.tls_cfg('rogue'))
             trusted = Node(folder, 'trusted', [rogue.route_port], tls=self.tls_cfg('node1'))
             self.stack.callback(trusted.close); self.stack.callback(rogue.close)
             rogue.start(); trusted.start()
@@ -563,23 +559,25 @@ class ClusterTlsTests(unittest.TestCase):
             self.assertEqual(trusted.routes(), 0)
             self.assertEqual(rogue.routes(), 0)
 
-    def test_route_tls_verify_false_and_insecure_options(self):
+    def test_route_tls_always_requires_mutual_verification(self):
+        # Route TLS always requires a verified client certificate and rejects certless peers.
         with tempfile.TemporaryDirectory() as folder:
-            # verify=false accepts a TLS route without a client cert and advertises tls_verify=false.
-            n1 = Node(folder, 'n1', tls=self.tls_cfg('node1', verify=False))
+            n1 = Node(folder, 'n1', tls=self.tls_cfg('node1'))
             self.stack.callback(n1.close); n1.start()
-            info, _ = self.route_probe_info(n1.route_port, client_cert=None)
-            self.assertTrue(info['tls_required'])
-            self.assertFalse(info['tls_verify'])
-        # insecure=true + verify=false connects to a self-signed peer without configuring a CA.
-        with tempfile.TemporaryDirectory() as folder:
-            rogue_tls = dict(cert=str(self.root / 'rogue.pem'), key=str(self.root / 'rogue.key'),
-                             verify=False, insecure=True, timeout_ms=1000)
-            a = Node(folder, 'a', tls=rogue_tls)
-            b = Node(folder, 'b', [a.route_port], tls=rogue_tls)
-            self.stack.callback(a.close); self.stack.callback(b.close)
-            a.start(); b.start()
-            a.wait_routes(1); b.wait_routes(1)
+            with self.assertRaises((ssl.SSLError, OSError, AssertionError)):
+                self.route_probe_info(n1.route_port, client_cert=None)
+            wait_sample(n1.http, 'wisp_tls_handshake_errors_total', 1)
+        # Configs attempting to disable route verification or omit CA fail startup.
+        for bad_tls in [
+            self.tls_cfg('node1', verify=False),
+            self.tls_cfg('node1', insecure=True),
+            dict(cert=str(self.root / 'node1.pem'), key=str(self.root / 'node1.key'), timeout_ms=1000),
+        ]:
+            with tempfile.TemporaryDirectory() as folder:
+                bad = Node(folder, 'bad', tls=bad_tls)
+                self.stack.callback(bad.close)
+                with self.assertRaises(RuntimeError):
+                    bad.start()
 
     @unittest.skipUnless(NATS_SERVER, 'requires nats-server')
     def test_nats_server_tls_route_interop_both_directions_and_gossip(self):

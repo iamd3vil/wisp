@@ -78,16 +78,13 @@ Each entry in `leafnodes.remotes` accepts:
   (override any credentials embedded in the URL).
 - `tls`: optional per-remote TLS block with:
   - `ca`: PEM CA bundle used to verify the hub's certificate and dialed
-    hostname or IP. Required unless `insecure` is explicitly set to `true`.
+    hostname or IP (required).
   - `cert`, `key`: optional PEM client certificate chain and private key for
     mutual TLS (set both or neither).
   - `crl`: optional PEM CRL file path or list of paths checked against the
     hub's server certificate.
   - `handshake_first`: run the TLS handshake before reading hub `INFO`
     (default `false`).
-  - `insecure`: skip hub certificate chain and hostname verification (default
-    `false`; logs a warning when enabled, intended for testing only, and cannot
-    be combined with `crl`).
   - `timeout_ms`: TLS handshake timeout in milliseconds (defaults to
     `tls_timeout_ms`).
 - `credentials`: reserved for NKey/JWT `.creds` files; currently rejected at
@@ -122,22 +119,22 @@ cluster routes, which are always TLS-first):
   and rejects leaves without a certificate signed by that CA. Setting
   `leafnodes.tls.crl` requires both `verify: true` and `ca`.
 - **Remote hub verification**: a remote with `tls://`, `nats-leaf+tls://`,
-  `nats+tls://`, or `leaf+tls://` requires a `remotes[].tls` block with `ca`
-  (unless `insecure: true` is explicitly configured, which logs a warning). Wisp
-  verifies the hub certificate chain against `ca`, checks any configured `crl`
-  files, and validates the certificate SAN against the dialed hostname or IP. A
-  TLS-configured remote refuses to downgrade to plaintext if a hub does not
-  advertise `tls_required: true`; a plaintext remote rejects a hub that
-  advertises `tls_required: true`.
+  `nats+tls://`, or `leaf+tls://` requires a `remotes[].tls` block with `ca`.
+  Wisp always verifies the hub certificate chain against `ca`, checks any
+  configured `crl` files, and validates the certificate SAN against the dialed
+  hostname or IP (there is no option to bypass verification). A TLS-configured
+  remote refuses to downgrade to plaintext if a hub does not advertise
+  `tls_required: true`; a plaintext remote rejects a hub that advertises
+  `tls_required: true`.
 
 On `SIGHUP`, leafnode TLS reload follows the same policy as cluster route TLS:
 
 - Rotating `cert` or `key` alone (on `leafnodes.tls` or a remote's `tls`) keeps
   established leaf links connected and applies the new certificate to future
   handshakes.
-- Changing `ca`, `crl`, `verify`, `handshake_first`, `insecure`, or enabling or
-  disabling TLS disconnects the affected existing leaf links so they reconnect
-  under the new trust policy.
+- Changing `ca`, `crl`, `verify`, `handshake_first`, or enabling or disabling
+  TLS disconnects the affected existing leaf links so they reconnect under the
+  new trust policy.
 - Invalid certificates, mismatched keys, missing CAs, or malformed CRLs reject
   the reload atomically without disrupting active leaf links.
 

@@ -36,8 +36,9 @@ Then point any NATS client at `nats://127.0.0.1:4222`. The server binds
 - Full-mesh clustering with gossip discovery, interest propagation per account,
   queue groups that span servers and `connect_urls` for client failover. Wisp
   joins `nats-server` 2.x clusters as an unpooled route, tested against v2.14.6.
-  Routes support mutual TLS (with CRLs and SIGHUP certificate rotation) and are
-  uncompressed. See [clustering](docs/clustering.md).
+  Routes always use mutual verified TLS when `cluster.tls` is configured (with
+  CRLs and SIGHUP certificate rotation) and are uncompressed. See
+  [clustering](docs/clustering.md).
 - Leaf node hub listeners and solicited remotes with per-account binding,
   interest and queue group propagation (preferring local and cluster members),
   `$LDS.` loop detection, and automatic reconnection. Tested in both directions

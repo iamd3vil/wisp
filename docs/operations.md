@@ -243,9 +243,10 @@ counter. Environment overrides continue to win on every reload; a running proces
 cannot pick up environment changes made in another shell.
 
 - Client/monitor bind addresses, port, all `resources` limits, dispatch-cache
-  capacity, and structural `cluster` settings (enabling/disabling `cluster`,
-  name, host, port, routes, advertise addresses, and credentials) require a
-  restart. Changing one rejects the whole reload. `cluster.tls` can be reloaded.
+  capacity, and structural `cluster` and `leafnodes` settings (enabling/disabling
+  the block, name, host, port, routes, remotes, advertise addresses, and
+  credentials) require a restart. Changing one rejects the whole reload.
+  `cluster.tls`, `leafnodes.tls`, and `leafnodes.remotes[].tls` can be reloaded.
 - Output limits, writer batching/deadlines, heartbeat, and authentication/TLS
   timeouts apply to newly accepted connections. Existing connections retain their
   snapshots. The shutdown grace period applies to the next shutdown.
@@ -257,10 +258,11 @@ cannot pick up environment changes made in another shell.
 - Server certificate/key rotation alone preserves established TLS connections;
   new connections use the replacement certificate. Invalid certificates, a
   mismatched private key, or malformed CRLs reject the whole reload.
-- Route TLS (`cluster.tls`) follows the same rules on SIGHUP: rotating the route
-  certificate/key alone preserves established routes, while changing the route
-  CA, CRL, `verify`, `insecure`, or enabling/disabling route TLS disconnects
-  existing routes so they reconnect under the new policy.
+- Route TLS (`cluster.tls`) and leafnode TLS (`leafnodes.tls`,
+  `leafnodes.remotes[].tls`) follow the same rules on SIGHUP: rotating
+  certificates/keys alone preserves established links, while changing CA, CRL,
+  `verify`, `handshake_first`, or enabling/disabling TLS disconnects affected
+  links so they reconnect under the new policy.
 
 ## Graceful shutdown
 

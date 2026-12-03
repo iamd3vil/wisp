@@ -114,6 +114,7 @@ impl LeafTlsConfig {
 }
 
 /// Per-remote TLS configuration for solicited leafnode links (`leafnodes.remotes[].tls`).
+/// Hub certificates are always verified against `ca` and the dialed host or IP.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LeafRemoteTlsConfig {
@@ -123,7 +124,6 @@ pub struct LeafRemoteTlsConfig {
     #[serde(deserialize_with = "deserialize_path_list")]
     pub crl: Vec<PathBuf>,
     pub handshake_first: bool,
-    pub insecure: bool,
     pub timeout_ms: Option<u64>,
 }
 
@@ -137,15 +137,8 @@ impl LeafRemoteTlsConfig {
                 "leafnodes.remotes.tls cert and key must be set together",
             ));
         }
-        if !self.insecure && self.ca.is_none() {
-            return Err(invalid(
-                "leafnodes.remotes.tls.ca is required unless insecure is true",
-            ));
-        }
-        if self.insecure && !self.crl.is_empty() {
-            return Err(invalid(
-                "leafnodes.remotes.tls.crl cannot be combined with insecure",
-            ));
+        if self.ca.is_none() {
+            return Err(invalid("leafnodes.remotes.tls requires ca"));
         }
         Ok(())
     }
@@ -495,10 +488,9 @@ impl LeafNodesConfig {
     }
 }
 
-/// TLS configuration for cluster routes (`cluster.tls`). Mutual verification is
-/// enabled by default: accepted routes must present a certificate signed by `ca`
-/// (`verify: true`) and dialed routes verify the peer against `ca` (`insecure: false`).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+/// Mutual TLS configuration for cluster routes (`cluster.tls`). Accepted and
+/// dialed routes always require and verify peer certificates against `ca`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClusterTlsConfig {
     pub cert: Option<PathBuf>,
@@ -506,23 +498,7 @@ pub struct ClusterTlsConfig {
     pub ca: Option<PathBuf>,
     #[serde(deserialize_with = "deserialize_path_list")]
     pub crl: Vec<PathBuf>,
-    pub verify: bool,
-    pub insecure: bool,
     pub timeout_ms: Option<u64>,
-}
-
-impl Default for ClusterTlsConfig {
-    fn default() -> Self {
-        Self {
-            cert: None,
-            key: None,
-            ca: None,
-            crl: Vec::new(),
-            verify: true,
-            insecure: false,
-            timeout_ms: None,
-        }
-    }
 }
 
 impl ClusterTlsConfig {
@@ -532,13 +508,11 @@ impl ClusterTlsConfig {
                 "cluster.tls requires both cert and key certificate paths",
             ));
         }
+        if self.ca.is_none() {
+            return Err(invalid("cluster.tls requires ca"));
+        }
         if self.timeout_ms == Some(0) {
             return Err(invalid("cluster.tls.timeout_ms must be positive"));
-        }
-        if (self.verify || !self.insecure || !self.crl.is_empty()) && self.ca.is_none() {
-            return Err(invalid(
-                "cluster.tls.ca is required unless verify is false and insecure is true",
-            ));
         }
         Ok(())
     }
@@ -853,8 +827,6 @@ impl Config {
             "WISP_CLUSTER_TLS_KEY",
             "WISP_CLUSTER_TLS_CA",
             "WISP_CLUSTER_TLS_CRL",
-            "WISP_CLUSTER_TLS_VERIFY",
-            "WISP_CLUSTER_TLS_INSECURE",
             "WISP_CLUSTER_TLS_TIMEOUT_MS",
         ];
         let cluster_env = [
@@ -909,8 +881,6 @@ impl Config {
                         .map(PathBuf::from)
                         .collect();
                 }
-                boolean!(tls.verify, "WISP_CLUSTER_TLS_VERIFY");
-                boolean!(tls.insecure, "WISP_CLUSTER_TLS_INSECURE");
                 if let Some(v) = text("WISP_CLUSTER_TLS_TIMEOUT_MS")? {
                     tls.timeout_ms =
                         Some(v.parse().map_err(|_| {
@@ -1158,8 +1128,6 @@ impl Runtime {
                 tls.key.as_deref(),
                 tls.ca.as_deref(),
                 &tls.crl,
-                tls.verify,
-                tls.insecure,
                 tls.timeout_ms.unwrap_or(config.tls_timeout_ms),
             )?),
             None => None,
@@ -1187,7 +1155,6 @@ impl Runtime {
                             tls.key.as_deref(),
                             &tls.crl,
                             tls.handshake_first,
-                            tls.insecure,
                             tls.timeout_ms.unwrap_or(config.tls_timeout_ms),
                         )?),
                         None => None,
@@ -1256,13 +1223,20 @@ mod tests {
             serde_json::from_str::<Config>(r#"{"cluster":{"name":"c","tls":{"bogus":1}}}"#)
                 .is_err()
         );
+        assert!(
+            serde_json::from_str::<Config>(r#"{"cluster":{"name":"c","tls":{"verify":false}}}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<Config>(r#"{"cluster":{"name":"c","tls":{"insecure":true}}}"#)
+                .is_err()
+        );
 
         let mut tls = ClusterTlsConfig::default();
-        assert!(tls.verify && !tls.insecure);
         assert!(tls.validate().is_err());
         tls.cert = Some("a.pem".into());
         tls.key = Some("a.key".into());
-        // Mutual verification by default requires a CA bundle.
+        // Route TLS is always mutual and verified, so a CA bundle is always required.
         assert!(tls.validate().is_err());
         tls.ca = Some("ca.pem".into());
         assert!(tls.validate().is_ok());
@@ -1270,13 +1244,9 @@ mod tests {
         assert!(tls.validate().is_err());
         tls.timeout_ms = Some(500);
         assert!(tls.validate().is_ok());
-        // CA may only be omitted when both verify is false and insecure is true and no CRLs are set.
-        tls.ca = None;
-        tls.verify = false;
-        assert!(tls.validate().is_err());
-        tls.insecure = true;
-        assert!(tls.validate().is_ok());
         tls.crl.push("revoked.crl".into());
+        assert!(tls.validate().is_ok());
+        tls.ca = None;
         assert!(tls.validate().is_err());
 
         // Reload permits cluster.tls changes while keeping structural cluster fields restart-only.
@@ -1319,8 +1289,6 @@ mod tests {
                 "key": "route.key",
                 "ca": "ca.pem",
                 "crl": ["r1.crl"],
-                "verify": true,
-                "insecure": false,
                 "timeout_ms": 1500
             }
         }
@@ -1353,8 +1321,6 @@ cert = "route.pem"
 key = "route.key"
 ca = "ca.pem"
 crl = ["r1.crl"]
-verify = true
-insecure = false
 timeout_ms = 1500
 "#;
     const HUML: &str = r#"%HUML v0.2.0
@@ -1387,8 +1353,6 @@ cluster::
     ca: "ca.pem"
     crl::
       - "r1.crl"
-    verify: true
-    insecure: false
     timeout_ms: 1500
 "#;
 
@@ -1551,7 +1515,6 @@ cluster::
                             "key": "leaf-client.key",
                             "crl": ["hub.crl"],
                             "handshake_first": false,
-                            "insecure": false,
                             "timeout_ms": 2000
                         }
                     }
@@ -1592,7 +1555,6 @@ cert = "leaf-client.pem"
 key = "leaf-client.key"
 crl = ["hub.crl"]
 handshake_first = false
-insecure = false
 timeout_ms = 2000
 "#;
         let huml = r#"leafnodes::
@@ -1630,7 +1592,6 @@ timeout_ms = 2000
         crl::
           - "hub.crl"
         handshake_first: false
-        insecure: false
         timeout_ms: 2000
 "#;
         let expected: Config = Format::Json.parse(json.as_bytes()).unwrap();
@@ -1702,7 +1663,7 @@ timeout_ms = 2000
 
         // Remote leafnodes.remotes[].tls validation rules.
         let mut remote_tls = LeafRemoteTlsConfig::default();
-        assert!(!remote_tls.insecure && !remote_tls.handshake_first);
+        assert!(!remote_tls.handshake_first);
         assert!(remote_tls.validate().is_err());
         remote_tls.ca = Some("ca.pem".into());
         assert!(remote_tls.validate().is_ok());
@@ -1713,17 +1674,21 @@ timeout_ms = 2000
         remote_tls.timeout_ms = Some(0);
         assert!(remote_tls.validate().is_err());
         remote_tls.timeout_ms = Some(500);
-        remote_tls.ca = None;
-        remote_tls.insecure = true;
         assert!(remote_tls.validate().is_ok());
-        remote_tls.crl.push("r.crl".into());
+        remote_tls.ca = None;
         assert!(remote_tls.validate().is_err());
 
-        // Unknown fields under leafnodes.tls and remotes[].tls are rejected.
+        // Unknown fields (including removed insecure bypass) are rejected.
         assert!(serde_json::from_str::<Config>(r#"{"leafnodes":{"tls":{"bogus":1}}}"#).is_err());
         assert!(
             serde_json::from_str::<Config>(
                 r#"{"leafnodes":{"remotes":[{"url":"127.0.0.1:7422","tls":{"bogus":1}}]}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<Config>(
+                r#"{"leafnodes":{"remotes":[{"url":"127.0.0.1:7422","tls":{"insecure":true}}]}}"#
             )
             .is_err()
         );

@@ -205,7 +205,7 @@ fn normalize(url: &str) -> Option<String> {
 fn route_info_wire(base: &ServerInfo, tls: Option<&RouteTls>) -> ServerResult<Bytes> {
     let mut info = base.clone();
     info.tls_required = tls.map(|_| true);
-    info.tls_verify = tls.map(|t| t.verify);
+    info.tls_verify = tls.map(|_| true);
     Ok(Bytes::from(info.to_wire_string()?))
 }
 

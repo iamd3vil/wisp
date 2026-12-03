@@ -267,8 +267,8 @@ impl LeafNodes {
 
     /// Apply reloaded leafnode TLS material. Certificate/key rotation alone
     /// keeps established links up and applies to future handshakes; CA, CRL,
-    /// `verify`, `handshake_first`, `insecure`, or enable/disable changes
-    /// disconnect affected links so they reconnect under the new policy.
+    /// `verify`, `handshake_first`, or enable/disable changes disconnect
+    /// affected links so they reconnect under the new policy.
     pub fn reload_tls(&self, next: LeafTls) {
         let revoke_server = {
             let mut current = self.server_tls.write().unwrap();

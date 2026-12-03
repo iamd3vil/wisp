@@ -43,10 +43,8 @@ Clustering is enabled by a `cluster` block in the configuration file or by any
 | `cluster.user`, `cluster.password` | none | none | Credentials accepted routes must present; set both or neither |
 | `cluster.tls.cert` | `WISP_CLUSTER_TLS_CERT` | none | PEM certificate chain for accepted and dialed routes |
 | `cluster.tls.key` | `WISP_CLUSTER_TLS_KEY` | none | PEM private key matching `cluster.tls.cert` |
-| `cluster.tls.ca` | `WISP_CLUSTER_TLS_CA` | none | PEM CA bundle used to verify peer certificates |
+| `cluster.tls.ca` | `WISP_CLUSTER_TLS_CA` | none | PEM CA bundle used to verify peer certificates (required) |
 | `cluster.tls.crl` | `WISP_CLUSTER_TLS_CRL` (comma-separated) | none | PEM CRL files checked for both incoming and outgoing route peers |
-| `cluster.tls.verify` | `WISP_CLUSTER_TLS_VERIFY` | `true` | Require and verify client certificates on accepted routes |
-| `cluster.tls.insecure` | `WISP_CLUSTER_TLS_INSECURE` | `false` | Skip server certificate and hostname verification when dialing routes |
 | `cluster.tls.timeout_ms` | `WISP_CLUSTER_TLS_TIMEOUT_MS` | `tls_timeout_ms` | Route TLS handshake timeout in milliseconds |
 
 Listing a server's own route address in `routes` is harmless: the connection is
@@ -67,14 +65,17 @@ when the route was accepted.
 
 ## Route TLS
 
-Adding a `cluster.tls` block enables TLS 1.2 and 1.3 on all route connections in
-both directions. Matching `nats-server`, routes run the TLS handshake
-immediately after TCP connect, before exchanging `INFO` or `CONNECT`. Over TLS,
-route `INFO` advertises `tls_required: true` and `tls_verify`, and route
-`CONNECT` sets `tls_required: true`.
+Adding a `cluster.tls` block enables mutual TLS 1.2 and 1.3 on all route
+connections in both directions. Matching `nats-server`, routes run the TLS
+handshake immediately after TCP connect, before exchanging `INFO` or `CONNECT`,
+and always require and verify peer certificates. Over TLS, route `INFO`
+advertises `tls_required: true` and `tls_verify: true`, and route `CONNECT`
+sets `tls_required: true`.
 
-Mutual verification is enabled by default (`verify: true`, `insecure: false`):
+Mutual verification is always enforced:
 
+- `cluster.tls.cert`, `cluster.tls.key`, and `cluster.tls.ca` are all required;
+  there is no option to disable client or server certificate verification.
 - Accepted routes must present a client certificate signed by `cluster.tls.ca`.
 - Dialed routes verify the peer's server certificate and hostname or IP against
   `cluster.tls.ca`, and present `cluster.tls.cert`/`cluster.tls.key` as a client
@@ -82,25 +83,17 @@ Mutual verification is enabled by default (`verify: true`, `insecure: false`):
 - Route certificates used for mutual TLS must carry both `serverAuth` and
   `clientAuth` extended key usages (or omit extended key usage) and list the
   dialed hostname or IP in Subject Alternative Names.
-- `cluster.tls.ca` is required unless both `verify` is `false` and `insecure` is
-  `true` and `cluster.tls.crl` is empty.
 - When `cluster.tls.crl` is set, Wisp checks peer certificates against the given
   PEM CRL files on both accepted routes (`WebPkiClientVerifier`) and dialed
   routes (`WebPkiServerVerifier`). Empty or invalid CRL files fail startup and
   reload.
 
-Setting `verify: false` stops requiring client certificates on accepted routes;
-Wisp still presents its own certificate when dialing so it can connect to peers
-that require one (including `nats-server`, which always requires client
-certificates on TLS routes). Setting `insecure: true` skips certificate chain
-and hostname verification on dialed routes and is intended for testing only.
-
 On SIGHUP, rotating `cluster.tls.cert` or `cluster.tls.key` alone keeps
 established routes connected and applies the new certificate to future
-handshakes. Changing `cluster.tls.ca`, `cluster.tls.crl`, `verify`, `insecure`,
-or enabling or disabling `cluster.tls` disconnects existing routes so they
-reconnect under the new policy. Invalid certificates, mismatched keys, or
-malformed CRLs reject the reload atomically without disrupting active routes.
+handshakes. Changing `cluster.tls.ca`, `cluster.tls.crl`, or enabling or
+disabling `cluster.tls` disconnects existing routes so they reconnect under the
+new policy. Invalid certificates, mismatched keys, or malformed CRLs reject the
+reload atomically without disrupting active routes.
 
 ## Semantics
 

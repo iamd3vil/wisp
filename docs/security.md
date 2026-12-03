@@ -222,8 +222,12 @@ malformed CRL file fails startup or reload. Without `tls_verify_and_map`,
 certificate validation does not assign a user or account; configure static
 credentials as well, or all clients with trusted certificates share `$G`.
 
-Cluster route TLS (`cluster.tls`) uses its own certificate, CA bundle, and
-optional CRL files; see [clustering](clustering.md#route-tls).
+Cluster route TLS (`cluster.tls`) is always mutual and verified: it requires
+its own certificate, key, and CA bundle (plus optional CRL files) and never
+accepts unverified peers; see [clustering](clustering.md#route-tls). Leafnode
+TLS (`leafnodes.tls` and `leafnodes.remotes[].tls`) verifies hub certificates
+against a configured CA and supports optional client-certificate verification
+and CRLs; see [leaf nodes](leafnodes.md#leafnode-tls).
 
 `WISP_TLS_TIMEOUT_MS` defaults to 1000 ms and bounds initial INFO transmission
 (when not in handshake-first mode) and the handshake. Authentication's separate

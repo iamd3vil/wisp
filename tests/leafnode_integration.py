@@ -1252,20 +1252,6 @@ class LeafTlsTests(unittest.TestCase):
             time.sleep(0.3)
             self.assertEqual(hub.leafnodes(), 0)
             self.assertEqual(leaf.leafnodes(), 0)
-            # Explicit insecure=true connects and logs a warning.
-            insecure_leaf = WispNode(
-                folder,
-                'insecure_leaf',
-                leafnodes=dict(remotes=[dict(
-                    url=f'tls://127.0.0.1:{leaf_port}',
-                    tls=dict(insecure=True, timeout_ms=1000),
-                )]),
-            )
-            self.stack.callback(insecure_leaf.close)
-            insecure_leaf.start()
-            hub.wait_leafnodes(1)
-            insecure_leaf.wait_leafnodes(1)
-            self.assertIn('insecure=true', insecure_leaf.logs())
 
         # 2. Hub cert with DNS:localhost only -> IP 127.0.0.1 fails, DNS localhost succeeds.
         with tempfile.TemporaryDirectory() as folder:
