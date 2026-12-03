@@ -5,7 +5,7 @@ use crate::error::{ServerError, ServerResult};
 use crate::{
     heartbeat, outbound, resources,
     security::Security,
-    transport::{RouteTls, TlsSettings},
+    transport::{LeafClientTls, LeafTls, RouteTls, TlsSettings},
 };
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
@@ -75,6 +75,82 @@ pub struct Config {
     pub leafnodes: Option<LeafNodesConfig>,
 }
 
+/// TLS configuration for the leafnode accept listener (`leafnodes.tls`).
+/// Client certificate verification is opt-in (`verify: false`), matching
+/// `nats-server`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LeafTlsConfig {
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    pub ca: Option<PathBuf>,
+    #[serde(deserialize_with = "deserialize_path_list")]
+    pub crl: Vec<PathBuf>,
+    pub verify: bool,
+    pub handshake_first: bool,
+    pub timeout_ms: Option<u64>,
+}
+
+impl LeafTlsConfig {
+    fn validate(&self) -> ServerResult<()> {
+        if self.cert.is_none() || self.key.is_none() {
+            return Err(invalid(
+                "leafnodes.tls requires both cert and key certificate paths",
+            ));
+        }
+        if self.timeout_ms == Some(0) {
+            return Err(invalid("leafnodes.tls.timeout_ms must be positive"));
+        }
+        if self.verify && self.ca.is_none() {
+            return Err(invalid("leafnodes.tls.verify requires leafnodes.tls.ca"));
+        }
+        if !self.crl.is_empty() && (!self.verify || self.ca.is_none()) {
+            return Err(invalid(
+                "leafnodes.tls.crl requires leafnodes.tls.verify and leafnodes.tls.ca",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Per-remote TLS configuration for solicited leafnode links (`leafnodes.remotes[].tls`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LeafRemoteTlsConfig {
+    pub ca: Option<PathBuf>,
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    #[serde(deserialize_with = "deserialize_path_list")]
+    pub crl: Vec<PathBuf>,
+    pub handshake_first: bool,
+    pub insecure: bool,
+    pub timeout_ms: Option<u64>,
+}
+
+impl LeafRemoteTlsConfig {
+    fn validate(&self) -> ServerResult<()> {
+        if self.timeout_ms == Some(0) {
+            return Err(invalid("leafnodes.remotes.tls.timeout_ms must be positive"));
+        }
+        if self.cert.is_some() != self.key.is_some() {
+            return Err(invalid(
+                "leafnodes.remotes.tls cert and key must be set together",
+            ));
+        }
+        if !self.insecure && self.ca.is_none() {
+            return Err(invalid(
+                "leafnodes.remotes.tls.ca is required unless insecure is true",
+            ));
+        }
+        if self.insecure && !self.crl.is_empty() {
+            return Err(invalid(
+                "leafnodes.remotes.tls.crl cannot be combined with insecure",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Leaf node listener and solicited remote hubs speaking the NATS leafnode
 /// protocol. Absent means leaf nodes are disabled.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -85,6 +161,8 @@ pub struct LeafNodesConfig {
     /// Address advertised to peers in leafnode INFO (`leafnode_urls`).
     /// Defaults to `host:port` when listening.
     pub advertise: Option<String>,
+    /// TLS settings for incoming leafnode connections.
+    pub tls: Option<LeafTlsConfig>,
     /// Authorization for incoming leafnode connections.
     pub authorization: Option<LeafAuthorizationConfig>,
     /// Remote hubs to solicit as a leaf node.
@@ -131,12 +209,15 @@ pub struct LeafRemoteConfig {
     pub user: Option<String>,
     pub password: Option<String>,
     pub token: Option<String>,
+    /// TLS settings for dialing this remote hub.
+    pub tls: Option<LeafRemoteTlsConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedLeafUrl {
     pub host: String,
     pub port: u16,
+    pub tls: bool,
     pub user: Option<String>,
     pub password: Option<String>,
     pub token: Option<String>,
@@ -152,17 +233,18 @@ impl ParsedLeafUrl {
     }
 }
 
-/// Accept `nats-leaf://[user:pass@|token@]host:port`, `nats://...`, `leaf://...`,
-/// or `[user:pass@|token@]host:port`. Rejects `tls://` because leafnode TLS is
-/// not yet supported.
+/// Accept `nats-leaf://`, `nats://`, `leaf://`, `tls://`, `nats-leaf+tls://`,
+/// `nats+tls://`, `leaf+tls://`, or bare `[user:pass@|token@]host:port`.
 pub fn parse_leaf_url(url: &str) -> Option<ParsedLeafUrl> {
-    let rest = if let Some((scheme, rest)) = url.split_once("://") {
-        if !matches!(scheme, "nats-leaf" | "nats" | "leaf") {
-            return None;
-        }
-        rest
+    let (tls, rest) = if let Some((scheme, rest)) = url.split_once("://") {
+        let tls = match scheme {
+            "nats-leaf" | "nats" | "leaf" => false,
+            "tls" | "nats-leaf+tls" | "nats+tls" | "leaf+tls" => true,
+            _ => return None,
+        };
+        (tls, rest)
     } else {
-        url
+        (false, url)
     };
     let rest = rest.trim_end_matches('/');
     let (userinfo, host_port) = match rest.rsplit_once('@') {
@@ -186,6 +268,7 @@ pub fn parse_leaf_url(url: &str) -> Option<ParsedLeafUrl> {
     Some(ParsedLeafUrl {
         host: host.to_owned(),
         port,
+        tls,
         user,
         password,
         token,
@@ -205,6 +288,16 @@ impl LeafRemoteConfig {
         self.account.as_deref().unwrap_or("$G")
     }
 
+    fn same_structure(&self, other: &Self) -> bool {
+        self.url == other.url
+            && self.urls == other.urls
+            && self.account == other.account
+            && self.credentials == other.credentials
+            && self.user == other.user
+            && self.password == other.password
+            && self.token == other.token
+    }
+
     fn validate(&self) -> ServerResult<()> {
         let urls = self.all_urls();
         if urls.is_empty() {
@@ -213,14 +306,17 @@ impl LeafRemoteConfig {
             ));
         }
         for url in urls {
-            if url.starts_with("tls://") || url.starts_with("nats-leaf+tls://") {
-                return Err(invalid(format!(
-                    "Leafnode TLS is not yet supported for '{url}'"
-                )));
+            let Some(parsed) = parse_leaf_url(url) else {
+                return Err(invalid("Invalid leafnode remote URL"));
+            };
+            if parsed.tls && self.tls.is_none() {
+                return Err(invalid(
+                    "leafnodes.remotes TLS URL requires a tls configuration block",
+                ));
             }
-            if parse_leaf_url(url).is_none() {
-                return Err(invalid(format!("Invalid leafnode remote URL '{url}'")));
-            }
+        }
+        if let Some(tls) = &self.tls {
+            tls.validate()?;
         }
         if self.account.as_ref().is_some_and(|a| a.is_empty()) {
             return Err(invalid("leafnodes.remotes.account must be non-empty"));
@@ -363,11 +459,18 @@ impl LeafNodesConfig {
             if self.listen_port() == 0 {
                 return Err(invalid("leafnodes.port must be positive"));
             }
+        } else if self.tls.is_some() {
+            return Err(invalid(
+                "leafnodes.tls requires leafnodes.host or leafnodes.port when remotes are configured",
+            ));
         }
         if let Some(adv) = &self.advertise
             && route_host_port(adv).is_none()
         {
             return Err(invalid(format!("Invalid leafnodes.advertise '{adv}'")));
+        }
+        if let Some(tls) = &self.tls {
+            tls.validate()?;
         }
         if let Some(auth) = &self.authorization {
             auth.validate()?;
@@ -376,6 +479,19 @@ impl LeafNodesConfig {
             remote.validate()?;
         }
         Ok(())
+    }
+
+    fn same_structure(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.advertise == other.advertise
+            && self.authorization == other.authorization
+            && self.remotes.len() == other.remotes.len()
+            && self
+                .remotes
+                .iter()
+                .zip(&other.remotes)
+                .all(|(a, b)| a.same_structure(b))
     }
 }
 
@@ -608,11 +724,31 @@ impl Config {
                 }
             }
             if let Some(leafnodes) = &mut c.leafnodes {
-                for remote in &mut leafnodes.remotes {
-                    if let Some(creds) = &mut remote.credentials
-                        && creds.is_relative()
+                if let Some(tls) = &mut leafnodes.tls {
+                    for p in [&mut tls.cert, &mut tls.key, &mut tls.ca]
+                        .into_iter()
+                        .flatten()
                     {
-                        *creds = parent.join(&*creds);
+                        resolve(p);
+                    }
+                    for p in &mut tls.crl {
+                        resolve(p);
+                    }
+                }
+                for remote in &mut leafnodes.remotes {
+                    if let Some(creds) = &mut remote.credentials {
+                        resolve(creds);
+                    }
+                    if let Some(tls) = &mut remote.tls {
+                        for p in [&mut tls.ca, &mut tls.cert, &mut tls.key]
+                            .into_iter()
+                            .flatten()
+                        {
+                            resolve(p);
+                        }
+                        for p in &mut tls.crl {
+                            resolve(p);
+                        }
                     }
                 }
             }
@@ -783,15 +919,28 @@ impl Config {
                 }
             }
         }
+        let leafnodes_tls_env = [
+            "WISP_LEAFNODES_TLS_CERT",
+            "WISP_LEAFNODES_TLS_KEY",
+            "WISP_LEAFNODES_TLS_CA",
+            "WISP_LEAFNODES_TLS_CRL",
+            "WISP_LEAFNODES_TLS_VERIFY",
+            "WISP_LEAFNODES_TLS_HANDSHAKE_FIRST",
+            "WISP_LEAFNODES_TLS_TIMEOUT_MS",
+        ];
         let leafnodes_env = [
             "WISP_LEAFNODES_HOST",
             "WISP_LEAFNODES_PORT",
             "WISP_LEAFNODES_ADVERTISE",
             "WISP_LEAFNODES_REMOTES",
         ];
-        if leafnodes_env
+        let has_leafnodes_tls_env = leafnodes_tls_env
             .iter()
-            .any(|name| std::env::var_os(name).is_some())
+            .any(|name| std::env::var_os(name).is_some());
+        if has_leafnodes_tls_env
+            || leafnodes_env
+                .iter()
+                .any(|name| std::env::var_os(name).is_some())
         {
             let leafnodes = c.leafnodes.get_or_insert_with(LeafNodesConfig::default);
             let text = |name: &'static str| match std::env::var(name) {
@@ -823,6 +972,27 @@ impl Config {
                         urls,
                         ..LeafRemoteConfig::default()
                     }];
+                }
+            }
+            if has_leafnodes_tls_env {
+                let tls = leafnodes.tls.get_or_insert_with(LeafTlsConfig::default);
+                optional!(tls.cert, "WISP_LEAFNODES_TLS_CERT");
+                optional!(tls.key, "WISP_LEAFNODES_TLS_KEY");
+                optional!(tls.ca, "WISP_LEAFNODES_TLS_CA");
+                if let Some(v) = text("WISP_LEAFNODES_TLS_CRL")? {
+                    tls.crl = v
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .collect();
+                }
+                boolean!(tls.verify, "WISP_LEAFNODES_TLS_VERIFY");
+                boolean!(tls.handshake_first, "WISP_LEAFNODES_TLS_HANDSHAKE_FIRST");
+                if let Some(v) = text("WISP_LEAFNODES_TLS_TIMEOUT_MS")? {
+                    tls.timeout_ms = Some(v.parse().map_err(|_| {
+                        invalid("WISP_LEAFNODES_TLS_TIMEOUT_MS must be an integer")
+                    })?);
                 }
             }
         }
@@ -889,13 +1059,18 @@ impl Config {
             (Some(a), Some(b)) => a.same_structure(b),
             _ => false,
         };
+        let same_leafnodes = match (&self.leafnodes, &previous.leafnodes) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_structure(b),
+            _ => false,
+        };
         if self.host != previous.host
             || self.port != previous.port
             || self.monitor_addr != previous.monitor_addr
             || self.resources != previous.resources
             || self.dispatch_cache_capacity != previous.dispatch_cache_capacity
             || !same_cluster
-            || self.leafnodes != previous.leafnodes
+            || !same_leafnodes
         {
             return Err(invalid(
                 "Listener, resource, cache, cluster and leafnode changes require a restart",
@@ -946,6 +1121,7 @@ pub struct Runtime {
     pub security_hash: Option<[u8; 32]>,
     pub tls: Option<TlsSettings>,
     pub route_tls: Option<RouteTls>,
+    pub leaf_tls: LeafTls,
 }
 impl Runtime {
     pub fn load(config: Config) -> ServerResult<Self> {
@@ -988,12 +1164,47 @@ impl Runtime {
             )?),
             None => None,
         };
+        let leaf_tls = match &config.leafnodes {
+            Some(leafnodes) => {
+                let server = match &leafnodes.tls {
+                    Some(tls) => Some(TlsSettings::load_leaf(
+                        tls.cert.as_deref(),
+                        tls.key.as_deref(),
+                        tls.ca.as_deref(),
+                        &tls.crl,
+                        tls.verify,
+                        tls.handshake_first,
+                        tls.timeout_ms.unwrap_or(config.tls_timeout_ms),
+                    )?),
+                    None => None,
+                };
+                let mut remotes = Vec::with_capacity(leafnodes.remotes.len());
+                for remote in &leafnodes.remotes {
+                    let client = match &remote.tls {
+                        Some(tls) => Some(LeafClientTls::load(
+                            tls.ca.as_deref(),
+                            tls.cert.as_deref(),
+                            tls.key.as_deref(),
+                            &tls.crl,
+                            tls.handshake_first,
+                            tls.insecure,
+                            tls.timeout_ms.unwrap_or(config.tls_timeout_ms),
+                        )?),
+                        None => None,
+                    };
+                    remotes.push(client);
+                }
+                LeafTls { server, remotes }
+            }
+            None => LeafTls::default(),
+        };
         Ok(Self {
             config,
             security: Arc::new(security),
             security_hash,
             tls,
             route_tls,
+            leaf_tls,
         })
     }
 }
@@ -1260,6 +1471,7 @@ cluster::
             Some(ParsedLeafUrl {
                 host: "10.0.0.1".into(),
                 port: 7422,
+                tls: false,
                 user: Some("alice".into()),
                 password: Some("secret".into()),
                 token: None,
@@ -1270,6 +1482,7 @@ cluster::
             Some(ParsedLeafUrl {
                 host: "::1".into(),
                 port: 7422,
+                tls: false,
                 user: None,
                 password: None,
                 token: Some("tok123".into()),
@@ -1280,14 +1493,26 @@ cluster::
             Some(ParsedLeafUrl {
                 host: "127.0.0.1".into(),
                 port: 7422,
+                tls: false,
                 user: None,
                 password: None,
                 token: None,
             })
         );
+        for (raw, expected_host) in [
+            ("tls://hub.example:7422", "hub.example"),
+            ("nats-leaf+tls://alice:secret@10.0.0.1:7422/", "10.0.0.1"),
+            ("nats+tls://tok@[::1]:7422", "::1"),
+            ("leaf+tls://127.0.0.1:7422", "127.0.0.1"),
+        ] {
+            let parsed = parse_leaf_url(raw).expect(raw);
+            assert!(parsed.tls, "{raw}");
+            assert_eq!(parsed.host, expected_host);
+            assert_eq!(parsed.port, 7422);
+        }
         for bad in [
-            "tls://127.0.0.1:7422",
             "http://127.0.0.1:7422",
+            "wss://127.0.0.1:7422",
             "nats-leaf://:pass@127.0.0.1:7422",
             "nats-leaf://user:@127.0.0.1:7422",
             "nats-leaf://@127.0.0.1:7422",
@@ -1301,6 +1526,15 @@ cluster::
                 "host": "127.0.0.1",
                 "port": 7422,
                 "advertise": "10.0.0.1:7422",
+                "tls": {
+                    "cert": "leaf-hub.pem",
+                    "key": "leaf-hub.key",
+                    "ca": "leaf-ca.pem",
+                    "crl": ["leaf.crl"],
+                    "verify": true,
+                    "handshake_first": true,
+                    "timeout_ms": 1500
+                },
                 "authorization": {
                     "users": [
                         {"user": "leaf1", "password": "pw1", "account": "A"},
@@ -1309,8 +1543,17 @@ cluster::
                 },
                 "remotes": [
                     {
-                        "urls": ["nats-leaf://u:p@10.0.0.2:7422", "10.0.0.3:7422"],
-                        "account": "local_a"
+                        "urls": ["nats-leaf+tls://u:p@10.0.0.2:7422", "tls://10.0.0.3:7422"],
+                        "account": "local_a",
+                        "tls": {
+                            "ca": "hub-ca.pem",
+                            "cert": "leaf-client.pem",
+                            "key": "leaf-client.key",
+                            "crl": ["hub.crl"],
+                            "handshake_first": false,
+                            "insecure": false,
+                            "timeout_ms": 2000
+                        }
                     }
                 ]
             }
@@ -1320,6 +1563,15 @@ cluster::
 host = "127.0.0.1"
 port = 7422
 advertise = "10.0.0.1:7422"
+
+[leafnodes.tls]
+cert = "leaf-hub.pem"
+key = "leaf-hub.key"
+ca = "leaf-ca.pem"
+crl = ["leaf.crl"]
+verify = true
+handshake_first = true
+timeout_ms = 1500
 
 [[leafnodes.authorization.users]]
 user = "leaf1"
@@ -1331,13 +1583,31 @@ user = "leaf2"
 password = "pw2"
 
 [[leafnodes.remotes]]
-urls = ["nats-leaf://u:p@10.0.0.2:7422", "10.0.0.3:7422"]
+urls = ["nats-leaf+tls://u:p@10.0.0.2:7422", "tls://10.0.0.3:7422"]
 account = "local_a"
+
+[leafnodes.remotes.tls]
+ca = "hub-ca.pem"
+cert = "leaf-client.pem"
+key = "leaf-client.key"
+crl = ["hub.crl"]
+handshake_first = false
+insecure = false
+timeout_ms = 2000
 "#;
         let huml = r#"leafnodes::
   host: "127.0.0.1"
   port: 7422
   advertise: "10.0.0.1:7422"
+  tls::
+    cert: "leaf-hub.pem"
+    key: "leaf-hub.key"
+    ca: "leaf-ca.pem"
+    crl::
+      - "leaf.crl"
+    verify: true
+    handshake_first: true
+    timeout_ms: 1500
   authorization::
     users::
       - ::
@@ -1350,9 +1620,18 @@ account = "local_a"
   remotes::
     - ::
       urls::
-        - "nats-leaf://u:p@10.0.0.2:7422"
-        - "10.0.0.3:7422"
+        - "nats-leaf+tls://u:p@10.0.0.2:7422"
+        - "tls://10.0.0.3:7422"
       account: "local_a"
+      tls::
+        ca: "hub-ca.pem"
+        cert: "leaf-client.pem"
+        key: "leaf-client.key"
+        crl::
+          - "hub.crl"
+        handshake_first: false
+        insecure: false
+        timeout_ms: 2000
 "#;
         let expected: Config = Format::Json.parse(json.as_bytes()).unwrap();
         assert!(expected.validate().is_ok());
@@ -1365,7 +1644,7 @@ account = "local_a"
             Some(expected.clone())
         );
 
-        let leaf_cfg = expected.leafnodes.unwrap();
+        let leaf_cfg = expected.leafnodes.clone().unwrap();
         assert!(leaf_cfg.listen_enabled());
         assert_eq!(leaf_cfg.advertised_leaf(7422), "10.0.0.1:7422");
         assert_eq!(leaf_cfg.referenced_accounts(), ["A", "$G", "local_a"]);
@@ -1377,15 +1656,98 @@ account = "local_a"
         assert!(solicit_only.validate().is_ok());
         assert!(!solicit_only.leafnodes.unwrap().listen_enabled());
 
-        // TLS remote and .creds fail validation explicitly.
-        let tls_remote: Config =
+        // TLS remote without a tls block fails validation (no silent skip-verify).
+        let tls_remote_no_block: Config =
             serde_json::from_str(r#"{"leafnodes":{"remotes":[{"url":"tls://127.0.0.1:7422"}]}}"#)
                 .unwrap();
-        assert!(tls_remote.validate().is_err());
+        assert!(tls_remote_no_block.validate().is_err());
+        let nats_leaf_tls_no_block: Config = serde_json::from_str(
+            r#"{"leafnodes":{"remotes":[{"url":"nats-leaf+tls://127.0.0.1:7422"}]}}"#,
+        )
+        .unwrap();
+        assert!(nats_leaf_tls_no_block.validate().is_err());
+
+        // .creds fails validation explicitly.
         let creds_remote: Config = serde_json::from_str(
             r#"{"leafnodes":{"remotes":[{"url":"127.0.0.1:7422","credentials":"leaf.creds"}]}}"#,
         )
         .unwrap();
         assert!(creds_remote.validate().is_err());
+
+        // Hub leafnodes.tls validation rules.
+        let mut hub_tls = LeafTlsConfig::default();
+        assert!(!hub_tls.verify && !hub_tls.handshake_first);
+        assert!(hub_tls.validate().is_err());
+        hub_tls.cert = Some("h.pem".into());
+        hub_tls.key = Some("h.key".into());
+        assert!(hub_tls.validate().is_ok());
+        hub_tls.verify = true;
+        assert!(hub_tls.validate().is_err());
+        hub_tls.ca = Some("ca.pem".into());
+        assert!(hub_tls.validate().is_ok());
+        hub_tls.crl.push("r.crl".into());
+        assert!(hub_tls.validate().is_ok());
+        hub_tls.verify = false;
+        assert!(hub_tls.validate().is_err());
+        hub_tls.crl.clear();
+        hub_tls.timeout_ms = Some(0);
+        assert!(hub_tls.validate().is_err());
+
+        // Hub leafnodes.tls requires an enabled listener when remotes are set.
+        let orphan_hub_tls: Config = serde_json::from_str(
+            r#"{"leafnodes":{"tls":{"cert":"h.pem","key":"h.key"},"remotes":[{"url":"127.0.0.1:7422"}]}}"#,
+        )
+        .unwrap();
+        assert!(orphan_hub_tls.validate().is_err());
+
+        // Remote leafnodes.remotes[].tls validation rules.
+        let mut remote_tls = LeafRemoteTlsConfig::default();
+        assert!(!remote_tls.insecure && !remote_tls.handshake_first);
+        assert!(remote_tls.validate().is_err());
+        remote_tls.ca = Some("ca.pem".into());
+        assert!(remote_tls.validate().is_ok());
+        remote_tls.cert = Some("c.pem".into());
+        assert!(remote_tls.validate().is_err());
+        remote_tls.key = Some("c.key".into());
+        assert!(remote_tls.validate().is_ok());
+        remote_tls.timeout_ms = Some(0);
+        assert!(remote_tls.validate().is_err());
+        remote_tls.timeout_ms = Some(500);
+        remote_tls.ca = None;
+        remote_tls.insecure = true;
+        assert!(remote_tls.validate().is_ok());
+        remote_tls.crl.push("r.crl".into());
+        assert!(remote_tls.validate().is_err());
+
+        // Unknown fields under leafnodes.tls and remotes[].tls are rejected.
+        assert!(serde_json::from_str::<Config>(r#"{"leafnodes":{"tls":{"bogus":1}}}"#).is_err());
+        assert!(
+            serde_json::from_str::<Config>(
+                r#"{"leafnodes":{"remotes":[{"url":"127.0.0.1:7422","tls":{"bogus":1}}]}}"#
+            )
+            .is_err()
+        );
+
+        // Reload permits leafnodes.tls and remotes[].tls changes while rejecting structural changes.
+        let mut reloaded = expected.clone();
+        reloaded
+            .leafnodes
+            .as_mut()
+            .unwrap()
+            .tls
+            .as_mut()
+            .unwrap()
+            .cert = Some("rotated.pem".into());
+        reloaded.leafnodes.as_mut().unwrap().remotes[0]
+            .tls
+            .as_mut()
+            .unwrap()
+            .ca = Some("new-ca.pem".into());
+        assert!(reloaded.check_reload(&expected).is_ok());
+        reloaded.leafnodes.as_mut().unwrap().port = Some(7423);
+        assert!(reloaded.check_reload(&expected).is_err());
+        let mut changed_remote = expected.clone();
+        changed_remote.leafnodes.as_mut().unwrap().remotes[0].account = Some("other".into());
+        assert!(changed_remote.check_reload(&expected).is_err());
     }
 }
