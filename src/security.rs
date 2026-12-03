@@ -4,10 +4,12 @@ use crate::error::{ServerError, ServerResult};
 use crate::nkey;
 use crate::protocol::ConnectOptions;
 use crate::x509::{self, ClientCertIdentity, DistinguishedName};
+use ahash::AHashMap;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
 #[derive(Debug, Default, Deserialize)]
@@ -194,15 +196,312 @@ struct FileUser {
     publish: Permission,
     #[serde(default)]
     subscribe: Permission,
+    #[serde(default)]
+    allow_responses: Option<AllowResponsesConfig>,
 }
 fn global_account() -> String {
     "$G".into()
 }
 
+/// Default response-permission limits matching nats-server.
+const DEFAULT_RESPONSE_MAX: u64 = 1;
+const DEFAULT_RESPONSE_EXPIRES: Duration = Duration::from_secs(120);
+const REPLY_PRUNE_THRESHOLD: usize = 1024;
+const REPLY_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+enum AllowResponsesConfig {
+    Bool(bool),
+    Policy {
+        max: Option<i64>,
+        expires: Option<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for AllowResponsesConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = AllowResponsesConfig;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a boolean or an object with optional max and expires")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(AllowResponsesConfig::Bool(v))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut max = None;
+                let mut expires = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "max" => {
+                            if max.is_some() {
+                                return Err(serde::de::Error::duplicate_field("max"));
+                            }
+                            max = Some(map.next_value::<i64>()?);
+                        }
+                        "expires" => {
+                            if expires.is_some() {
+                                return Err(serde::de::Error::duplicate_field("expires"));
+                            }
+                            expires = Some(map.next_value::<String>()?);
+                        }
+                        other => {
+                            return Err(serde::de::Error::unknown_field(
+                                other,
+                                &["max", "expires"],
+                            ));
+                        }
+                    }
+                }
+                Ok(AllowResponsesConfig::Policy { max, expires })
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResponsePolicy {
+    /// Maximum number of responses allowed per received reply subject (`None` = unlimited).
+    pub max: Option<u64>,
+    /// Maximum age of a tracked reply subject (`None` = no expiration).
+    pub expires: Option<Duration>,
+}
+
+impl Default for ResponsePolicy {
+    fn default() -> Self {
+        Self {
+            max: Some(DEFAULT_RESPONSE_MAX),
+            expires: Some(DEFAULT_RESPONSE_EXPIRES),
+        }
+    }
+}
+
+impl AllowResponsesConfig {
+    fn into_policy(self) -> ServerResult<Option<ResponsePolicy>> {
+        match self {
+            Self::Bool(false) => Ok(None),
+            Self::Bool(true) => Ok(Some(ResponsePolicy::default())),
+            Self::Policy { max, expires } => {
+                let max = match max {
+                    None | Some(0) => Some(DEFAULT_RESPONSE_MAX),
+                    Some(n) if n > 0 => Some(n as u64),
+                    Some(_) => None,
+                };
+                let expires = match expires {
+                    None => Some(DEFAULT_RESPONSE_EXPIRES),
+                    Some(s) => match parse_go_duration(&s) {
+                        Some(ParsedDuration::Zero) => Some(DEFAULT_RESPONSE_EXPIRES),
+                        Some(ParsedDuration::Negative) => None,
+                        Some(ParsedDuration::Positive(d)) => Some(d),
+                        None => {
+                            return Err(ServerError::InvalidProtocol(
+                                "Invalid allow_responses expires duration".into(),
+                            ));
+                        }
+                    },
+                };
+                Ok(Some(ResponsePolicy { max, expires }))
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedDuration {
+    Zero,
+    Negative,
+    Positive(Duration),
+}
+
+/// Parse a Go `time.ParseDuration`-style string (`ns`, `us`/`µs`, `ms`, `s`, `m`, `h`).
+fn parse_go_duration(input: &str) -> Option<ParsedDuration> {
+    if input.is_empty() {
+        return None;
+    }
+    let (neg, mut s) = if let Some(rest) = input.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = input.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, input)
+    };
+    if s == "0" {
+        return Some(ParsedDuration::Zero);
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let mut total_nanos: u128 = 0;
+    while !s.is_empty() {
+        let num_end = s
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(s.len());
+        let num_str = &s[..num_end];
+        if num_str.is_empty() || num_str == "." {
+            return None;
+        }
+        s = &s[num_end..];
+        let unit_end = s
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(s.len());
+        let unit = &s[..unit_end];
+        s = &s[unit_end..];
+        let scale: u128 = match unit {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60 * 1_000_000_000,
+            "h" => 3600 * 1_000_000_000,
+            _ => return None,
+        };
+        let (int_part, frac_part) = match num_str.split_once('.') {
+            Some((a, b)) => {
+                if b.contains('.') {
+                    return None;
+                }
+                (a, b)
+            }
+            None => (num_str, ""),
+        };
+        let whole: u128 = if int_part.is_empty() {
+            0
+        } else {
+            int_part.parse().ok()?
+        };
+        let mut nanos = whole.checked_mul(scale)?;
+        if !frac_part.is_empty() {
+            // Compute fractional nanoseconds without floating point inaccuracy.
+            let mut frac_scale = scale;
+            for b in frac_part.bytes() {
+                if !b.is_ascii_digit() {
+                    return None;
+                }
+                frac_scale /= 10;
+                if frac_scale == 0 {
+                    break;
+                }
+                nanos = nanos.checked_add(u128::from(b - b'0') * frac_scale)?;
+            }
+        }
+        total_nanos = total_nanos.checked_add(nanos)?;
+    }
+    if total_nanos == 0 {
+        return Some(ParsedDuration::Zero);
+    }
+    if neg {
+        return Some(ParsedDuration::Negative);
+    }
+    let secs = u64::try_from(total_nanos / 1_000_000_000).ok()?;
+    let subsec_nanos = (total_nanos % 1_000_000_000) as u32;
+    Some(ParsedDuration::Positive(Duration::new(secs, subsec_nanos)))
+}
+
+#[derive(Debug)]
+struct ReplyGrant {
+    created: Instant,
+    used: u64,
+}
+
+#[derive(Debug)]
+struct ResponseState {
+    replies: AHashMap<String, ReplyGrant>,
+    since_prune: usize,
+    last_prune: Instant,
+}
+
+/// Per-connection dynamic reply-subject tracker for `allow_responses`.
+#[derive(Debug)]
+pub struct ResponseTracker {
+    policy: ResponsePolicy,
+    publish: Arc<Permission>,
+    state: Mutex<ResponseState>,
+}
+
+impl ResponseTracker {
+    pub fn new(policy: ResponsePolicy, publish: Arc<Permission>) -> Self {
+        Self {
+            policy,
+            publish,
+            state: Mutex::new(ResponseState {
+                replies: AHashMap::new(),
+                since_prune: 0,
+                last_prune: Instant::now(),
+            }),
+        }
+    }
+
+    /// Record a reply subject from a message delivered to this connection.
+    pub fn record(&self, reply: &str) {
+        if self.publish.permits(reply) {
+            return;
+        }
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        state.replies.insert(
+            reply.to_owned(),
+            ReplyGrant {
+                created: now,
+                used: 0,
+            },
+        );
+        state.since_prune += 1;
+        if state.since_prune >= REPLY_PRUNE_THRESHOLD
+            || now.saturating_duration_since(state.last_prune) >= REPLY_PRUNE_INTERVAL
+        {
+            let policy = self.policy;
+            state.replies.retain(|_, grant| {
+                let within_max = policy.max.is_none_or(|m| grant.used < m);
+                let within_ttl = policy
+                    .expires
+                    .is_none_or(|ttl| now.saturating_duration_since(grant.created) <= ttl);
+                within_max && within_ttl
+            });
+            state.since_prune = 0;
+            state.last_prune = now;
+        }
+    }
+
+    /// Authorize one response publish to `subject`, consuming a response slot if valid.
+    pub fn consume(&self, subject: &str) -> bool {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        let Some(grant) = state.replies.get_mut(subject) else {
+            return false;
+        };
+        if self
+            .policy
+            .expires
+            .is_some_and(|ttl| now.saturating_duration_since(grant.created) > ttl)
+        {
+            state.replies.remove(subject);
+            return false;
+        }
+        grant.used += 1;
+        if let Some(max) = self.policy.max {
+            if grant.used > max {
+                state.replies.remove(subject);
+                return false;
+            }
+            if grant.used == max {
+                state.replies.remove(subject);
+            }
+        }
+        true
+    }
+}
+
 pub struct Identity {
     pub account: String,
-    pub publish: Permission,
+    pub publish: Arc<Permission>,
     pub subscribe: Arc<SubscribePermission>,
+    pub allow_responses: Option<ResponsePolicy>,
 }
 enum Secret {
     PlainDigest([u8; 32]),
@@ -314,17 +613,29 @@ impl Security {
             }
             security.token = Some(Secret::from_configured(&token)?);
         }
-        for user in config.users {
+        for mut user in config.users {
             if user.account.is_empty() || !user.publish.validate() {
                 return Err(ServerError::InvalidProtocol(
                     "Invalid user or permission configuration".into(),
                 ));
             }
+            let allow_responses = user
+                .allow_responses
+                .take()
+                .map(AllowResponsesConfig::into_policy)
+                .transpose()?
+                .flatten();
+            if allow_responses.is_some() && user.publish.allow.is_none() {
+                // Match nats-server: enabling allow_responses without an explicit
+                // publish.allow turns off the blanket allow so only replies pass.
+                user.publish.allow = Some(Vec::new());
+            }
             let subscribe = SubscribePermission::from_raw(user.subscribe)?;
             let identity = Arc::new(Identity {
                 account: user.account,
-                publish: user.publish,
+                publish: Arc::new(user.publish),
                 subscribe: Arc::new(subscribe),
+                allow_responses,
             });
             match (user.user, user.password, user.nkey) {
                 (None, None, Some(encoded)) => {
@@ -1200,5 +1511,152 @@ users::
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn allow_responses_parses_across_formats_and_enforces_max_and_expiry() {
+        let json = r#"{"users": [
+            {"user": "unary", "password": "p", "subscribe": {"allow": ["svc.>"]}, "allow_responses": true},
+            {"user": "stream", "password": "p", "subscribe": {"allow": ["svc.>"]}, "allow_responses": {"max": 3, "expires": "50ms"}},
+            {"user": "unlimited", "password": "p", "publish": {"allow": ["metrics.>"]}, "allow_responses": {"max": -1, "expires": "-1s"}},
+            {"user": "disabled", "password": "p", "allow_responses": false}
+        ]}"#;
+        let toml = r#"
+[[users]]
+user = "unary"
+password = "p"
+subscribe = { allow = ["svc.>"] }
+allow_responses = true
+
+[[users]]
+user = "stream"
+password = "p"
+subscribe = { allow = ["svc.>"] }
+allow_responses = { max = 3, expires = "50ms" }
+
+[[users]]
+user = "unlimited"
+password = "p"
+publish = { allow = ["metrics.>"] }
+allow_responses = { max = -1, expires = "-1s" }
+
+[[users]]
+user = "disabled"
+password = "p"
+allow_responses = false
+"#;
+        let huml = r#"users::
+  - ::
+    user: "unary"
+    password: "p"
+    subscribe::
+      allow:: "svc.>"
+    allow_responses: true
+  - ::
+    user: "stream"
+    password: "p"
+    subscribe::
+      allow:: "svc.>"
+    allow_responses::
+      max: 3
+      expires: "50ms"
+  - ::
+    user: "unlimited"
+    password: "p"
+    publish::
+      allow:: "metrics.>"
+    allow_responses::
+      max: -1
+      expires: "-1s"
+  - ::
+    user: "disabled"
+    password: "p"
+    allow_responses: false
+"#;
+        let expected: FileConfig = Format::Json.parse(json.as_bytes()).unwrap();
+        assert_eq!(Format::Toml.parse(toml.as_bytes()), Some(expected));
+        let expected: FileConfig = Format::Json.parse(json.as_bytes()).unwrap();
+        assert_eq!(Format::Huml.parse(huml.as_bytes()), Some(expected));
+
+        let security = Security::from_bytes(json.as_bytes(), Format::Json).unwrap();
+        let unary = &security.users[0].identity;
+        assert_eq!(unary.allow_responses, Some(ResponsePolicy::default()));
+        // Omitted publish.allow is turned into empty allow when allow_responses is active.
+        assert!(!unary.publish.permits("anything"));
+
+        let stream = &security.users[1].identity;
+        assert_eq!(
+            stream.allow_responses,
+            Some(ResponsePolicy {
+                max: Some(3),
+                expires: Some(Duration::from_millis(50)),
+            })
+        );
+        let unlimited = &security.users[2].identity;
+        assert_eq!(
+            unlimited.allow_responses,
+            Some(ResponsePolicy {
+                max: None,
+                expires: None,
+            })
+        );
+        assert!(unlimited.publish.permits("metrics.cpu"));
+        assert!(!unlimited.publish.permits("_INBOX.1"));
+
+        let disabled = &security.users[3].identity;
+        assert_eq!(disabled.allow_responses, None);
+        assert!(disabled.publish.permits("anything"));
+
+        // Tracker enforces max count.
+        let tracker = ResponseTracker::new(
+            ResponsePolicy {
+                max: Some(2),
+                expires: Some(Duration::from_secs(10)),
+            },
+            unary.publish.clone(),
+        );
+        assert!(!tracker.consume("_INBOX.1"));
+        tracker.record("_INBOX.1");
+        assert!(tracker.consume("_INBOX.1"));
+        assert!(tracker.consume("_INBOX.1"));
+        assert!(!tracker.consume("_INBOX.1"));
+
+        // Tracker enforces expiration.
+        let expiring = ResponseTracker::new(
+            ResponsePolicy {
+                max: None,
+                expires: Some(Duration::from_millis(20)),
+            },
+            unary.publish.clone(),
+        );
+        expiring.record("_INBOX.2");
+        assert!(expiring.consume("_INBOX.2"));
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(!expiring.consume("_INBOX.2"));
+
+        // Invalid allow_responses configs fail startup.
+        for bad in [
+            r#"{"users":[{"user":"u","password":"p","allow_responses":{"expires":"not-a-dur"}}]}"#,
+            r#"{"users":[{"user":"u","password":"p","allow_responses":{"unknown":1}}]}"#,
+            r#"{"users":[{"user":"u","password":"p","allow_responses":"yes"}]}"#,
+        ] {
+            assert!(
+                Security::from_bytes(bad.as_bytes(), Format::Json).is_err(),
+                "{bad}"
+            );
+        }
+
+        // Go duration parser edge cases.
+        assert_eq!(
+            parse_go_duration("1h30m"),
+            Some(ParsedDuration::Positive(Duration::from_secs(5400)))
+        );
+        assert_eq!(
+            parse_go_duration("1.5s"),
+            Some(ParsedDuration::Positive(Duration::from_millis(1500)))
+        );
+        assert_eq!(parse_go_duration("0s"), Some(ParsedDuration::Zero));
+        assert_eq!(parse_go_duration("-1ms"), Some(ParsedDuration::Negative));
+        assert_eq!(parse_go_duration("10"), None);
     }
 }

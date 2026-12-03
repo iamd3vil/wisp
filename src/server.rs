@@ -7,7 +7,7 @@ use crate::heartbeat::Heartbeat;
 use crate::outbound::{self, CloseReason, Receiver, Sender};
 use crate::protocol::{self, ConnectOptions, ServerInfo}; // Add ServerCommand
 use crate::resources::{Lease, Resources};
-use crate::security::{Identity, Security};
+use crate::security::{Identity, ResponseTracker, Security};
 use crate::transport::{Reader, Writer};
 use bytes::{Bytes, BytesMut};
 use std::collections::HashMap;
@@ -369,6 +369,7 @@ impl<H: NatsServerHandler + Clone> NatsServer<H> {
                             security,
                             accounts,
                             identity: None,
+                            response_tracker: None,
                             authenticated: authenticated.clone(),
                             heartbeat: heartbeat.clone(),
                             id: client_id,
@@ -550,6 +551,7 @@ struct ClientConnectionLogic<H: NatsServerHandler> {
     security: Arc<Security>,
     accounts: Arc<HashMap<String, Arc<H>>>,
     identity: Option<Arc<Identity>>,
+    response_tracker: Option<Arc<ResponseTracker>>,
     authenticated: Arc<tokio::sync::Notify>,
     sender_to_writer: Sender,
 }
@@ -698,11 +700,13 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
         };
         let body =
             crate::transport::read_payload(&mut self.reader, &mut self.read_buffer, size).await?;
-        if self
-            .identity
-            .as_ref()
-            .is_some_and(|i| !i.publish.permits(subject))
-        {
+        if self.identity.as_ref().is_some_and(|i| {
+            !i.publish.permits(subject)
+                && !self
+                    .response_tracker
+                    .as_ref()
+                    .is_some_and(|tracker| tracker.consume(subject))
+        }) {
             return Err(ServerError::InvalidArgument {
                 command: "PUB".into(),
                 argument: format!("Permissions Violation for Publish to {subject}"),
@@ -788,6 +792,11 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                 self.handler = Arc::new((**handler).clone());
                 self.handler
                     .set_subscribe_permission(self.id, identity.subscribe.clone());
+                if let Some(policy) = identity.allow_responses {
+                    let tracker = Arc::new(ResponseTracker::new(policy, identity.publish.clone()));
+                    self.handler.set_response_tracker(self.id, tracker.clone());
+                    self.response_tracker = Some(tracker);
+                }
             }
             self.identity = identity;
             // Pass the sender clone to the handler
