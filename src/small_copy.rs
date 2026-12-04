@@ -222,6 +222,9 @@ pub fn copy_to_bytes_small(src: &[u8]) -> Bytes {
 
 /// Cursor writing directly into a [`ByteBuf`]'s pre-reserved spare capacity,
 /// updating the buffer's length once on [`SpareWriter::finish`].
+///
+/// Every write is bounds-checked against the reserved capacity, so an
+/// undersized reservation panics instead of writing past the buffer.
 pub struct SpareWriter<'a, B: ByteBuf> {
     buf: &'a mut B,
     dst: *mut u8,
@@ -247,9 +250,17 @@ impl<'a, B: ByteBuf> SpareWriter<'a, B> {
     }
 
     #[inline(always)]
+    fn reserve_bytes(&self, len: usize) {
+        assert!(
+            len <= self.cap - self.pos,
+            "SpareWriter reservation too small"
+        );
+    }
+
+    #[inline(always)]
     pub fn put_u8(&mut self, b: u8) {
-        debug_assert!(self.pos < self.cap);
-        // SAFETY: Caller reserved enough spare capacity for all writes before `finish`.
+        self.reserve_bytes(1);
+        // SAFETY: `reserve_bytes` checked the write fits in the reserved capacity.
         unsafe {
             *self.dst.add(self.pos) = b;
         }
@@ -258,8 +269,8 @@ impl<'a, B: ByteBuf> SpareWriter<'a, B> {
 
     #[inline(always)]
     pub fn put_crlf(&mut self) {
-        debug_assert!(self.pos + 2 <= self.cap);
-        // SAFETY: Caller reserved enough spare capacity for all writes before `finish`.
+        self.reserve_bytes(2);
+        // SAFETY: `reserve_bytes` checked the write fits in the reserved capacity.
         unsafe {
             *self.dst.add(self.pos) = b'\r';
             *self.dst.add(self.pos + 1) = b'\n';
@@ -270,8 +281,9 @@ impl<'a, B: ByteBuf> SpareWriter<'a, B> {
     #[inline]
     pub fn put_slice(&mut self, src: &[u8]) {
         let len = src.len();
-        debug_assert!(self.pos + len <= self.cap);
-        // SAFETY: Caller reserved enough spare capacity and `src` cannot alias `self.dst`.
+        self.reserve_bytes(len);
+        // SAFETY: `reserve_bytes` checked `len` bytes fit at `self.pos`, and `src`
+        // cannot alias `self.dst`.
         unsafe {
             copy_nonoverlapping_small(src.as_ptr(), self.dst.add(self.pos), len);
         }
@@ -284,17 +296,17 @@ impl<'a, B: ByteBuf> SpareWriter<'a, B> {
         if n < 10 {
             self.put_u8(b'0' + n as u8);
         } else if n < 100 {
-            debug_assert!(self.pos + 2 <= self.cap);
-            // SAFETY: Caller reserved enough spare capacity.
+            self.reserve_bytes(2);
+            // SAFETY: `reserve_bytes` checked the write fits in the reserved capacity.
             unsafe {
                 *self.dst.add(self.pos) = b'0' + (n / 10) as u8;
                 *self.dst.add(self.pos + 1) = b'0' + (n % 10) as u8;
             }
             self.pos += 2;
         } else if n < 1000 {
-            debug_assert!(self.pos + 3 <= self.cap);
+            self.reserve_bytes(3);
             let q = n / 10;
-            // SAFETY: Caller reserved enough spare capacity.
+            // SAFETY: `reserve_bytes` checked the write fits in the reserved capacity.
             unsafe {
                 *self.dst.add(self.pos) = b'0' + (q / 10) as u8;
                 *self.dst.add(self.pos + 1) = b'0' + (q % 10) as u8;
@@ -376,6 +388,16 @@ pub fn str_eq_small(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "SpareWriter reservation too small")]
+    fn spare_writer_panics_instead_of_overrunning_its_reservation() {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut w = SpareWriter::new(&mut buf, 4);
+        // The reservation may round up; write well past whatever was granted.
+        let cap = w.cap;
+        w.put_slice(&vec![b'x'; cap + 1]);
+    }
 
     fn pattern(len: usize, seed: u8) -> Vec<u8> {
         (0..len)
