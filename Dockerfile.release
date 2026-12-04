@@ -1,0 +1,12 @@
+# Release image: packages the glibc binary built by the Release workflow instead
+# of compiling it again. Build context is a directory holding that `wisp`.
+# distroless/cc provides glibc and libgcc and runs as a non-root user.
+FROM gcr.io/distroless/cc-debian12:nonroot
+
+COPY --chmod=755 wisp /usr/local/bin/wisp
+
+# Clients, cluster routes, leaf nodes, HTTP monitoring (enable it with
+# WISP_MONITOR_ADDR=0.0.0.0:8222).
+EXPOSE 4222 6222 7422 8222
+
+ENTRYPOINT ["/usr/local/bin/wisp"]

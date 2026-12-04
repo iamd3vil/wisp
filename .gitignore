@@ -21,3 +21,4 @@ perf.data*
 /profiling/compare/improvements/long/
 /profiling/compare/improvements/environment-before-shutdown-fix.json
 /profiling/compare/slow-consumer-policy/healthy/
+/dist

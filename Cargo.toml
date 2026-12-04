@@ -6,6 +6,13 @@ edition = "2024"
 [profile.release]
 debug = true
 
+# Release artifacts. `release` keeps debug info for profiling; this profile
+# strips it. No LTO: fat LTO measured slower on fan-out.
+[profile.dist]
+inherits = "release"
+debug = false
+strip = "symbols"
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 bytes = "1"
