@@ -36,9 +36,17 @@ fn command_slice(cmd: &ServerCommand, part: usize) -> Option<&[u8]> {
     match cmd {
         ServerCommand::Send(b)
         | ServerCommand::SendImmediate(b)
-        | ServerCommand::Frame { bytes: b, .. } => (part == 0).then_some(b.as_ref()),
-        ServerCommand::VectoredFrame(frame) => {
-            let m = frame.payloads.len();
+        | ServerCommand::Frame {
+            bytes: b,
+            vectored: None,
+            ..
+        } => (part == 0).then_some(b.as_ref()),
+        ServerCommand::Frame {
+            bytes: headers,
+            vectored: Some(parts),
+            ..
+        } => {
+            let m = parts.payloads.len();
             if part > 2 * m {
                 return None;
             }
@@ -47,22 +55,23 @@ fn command_slice(cmd: &ServerCommand, part: usize) -> Option<&[u8]> {
                 let start = if i == 0 {
                     0
                 } else {
-                    frame.header_ends[i - 1] as usize
+                    parts.header_ends[i - 1] as usize
                 };
                 if i < m {
-                    let end = frame.header_ends[i] as usize;
-                    Some(&frame.headers[start..end])
+                    let end = parts.header_ends[i] as usize;
+                    Some(&headers[start..end])
                 } else {
-                    Some(&frame.headers[start..])
+                    Some(&headers[start..])
                 }
             } else {
-                Some(frame.payloads[part / 2].as_ref())
+                Some(parts.payloads[part / 2].as_ref())
             }
         }
         ServerCommand::SendMessage { .. } => unreachable!(),
     }
 }
 
+#[inline(never)]
 async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     commands: &[ServerCommand],
@@ -152,28 +161,6 @@ async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
     .await
 }
 
-/// Run `fut` under `deadline`, allocating and registering a Tokio sleep timer
-/// only if `fut` returns `Pending` on its first poll.
-async fn with_lazy_deadline<F, T>(deadline: std::time::Duration, fut: F) -> Result<T, ()>
-where
-    F: std::future::Future<Output = T>,
-{
-    use std::task::Poll;
-    tokio::pin!(fut);
-    let mut sleep = None;
-    std::future::poll_fn(|cx| {
-        if let Poll::Ready(v) = fut.as_mut().poll(cx) {
-            return Poll::Ready(Ok(v));
-        }
-        let timer = sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(deadline)));
-        if timer.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Err(()));
-        }
-        Poll::Pending
-    })
-    .await
-}
-
 /// Batch only work already queued, with a byte and command bound. Never wait on
 /// a timer for a partial batch: that adds milliseconds to idle request/reply.
 pub(crate) async fn write_commands<W: AsyncWriteExt + Unpin>(
@@ -188,10 +175,8 @@ pub(crate) async fn write_commands<W: AsyncWriteExt + Unpin>(
         // Pre-encoded frames and vectored frames are written directly via
         // writev when supported, avoiding copying payloads into `buf`.
         let use_vectored = vectored
-            && commands.iter().all(|c| c.slice_count().is_some())
-            && (commands
-                .iter()
-                .any(|c| matches!(c, ServerCommand::VectoredFrame(_)))
+            && commands.iter().all(ServerCommand::is_preencoded)
+            && (commands.iter().any(ServerCommand::is_vectored_frame)
                 || (commands.len() > 1 && bytes >= commands.len() * 1024));
         let single = if !use_vectored {
             match commands.pop() {
@@ -214,7 +199,7 @@ pub(crate) async fn write_commands<W: AsyncWriteExt + Unpin>(
         }
         // A deadline covers the entire batch, including partial writes. On
         // timeout we close the connection; replaying a partial frame is unsafe.
-        match with_lazy_deadline(rx.write_deadline(), async {
+        match tokio::time::timeout(rx.write_deadline(), async {
             if use_vectored {
                 write_all_vectored(&mut writer, &commands).await?;
             } else {

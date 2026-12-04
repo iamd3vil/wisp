@@ -1240,14 +1240,15 @@ impl ClientHandler {
 
     /// Single-lock fast path for unpressured plain publications whose subject
     /// hits the connection's last-dispatch slot and targets either one route
-    /// or one local subscriber. Returns `Some(payload)` to fall back.
+    /// or one local subscriber. Returns `None` if handled, or
+    /// `Some(matched_lease)` on fallback so fan-out avoids a second `local` lock.
     #[inline]
-    fn try_handle_pub_fast(
-        &self,
+    fn try_handle_pub_fast<'a>(
+        &'a self,
         client_id: u64,
-        subject: &str,
-        mut payload: Publication,
-    ) -> Option<Publication> {
+        subject: &'a str,
+        payload: &mut Publication,
+    ) -> Option<Option<PlanLease<'a>>> {
         let body_len = payload.body.len() as u64;
         let is_remote = payload.origin.is_remote();
         let is_route_origin = payload.origin.is_route();
@@ -1258,39 +1259,95 @@ impl ClientHandler {
             stall_budget,
             pending,
         } = &mut *local;
-        let Some(plan) = last_dispatch.as_ref().and_then(|last| {
-            (last.generation == generation && last.subject == subject)
-                .then_some(last.plan.as_deref())
-                .flatten()
-        }) else {
-            return Some(payload);
+        let Some(last) = last_dispatch
+            .as_mut()
+            .filter(|last| last.generation == generation && last.subject == subject)
+        else {
+            return Some(None);
         };
-        if !plan.queues.is_empty() || !plan.leaves.is_empty() {
-            return Some(payload);
+        let Some(plan) = last.plan.as_deref() else {
+            return Some(None);
+        };
+        let single_route = !is_route_origin
+            && plan.queues.is_empty()
+            && plan.leaves.is_empty()
+            && plan.broadcast.is_empty()
+            && plan.routes.len() == 1;
+        let single_local = !single_route
+            && plan.queues.is_empty()
+            && plan.leaves.is_empty()
+            && plan.broadcast.len() == 1
+            && (is_route_origin || plan.routes.is_empty());
+        if !single_route && !single_local {
+            let plan = last.plan.take();
+            return Some(Some(PlanLease {
+                handler: self,
+                subject,
+                generation,
+                plan,
+                from_slot: true,
+            }));
         }
         let mut remove_ids = (None::<u64>, None::<u64>);
-        let (delivered, delivered_bytes, client_delivered, client_delivered_bytes) =
-            if !is_route_origin && plan.broadcast.is_empty() && plan.routes.len() == 1 {
-                let route = &plan.routes[0];
-                let plain = route
-                    .plain
-                    .as_ref()
-                    .is_some_and(|sub| sub.active.load(Ordering::Acquire));
-                if !plain {
-                    (0, 0, 0, 0)
+        let (delivered, delivered_bytes, client_delivered, client_delivered_bytes) = if single_route
+        {
+            let route = &plan.routes[0];
+            let plain = route
+                .plain
+                .as_ref()
+                .is_some_and(|sub| sub.active.load(Ordering::Acquire));
+            if !plain {
+                (0, 0, 0, 0)
+            } else {
+                if !pending.recipient.as_ref().is_some_and(
+                    |r| matches!(r, Recipient::Route(held) if held.same_channel(&route.sender)),
+                ) {
+                    if let Err(Some(id)) = pending.flush() {
+                        remove_ids.0 = Some(id);
+                    }
+                    pending.recipient = Some(Recipient::Route(route.sender.clone()));
+                }
+                let body = std::mem::take(&mut payload.body);
+                pending
+                    .batch
+                    .push_message_bytes(&route.header, None, None, body);
+                let sent = if pending.batch.messages() < BATCH_MESSAGES
+                    && pending.batch.bytes() < BATCH_BYTES
+                {
+                    true
                 } else {
+                    match pending.flush() {
+                        Ok(()) => true,
+                        Err(id) => {
+                            remove_ids.1 = id;
+                            false
+                        }
+                    }
+                };
+                if sent {
+                    (1, body_len, 0, 0)
+                } else {
+                    (0, 0, 0, 0)
+                }
+            }
+        } else {
+            let dispatch = &plan.broadcast[0];
+            let sub = &dispatch.subscription;
+            match sub.reserve(client_id) {
+                None => (0, 0, 0, 0),
+                Some(last) => {
                     if !pending.recipient.as_ref().is_some_and(
-                        |r| matches!(r, Recipient::Route(held) if held.same_channel(&route.sender)),
+                        |r| matches!(r, Recipient::Subscriber(held) if Arc::ptr_eq(held, sub)),
                     ) {
                         if let Err(Some(id)) = pending.flush() {
                             remove_ids.0 = Some(id);
                         }
-                        pending.recipient = Some(Recipient::Route(route.sender.clone()));
+                        pending.recipient = Some(Recipient::Subscriber(sub.clone()));
                     }
                     let body = std::mem::take(&mut payload.body);
                     pending
                         .batch
-                        .push_message_bytes(&route.header, None, None, body);
+                        .push_message_bytes(&dispatch.header, None, None, body);
                     let sent = if pending.batch.messages() < BATCH_MESSAGES
                         && pending.batch.bytes() < BATCH_BYTES
                     {
@@ -1304,56 +1361,17 @@ impl ClientHandler {
                             }
                         }
                     };
+                    if last || !sent {
+                        remove_ids.1 = Some(sub.id);
+                    }
                     if sent {
-                        (1, body_len, 0, 0)
+                        (1, body_len, 1, body_len)
                     } else {
                         (0, 0, 0, 0)
                     }
                 }
-            } else if plan.broadcast.len() == 1 && (is_route_origin || plan.routes.is_empty()) {
-                let dispatch = &plan.broadcast[0];
-                let sub = &dispatch.subscription;
-                match sub.reserve(client_id) {
-                    None => (0, 0, 0, 0),
-                    Some(last) => {
-                        if !pending.recipient.as_ref().is_some_and(
-                            |r| matches!(r, Recipient::Subscriber(held) if Arc::ptr_eq(held, sub)),
-                        ) {
-                            if let Err(Some(id)) = pending.flush() {
-                                remove_ids.0 = Some(id);
-                            }
-                            pending.recipient = Some(Recipient::Subscriber(sub.clone()));
-                        }
-                        let body = std::mem::take(&mut payload.body);
-                        pending
-                            .batch
-                            .push_message_bytes(&dispatch.header, None, None, body);
-                        let sent = if pending.batch.messages() < BATCH_MESSAGES
-                            && pending.batch.bytes() < BATCH_BYTES
-                        {
-                            true
-                        } else {
-                            match pending.flush() {
-                                Ok(()) => true,
-                                Err(id) => {
-                                    remove_ids.1 = id;
-                                    false
-                                }
-                            }
-                        };
-                        if last || !sent {
-                            remove_ids.1 = Some(sub.id);
-                        }
-                        if sent {
-                            (1, body_len, 1, body_len)
-                        } else {
-                            (0, 0, 0, 0)
-                        }
-                    }
-                }
-            } else {
-                return Some(payload);
-            };
+            }
+        };
         stall_budget.metric_publications += 1;
         stall_budget.metric_bytes += body_len;
         stall_budget.metric_deliveries += delivered;
@@ -1636,18 +1654,20 @@ impl NatsServerHandler for ClientHandler {
         mut payload: Publication,
         _sender: &Sender,
     ) -> ServerResult<()> {
-        if reply_to.is_none()
+        let plan = if reply_to.is_none()
             && payload.header_len.is_none()
             && !payload.no_responders
             && self.resources.metrics.pressured.load(Ordering::Acquire) == 0
         {
-            match self.try_handle_pub_fast(client_id, subject, payload) {
+            match self.try_handle_pub_fast(client_id, subject, &mut payload) {
                 None => return Ok(()),
-                Some(returned) => payload = returned,
+                Some(Some(lease)) => lease,
+                Some(None) => self.dispatches(subject),
             }
-        }
+        } else {
+            self.dispatches(subject)
+        };
         let body_len = payload.body.len() as u64;
-        let plan = self.dispatches(subject);
         // A message from a route stops at routes (full mesh, one hop), but still
         // forwards to local subscribers and leafnodes. A message from a leaf
         // forwards to local subscribers, routes, and other leafnodes outside its
@@ -2181,7 +2201,7 @@ mod tests {
         loop {
             match rx.try_recv() {
                 Ok(ServerCommand::SendMessage { header_prefix, .. }) => headers.push(header_prefix),
-                Ok(cmd @ (ServerCommand::Frame { .. } | ServerCommand::VectoredFrame(_))) => {
+                Ok(cmd @ ServerCommand::Frame { .. }) => {
                     let mut encoded = Vec::new();
                     cmd.encode(&mut encoded);
                     let mut rest = &encoded[..];

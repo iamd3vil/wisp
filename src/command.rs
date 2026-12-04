@@ -1,27 +1,15 @@
 use bytes::Bytes;
 use std::sync::Arc;
 
-/// Pre-encoded headers interleaved with shared payload slices, written with
-/// `writev` without copying large payloads out of the input buffer.
+/// Interleaved payload slices for a `ServerCommand::Frame` whose headers live in
+/// `Frame::bytes` and whose payloads stay in their shared input chunks for `writev`.
 #[derive(Debug)]
-pub struct VectoredFrame {
-    /// Contiguous encoded headers: message `i`'s header is
-    /// `headers[prev..header_ends[i]]`, followed by `payloads[i]`. Every header
-    /// after the first begins with the previous message's trailing `\r\n`; the
-    /// final `\r\n` sits at `headers[last_end..]`.
-    pub headers: Bytes,
+pub struct VectoredParts {
+    /// Message `i`'s header is `headers[prev..header_ends[i]]`, followed by
+    /// `payloads[i]`. Every header after the first begins with the previous
+    /// message's trailing `\r\n`; the final `\r\n` sits at `headers[last_end..]`.
     pub header_ends: Vec<u32>,
     pub payloads: Vec<Bytes>,
-    pub wire_bytes: usize,
-    pub messages: usize,
-    pub payload_bytes: usize,
-}
-
-impl VectoredFrame {
-    #[inline]
-    pub fn slice_count(&self) -> usize {
-        self.payloads.len() * 2 + 1
-    }
 }
 
 /// Commands sent internally from handler/server logic to the client connection task.
@@ -47,14 +35,29 @@ pub enum ServerCommand {
         payload: Bytes,
     },
     /// Several complete message frames already encoded by a producer.
+    /// When `vectored` is `None`, `bytes` is one contiguous wire frame; when
+    /// `Some`, `bytes` holds the pre-encoded headers interleaved with
+    /// `vectored.payloads`.
     Frame {
         bytes: Bytes,
+        vectored: Option<Box<VectoredParts>>,
+        wire_bytes: usize,
         messages: usize,
         payload_bytes: usize,
     },
-    /// Several messages whose headers are pre-encoded and whose payloads stay
-    /// in their shared `Bytes` buffers for vectored writes.
-    VectoredFrame(Box<VectoredFrame>),
+}
+
+#[cold]
+#[inline(never)]
+fn encode_vectored(buf: &mut impl bytes::BufMut, headers: &[u8], parts: &VectoredParts) {
+    let mut start = 0usize;
+    for (end, payload) in parts.header_ends.iter().zip(&parts.payloads) {
+        let end = *end as usize;
+        buf.put_slice(&headers[start..end]);
+        buf.put_slice(payload);
+        start = end;
+    }
+    buf.put_slice(&headers[start..]);
 }
 
 impl ServerCommand {
@@ -67,19 +70,18 @@ impl ServerCommand {
                 buf.put_slice(&bytes);
                 true
             }
-            Self::Send(bytes) | Self::Frame { bytes, .. } => {
+            Self::Send(bytes) => {
                 buf.put_slice(&bytes);
                 false
             }
-            Self::VectoredFrame(frame) => {
-                let mut start = 0usize;
-                for (end, payload) in frame.header_ends.iter().zip(&frame.payloads) {
-                    let end = *end as usize;
-                    buf.put_slice(&frame.headers[start..end]);
-                    buf.put_slice(payload);
-                    start = end;
+            Self::Frame {
+                bytes, vectored, ..
+            } => {
+                if let Some(parts) = vectored {
+                    encode_vectored(buf, &bytes, &parts);
+                } else {
+                    buf.put_slice(&bytes);
                 }
-                buf.put_slice(&frame.headers[start..]);
                 false
             }
             Self::SendMessage {
@@ -102,34 +104,51 @@ impl ServerCommand {
         }
     }
 
-    /// The wire bytes of a command that is already encoded, or the command.
+    /// The wire bytes of a command that is already encoded as one contiguous
+    /// buffer, or the command itself.
     pub fn into_encoded(self) -> Result<Bytes, Self> {
         match self {
-            Self::Send(bytes) | Self::SendImmediate(bytes) | Self::Frame { bytes, .. } => Ok(bytes),
+            Self::Send(bytes)
+            | Self::SendImmediate(bytes)
+            | Self::Frame {
+                bytes,
+                vectored: None,
+                ..
+            } => Ok(bytes),
             other => Err(other),
         }
     }
 
-    /// Number of ready-to-write byte slices if this command needs no encoding.
+    /// Whether this command can be written directly via `writev` without
+    /// encoding into a scratch buffer.
     #[inline]
-    pub fn slice_count(&self) -> Option<usize> {
-        match self {
-            Self::Send(_) | Self::SendImmediate(_) | Self::Frame { .. } => Some(1),
-            Self::VectoredFrame(frame) => Some(frame.slice_count()),
-            Self::SendMessage { .. } => None,
-        }
+    pub fn is_preencoded(&self) -> bool {
+        !matches!(self, Self::SendMessage { .. })
+    }
+
+    /// Whether this command carries zero-copy vectored payloads.
+    #[inline]
+    pub fn is_vectored_frame(&self) -> bool {
+        matches!(
+            self,
+            Self::Frame {
+                vectored: Some(_),
+                ..
+            }
+        )
     }
 
     /// Protocol messages this command carries.
+    #[inline]
     pub fn messages(&self) -> usize {
         match self {
             Self::Frame { messages, .. } => *messages,
-            Self::VectoredFrame(frame) => frame.messages,
             _ => 1,
         }
     }
 
     /// Delivered message count and payload bytes (excludes protocol controls).
+    #[inline]
     pub fn delivery_stats(&self) -> (u64, u64) {
         match self {
             Self::Send(_) | Self::SendImmediate(_) => (0, 0),
@@ -139,17 +158,15 @@ impl ServerCommand {
                 payload_bytes,
                 ..
             } => (*messages as u64, *payload_bytes as u64),
-            Self::VectoredFrame(frame) => (frame.messages as u64, frame.payload_bytes as u64),
         }
     }
 
     /// Account for the complete encoded frame, including headers and CRLFs.
+    #[inline]
     pub fn wire_len(&self) -> usize {
         match self {
-            Self::Send(bytes) | Self::SendImmediate(bytes) | Self::Frame { bytes, .. } => {
-                bytes.len()
-            }
-            Self::VectoredFrame(frame) => frame.wire_bytes,
+            Self::Send(bytes) | Self::SendImmediate(bytes) => bytes.len(),
+            Self::Frame { wire_bytes, .. } => *wire_bytes,
             Self::SendMessage {
                 header_prefix,
                 reply_to,

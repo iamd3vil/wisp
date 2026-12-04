@@ -50,6 +50,11 @@ const HEADER_CHUNK: usize = 4 * 1024;
 /// Payloads at or above this size stay in their shared `Bytes` buffers and are
 /// written via `writev`, avoiding copying them into a contiguous frame.
 const ZERO_COPY_PAYLOAD_BYTES: usize = 512;
+/// Small flushed batches (below one quarter of a 64 KiB read chunk) are copied
+/// into exact-sized `Bytes` frames instead of pinning shared 64 KiB read chunks
+/// or 72 KiB producer frame chunks, bounding memory amplification to <= 4x when
+/// a slow subscriber is interleaved with fast subjects on the same publisher.
+const COMPACT_BATCH_BYTES: usize = 16 * 1024;
 
 /// Deliveries a producer has accepted locally but not yet handed to a
 /// recipient, already encoded as one wire frame (contiguous for small payloads,
@@ -357,21 +362,55 @@ impl Sender {
         let messages = std::mem::take(&mut batch.messages);
         let payload_bytes = std::mem::take(&mut batch.payload_bytes);
         let command = if batch.payloads.is_empty() {
+            let frame_bytes = if bytes < COMPACT_BATCH_BYTES {
+                let copy = bytes::Bytes::copy_from_slice(&batch.frame);
+                batch.frame.clear();
+                copy
+            } else {
+                batch.frame.split().freeze()
+            };
             ServerCommand::Frame {
-                bytes: batch.frame.split().freeze(),
+                bytes: frame_bytes,
+                vectored: None,
+                wire_bytes: bytes,
+                messages,
+                payload_bytes,
+            }
+        } else if bytes < COMPACT_BATCH_BYTES {
+            // Compact small interleaved/partial flushes into an exact-sized
+            // contiguous frame so they release shared 64 KiB read chunks.
+            let mut compact = bytes::BytesMut::with_capacity(bytes);
+            let mut start = 0usize;
+            for (&end, payload) in batch.header_ends.iter().zip(&batch.payloads) {
+                let end = end as usize;
+                compact.put_slice(&batch.frame[start..end]);
+                compact.put_slice(payload);
+                start = end;
+            }
+            compact.put_slice(&batch.frame[start..]);
+            compact.put_slice(b"\r\n");
+            batch.frame.clear();
+            batch.header_ends.clear();
+            batch.payloads.clear();
+            ServerCommand::Frame {
+                bytes: compact.freeze(),
+                vectored: None,
+                wire_bytes: bytes,
                 messages,
                 payload_bytes,
             }
         } else {
             batch.frame.put_slice(b"\r\n");
-            ServerCommand::VectoredFrame(Box::new(crate::command::VectoredFrame {
-                headers: batch.frame.split().freeze(),
-                header_ends: std::mem::take(&mut batch.header_ends),
-                payloads: std::mem::take(&mut batch.payloads),
+            ServerCommand::Frame {
+                bytes: batch.frame.split().freeze(),
+                vectored: Some(Box::new(crate::command::VectoredParts {
+                    header_ends: std::mem::take(&mut batch.header_ends),
+                    payloads: std::mem::take(&mut batch.payloads),
+                })),
                 wire_bytes: bytes,
                 messages,
                 payload_bytes,
-            }))
+            }
         };
         self.admit(bytes, messages, |queue| {
             queue.push_back(Queued { command, bytes })
@@ -1066,7 +1105,7 @@ mod tests {
         let mut batch = Batch::default();
         let p1 = bytes::Bytes::from(vec![b'a'; ZERO_COPY_PAYLOAD_BYTES]);
         let p1_ptr = p1.as_ptr();
-        let p2 = bytes::Bytes::from(vec![b'b'; 1024]);
+        let p2 = bytes::Bytes::from(vec![b'b'; 16 * 1024]);
         let p2_ptr = p2.as_ptr();
         let mut hpayload = b"NATS/1.0\r\n\r\n".to_vec();
         hpayload.resize(600, b'c');
@@ -1090,7 +1129,7 @@ mod tests {
             b"MSG foo 1 ",
             Some(b"inbox"),
             None,
-            &vec![b'b'; 1024],
+            &vec![b'b'; 16 * 1024],
         );
         let mut expected_h = b"NATS/1.0\r\n\r\n".to_vec();
         expected_h.resize(600, b'c');
@@ -1112,15 +1151,17 @@ mod tests {
         assert_eq!(cmd.messages(), 3);
         assert_eq!(
             cmd.delivery_stats(),
-            (3, (ZERO_COPY_PAYLOAD_BYTES + 1024 + 600) as u64)
+            (3, (ZERO_COPY_PAYLOAD_BYTES + 16 * 1024 + 600) as u64)
         );
         match &cmd {
-            ServerCommand::VectoredFrame(vf) => {
+            ServerCommand::Frame {
+                vectored: Some(vf), ..
+            } => {
                 assert_eq!(vf.payloads[0].as_ptr(), p1_ptr);
                 assert_eq!(vf.payloads[1].as_ptr(), p2_ptr);
                 assert_eq!(vf.payloads[2].as_ptr(), p3_ptr);
             }
-            other => panic!("expected VectoredFrame, got {other:?}"),
+            other => panic!("expected vectored Frame, got {other:?}"),
         }
         let mut out = Vec::new();
         cmd.encode(&mut out);
@@ -1132,7 +1173,7 @@ mod tests {
         let (tx, mut rx) = test_channel(16);
         let mut batch = Batch::default();
         let small1 = bytes::Bytes::from_static(b"tiny");
-        let large = bytes::Bytes::from(vec![b'L'; 700]);
+        let large = bytes::Bytes::from(vec![b'L'; 16 * 1024]);
         let small2 = bytes::Bytes::from_static(b"after");
         let empty = bytes::Bytes::new();
 
@@ -1155,11 +1196,44 @@ mod tests {
             Some((expected.len(), 4))
         );
         let cmd = drained.pop().unwrap();
-        assert!(matches!(cmd, ServerCommand::VectoredFrame(_)));
+        assert!(cmd.is_vectored_frame());
         assert_eq!(cmd.wire_len(), expected.len());
         let mut out = Vec::new();
         cmd.encode(&mut out);
         assert_eq!(out, expected);
+    }
+
+    #[tokio::test]
+    async fn small_flushed_batches_compact_to_avoid_pinning_large_chunks() {
+        let (tx, mut rx) = test_channel(16);
+        let mut batch = Batch::default();
+        // Slice 1 KiB out of a 64 KiB backing buffer; flushing a small batch
+        // (< COMPACT_BATCH_BYTES) must compact it so the 64 KiB backing buffer
+        // is not pinned by the queued frame.
+        let mut read_chunk = bytes::BytesMut::with_capacity(64 * 1024);
+        read_chunk.resize(1024, b'p');
+        let slice = read_chunk.split_to(1024).freeze();
+        let slice_ptr = slice.as_ptr();
+        batch.push_message_bytes(b"MSG slow 1 ", None, None, slice);
+        tx.try_send_batch(&mut batch).unwrap();
+
+        let mut drained = Vec::new();
+        rx.recv_batch(&mut drained, 65536).await.unwrap();
+        let cmd = drained.pop().unwrap();
+        assert!(!cmd.is_vectored_frame());
+        match &cmd {
+            ServerCommand::Frame {
+                bytes,
+                vectored: None,
+                ..
+            } => {
+                assert_ne!(bytes.as_ptr(), slice_ptr);
+                assert_eq!(bytes.len(), cmd.wire_len());
+            }
+            other => panic!("expected compacted Frame, got {other:?}"),
+        }
+        // Reclaiming the original read chunk now succeeds because no slice pins it.
+        assert!(read_chunk.try_reclaim(64 * 1024));
     }
 
     #[test]
