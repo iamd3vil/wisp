@@ -175,3 +175,8 @@ missing.
 Benchmark methodology, the cluster runner and the older optimization reports
 are in [profiling/bench/README.md](profiling/bench/README.md). Put new
 experiments under `profiling/local/`, which git ignores.
+
+## License
+
+Wisp is licensed under the [Apache License 2.0](LICENSE), the same license as
+`nats-server`.

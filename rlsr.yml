@@ -9,6 +9,7 @@ releases:
       algorithm: "sha256"
     additional_files:
       - "README.md"
+      - "LICENSE"
     builds:
       # glibc build: the recommended binary. Needs glibc 2.34 or newer.
       - command: "cargo build --locked --profile dist --target x86_64-unknown-linux-gnu"
