@@ -30,7 +30,8 @@ use crate::server::NatsServer;
 use tracing::Level;
 
 const SERVER_NAME: &str = "Wisp";
-const SERVER_VERSION: &str = "0.1.0";
+/// Reported in INFO and /varz; follows the crate version.
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[tokio::main]
 async fn main() -> ServerResult<()> {
