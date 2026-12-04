@@ -61,22 +61,22 @@ with plaintext connections and no authentication. Median throughput:
 
 | Workload | Wisp | nats-server |
 |---|---:|---:|
-| 1 publisher, 1 subscriber, 64 B | 8.36M msg/s | 5.77M msg/s |
-| 1 publisher, 1 subscriber, 1 KiB | 2.90M msg/s | 2.91M msg/s |
-| 8 publishers, 1 subscriber, 64 B, 100M messages | 8.04M msg/s | 5.66M msg/s |
-| 1 publisher, 1,000 subscribers, 128 B | 8.65M deliveries/s | 2.82M deliveries/s |
-| Request/reply round trip, p50 | 17.1 µs | 19.9 µs |
-| Two-node cluster, 64 B across the route | 6.77M msg/s | 4.55M msg/s |
-| Two-node cluster, 1 KiB across the route | 2.11M msg/s | 2.70M msg/s |
+| 1 publisher, 1 subscriber, 64 B | 8.39M msg/s | 5.57M msg/s |
+| 1 publisher, 1 subscriber, 1 KiB | 2.97M msg/s | 2.97M msg/s |
+| 8 publishers, 1 subscriber, 64 B, 100M messages | 8.02M msg/s | 5.57M msg/s |
+| 1 publisher, 1,000 subscribers, 128 B | 9.24M deliveries/s | 2.81M deliveries/s |
+| Request/reply round trip, p50 | 17.0 µs | 20.9 µs |
+| Two-node cluster, 64 B across the route | 7.88M msg/s | 4.50M msg/s |
+| Two-node cluster, 1 KiB across the route | 2.57M msg/s | 2.71M msg/s |
 
-In the 100M-message run Wisp used 18.8 CPU-seconds to nats-server's 37.9, and
-both peaked at 24 MiB. Wisp is 22% slower with 1 KiB messages across a route,
-though level with nats-server on one node. It also used twice the memory with
+In the 100M-message run Wisp used 18.4 CPU-seconds to nats-server's 38.8. In the
+1,000-subscriber run it used 84 CPU-seconds to nats-server's 269. Wisp is about
+5% slower with 1 KiB messages across a route, and used twice the memory with
 100,000 distinct subjects (47 MiB against 22 MiB).
 
 Most of these runs are bursts shorter than a second on one machine. They
 compare the two servers on that machine and say little about capacity on
-yours. The [full results](profiling/compare/2026-12-04-current/REPORT.md) cover
+yours. The [full results](profiling/compare/2026-12-04-route-batching/REPORT.md) cover
 every case along with CPU and memory. The
 [benchmark harness](profiling/bench/README.md) reproduces them.
 
@@ -121,14 +121,13 @@ The other limits, timeouts and the file key for each are in
 ## Delivery and slow consumers
 
 Each connection has an output queue that a writer task drains in batches of up
-to 64 KiB. When a subject has a single subscriber (or a single route), the
-publisher batches its messages into one frame and hands it over every 1,024
-messages or 64 KiB, or sooner when it runs out of input to read. Payloads under 512 bytes are copied into a contiguous buffer; payloads of 512
-bytes or more keep their headers in a separate buffer and leave the payload in
-its shared read-buffer chunk so the writer can flush them with `writev` without
-copying. Flushed batches smaller than 16 KiB are compacted into exact-sized
-buffers so small interleaved bursts do not pin 64 KiB read chunks or 72 KiB
-frame chunks. Fan-out and queue groups queue each delivery on its own. Frames a
+to 64 KiB. When a subject has a single subscriber, or a route is its only
+recipient, the publisher batches its messages into one frame and hands it over
+every 1,024 messages or 64 KiB, or sooner when it runs out of input to read.
+Payloads of 512 bytes or more are not copied; the writer sends them straight
+from the input buffer with `writev`. A frame under 16 KiB is copied into its own
+buffer before it is queued, so a slow subscriber can't keep large input buffers
+alive. Fan-out and queue groups queue each delivery on its own. Frames a
 publisher is still filling don't count against the subscriber's limits yet.
 
 Once a subscriber has half its limit queued, capped at 4 MiB or 32,768 messages,

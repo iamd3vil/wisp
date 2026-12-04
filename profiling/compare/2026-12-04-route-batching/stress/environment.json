@@ -1,0 +1,22 @@
+{
+  "versions": {
+    "wisp": {
+      "path": "/tmp/wisp-bench-bins/route1k",
+      "sha256": "63627b70788b542d24930df6b034503df5be9b990ff9a74009193834331d0e1a"
+    },
+    "nats-server": {
+      "path": "/tmp/wisp-bench-tools/nats-server",
+      "sha256": "81d6ed3650a68d4a27018a073eea60f1b39b0262f774b445661fff53add96756"
+    }
+  },
+  "bench_sha256": "152cb875b1bb302ea47c23e421acafaabd2991c146fa68fc036b8217725fb0b8",
+  "server_cpus": "0-3,8-11",
+  "client_cpus": "4-7,12-15",
+  "msgs": 100000000,
+  "subs": 1,
+  "pubs": 8,
+  "size": 64,
+  "repeats": 5,
+  "version_env": {},
+  "machine": "Linux hercules 7.0.0-44-generic #44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Tue Nov 10 20:33:11 UTC 2 x86_64 x86_64 x86_64 GNU/Linux"
+}

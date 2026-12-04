@@ -42,11 +42,11 @@ payloads. Any flushed batch smaller than 16 KiB is compacted into an exact-sized
 buffer before queueing so a slow subscriber interleaved with fast subjects does
 not pin whole 64 KiB read chunks or 72 KiB frame chunks (bounding chunk-pinning
 amplification on the batch path to at most 4×). Fan-out, queue-group, and
-no-responders deliveries admit directly,
-after any held deliveries, so each publisher's wire order is preserved. Held
-deliveries are not yet counted against the recipient's or the aggregate pending
-limits; one batch admission checks the whole frame against both caps, counting
-every message it carries, and closes the recipient if it does not fit.
+no-responders deliveries admit directly, after any held deliveries, so each
+publisher's wire order is preserved. Held deliveries are not yet counted against
+the recipient's or the aggregate pending limits; one batch admission checks the
+whole frame against both caps, counting every message it carries, and closes the
+recipient if it does not fit.
 
 Because a frame costs the recipient only its protocol bytes, a deep backlog no
 longer needs a queue entry per message. The default pending-message limit is

@@ -1,0 +1,34 @@
+{
+  "server_cpus": "0-3,8-11",
+  "client_cpus": "4-7,12-15",
+  "nats_version": "nats-server: v2.14.6",
+  "wisp_sha256": "63627b70788b542d24930df6b034503df5be9b990ff9a74009193834331d0e1a",
+  "bench_sha256": "152cb875b1bb302ea47c23e421acafaabd2991c146fa68fc036b8217725fb0b8",
+  "source_sha256": {
+    "src/metrics.rs": "bd7ffa950b3b9b16e16f2566565966734861098089f87a7197eafe033be356f7",
+    "src/x509.rs": "ddc01f378cd8a97ee00c8c1f9929e7a544f9ba26e76e78ae28df80c04a267272",
+    "src/cluster.rs": "b25ea8b5dfc48e0c91c07834f82f08168349de47c5ca92b3afe871d55ba15219",
+    "src/config.rs": "f64e9f76ab47342f1a01c913f0461fd66f4c256f9b318437510d4013b9685bd4",
+    "src/server.rs": "22a370ee8b2f5eea4b8d3b80dcbbeea36b7fb77af32460c95432e5a2f7189785",
+    "src/nkey.rs": "db324ac4c55ec19ede0591600065b1eb7ed0b43abbdd0e73ba05ce425e455769",
+    "src/security.rs": "75cd457b624d302f6774eb81b8b666c4ec0777babd10dd82f4d5b181ec748851",
+    "src/leafnode.rs": "52a9d9c57e1c9885c8769de11b88ce35361c99b8a1e656a169af2d810fb07c20",
+    "src/monitoring.rs": "1e6da871fad1b92db8c96f3b79993bacf44c24efbd59ef6bdae40e176bd3cb72",
+    "src/protocol.rs": "7d0edd87462b2afb49a222cada0087546852ee7f8504997b0252d15ba2f76086",
+    "src/config_format.rs": "149a5ee148a54cad1641683b09b69d579c1d3396c10c9aee20e8bd1651380201",
+    "src/handler.rs": "1a3602107a47f16cb91b417191df7a0e192abec5556bb48a1f8788bd125b605d",
+    "src/error.rs": "32f15a56696b12265b39f4c030f22a5b7d5d17c18b3f3367e1d359b3ad48ba57",
+    "src/dispatch_cache.rs": "6c4af95b9e35f21856248d0d3493960fc41765fedc5ffc2d42886f1045d098e1",
+    "src/heartbeat.rs": "5d17aa39bbc39313ee7097e7399ccb6ad751affda88af15b2534cfbea844be97",
+    "src/command.rs": "96a176e2910182b6167a4d75e475aed9635d76dd6f6eadafe15d7a6a56426d32",
+    "src/resources.rs": "b912f238320c12426431eb267460033777a223ba6febdf8d1092ec6e03ca01df",
+    "src/monitor_state.rs": "3f36292ade7d973d13710cd867eacfc96eeaa570f27561441f7aba7536ec75ed",
+    "src/outbound.rs": "1221de751b007701f66c61bde5ea2e28d1a0b9c399173f309a05aacbe0a39988",
+    "src/main.rs": "a085829e5391311a12f89391647fbce9afc814cebd38e6fa54b781342af12b5d",
+    "src/transport.rs": "209f1c2960181ea2b898654db55d5302ce7c0eddafc5873f60c519600e2b3f8c"
+  },
+  "overrides": {
+    "WISP_BIN": "/tmp/wisp-bench-bins/route1k"
+  },
+  "msgs_multiplier": "1"
+}
