@@ -31,6 +31,149 @@ pub(crate) fn generate_client_id() -> u64 {
     NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+#[inline]
+fn command_slice(cmd: &ServerCommand, part: usize) -> Option<&[u8]> {
+    match cmd {
+        ServerCommand::Send(b)
+        | ServerCommand::SendImmediate(b)
+        | ServerCommand::Frame { bytes: b, .. } => (part == 0).then_some(b.as_ref()),
+        ServerCommand::VectoredFrame(frame) => {
+            let m = frame.payloads.len();
+            if part > 2 * m {
+                return None;
+            }
+            if part.is_multiple_of(2) {
+                let i = part / 2;
+                let start = if i == 0 {
+                    0
+                } else {
+                    frame.header_ends[i - 1] as usize
+                };
+                if i < m {
+                    let end = frame.header_ends[i] as usize;
+                    Some(&frame.headers[start..end])
+                } else {
+                    Some(&frame.headers[start..])
+                }
+            } else {
+                Some(frame.payloads[part / 2].as_ref())
+            }
+        }
+        ServerCommand::SendMessage { .. } => unreachable!(),
+    }
+}
+
+async fn write_all_vectored<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    commands: &[ServerCommand],
+) -> std::io::Result<()> {
+    const MAX_IOV: usize = 128;
+    let mut cmd_idx = 0usize;
+    let mut part_idx = 0usize;
+    let mut byte_off = 0usize;
+
+    std::future::poll_fn(|cx| {
+        use std::pin::Pin;
+        use std::task::Poll;
+        // Stack-only iovec array: lives only during this poll call so it adds
+        // zero bytes to the writer task's async state machine.
+        let mut iov = [std::io::IoSlice::new(&[]); MAX_IOV];
+        loop {
+            let mut n = 0usize;
+            let mut queued_bytes = 0usize;
+            let mut c = cmd_idx;
+            let mut p = part_idx;
+            let mut off = byte_off;
+            while c < commands.len() && n < MAX_IOV {
+                match command_slice(&commands[c], p) {
+                    Some(slice) => {
+                        let rem = &slice[off..];
+                        if !rem.is_empty() {
+                            iov[n] = std::io::IoSlice::new(rem);
+                            queued_bytes += rem.len();
+                            n += 1;
+                        }
+                        p += 1;
+                        off = 0;
+                    }
+                    None => {
+                        c += 1;
+                        p = 0;
+                        off = 0;
+                    }
+                }
+            }
+            if n == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            match Pin::new(&mut *writer).poll_write_vectored(cx, &iov[..n]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole vectored buffer",
+                    )));
+                }
+                Poll::Ready(Ok(mut written)) => {
+                    if written == queued_bytes {
+                        cmd_idx = c;
+                        part_idx = p;
+                        byte_off = off;
+                        continue;
+                    }
+                    while written > 0 {
+                        let slice = command_slice(&commands[cmd_idx], part_idx)
+                            .expect("written bytes cannot exceed queued slices");
+                        let avail = slice.len() - byte_off;
+                        if avail == 0 {
+                            part_idx += 1;
+                            byte_off = 0;
+                        } else if written >= avail {
+                            written -= avail;
+                            part_idx += 1;
+                            byte_off = 0;
+                        } else {
+                            byte_off += written;
+                            written = 0;
+                        }
+                        while cmd_idx < commands.len()
+                            && command_slice(&commands[cmd_idx], part_idx).is_none()
+                        {
+                            cmd_idx += 1;
+                            part_idx = 0;
+                            byte_off = 0;
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await
+}
+
+/// Run `fut` under `deadline`, allocating and registering a Tokio sleep timer
+/// only if `fut` returns `Pending` on its first poll.
+async fn with_lazy_deadline<F, T>(deadline: std::time::Duration, fut: F) -> Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    use std::task::Poll;
+    tokio::pin!(fut);
+    let mut sleep = None;
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(v) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Ok(v));
+        }
+        let timer = sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(deadline)));
+        if timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(()));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 /// Batch only work already queued, with a byte and command bound. Never wait on
 /// a timer for a partial batch: that adds milliseconds to idle request/reply.
 pub(crate) async fn write_commands<W: AsyncWriteExt + Unpin>(
@@ -40,27 +183,44 @@ pub(crate) async fn write_commands<W: AsyncWriteExt + Unpin>(
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(threshold.min(1024 * 1024));
     let mut commands = Vec::new();
+    let vectored = writer.is_write_vectored();
     while let Some((bytes, messages)) = rx.recv_batch(&mut commands, threshold).await {
-        // A batch that is one pre-encoded frame, the usual case under load,
-        // is written from its own buffer rather than copied into `buf`.
-        let single = match commands.pop() {
-            Some(command) if commands.is_empty() => {
-                command.into_encoded().map_err(|c| commands.push(c)).ok()
+        // Pre-encoded frames and vectored frames are written directly via
+        // writev when supported, avoiding copying payloads into `buf`.
+        let use_vectored = vectored
+            && commands.iter().all(|c| c.slice_count().is_some())
+            && (commands
+                .iter()
+                .any(|c| matches!(c, ServerCommand::VectoredFrame(_)))
+                || (commands.len() > 1 && bytes >= commands.len() * 1024));
+        let single = if !use_vectored {
+            match commands.pop() {
+                Some(command) if commands.is_empty() => {
+                    command.into_encoded().map_err(|c| commands.push(c)).ok()
+                }
+                Some(command) => {
+                    commands.push(command);
+                    None
+                }
+                None => None,
             }
-            Some(command) => {
-                commands.push(command);
-                None
-            }
-            None => None,
+        } else {
+            None
         };
-        for command in commands.drain(..) {
-            command.encode(&mut buf);
+        if !use_vectored {
+            for command in commands.drain(..) {
+                command.encode(&mut buf);
+            }
         }
-        let out: &[u8] = single.as_deref().unwrap_or(&buf);
         // A deadline covers the entire batch, including partial writes. On
         // timeout we close the connection; replaying a partial frame is unsafe.
-        match tokio::time::timeout(rx.write_deadline(), async {
-            writer.write_all(out).await?;
+        match with_lazy_deadline(rx.write_deadline(), async {
+            if use_vectored {
+                write_all_vectored(&mut writer, &commands).await?;
+            } else {
+                let out: &[u8] = single.as_deref().unwrap_or(&buf);
+                writer.write_all(out).await?;
+            }
             writer.flush().await
         })
         .await
@@ -75,6 +235,7 @@ pub(crate) async fn write_commands<W: AsyncWriteExt + Unpin>(
             }
         }
         rx.complete_batch(bytes, messages);
+        commands.clear();
         buf.clear();
     }
     writer.shutdown().await
@@ -741,6 +902,9 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
         {
             return None;
         }
+        if let Some((subject, size)) = protocol::try_parse_pub_simple(&line[4..]) {
+            return Some(Ok((subject, None, size)));
+        }
         Some(
             std::str::from_utf8(&line[4..])
                 .map_err(|_| ServerError::InvalidProtocol("Invalid UTF-8 PUB arguments".into()))
@@ -748,20 +912,30 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
         )
     }
 
-    async fn read_line(&mut self) -> ServerResult<Bytes> {
+    async fn read_line_into(&mut self, line_buf: &mut Vec<u8>) -> ServerResult<()> {
+        use bytes::Buf;
         let max_control_line = self.resources.settings.max_control_line;
         let handler = &self.handler;
-        crate::transport::read_line(
+        let len = crate::transport::read_line_len(
             &mut self.reader,
             &mut self.read_buffer,
             max_control_line,
             || handler.flush(),
         )
-        .await
+        .await?;
+        line_buf.clear();
+        line_buf.extend_from_slice(&self.read_buffer[..len]);
+        self.read_buffer.advance(len);
+        Ok(())
     }
 
     /// Processes incoming commands from the client's reader half.
     async fn process_incoming(&mut self) -> ServerResult<()> {
+        /// Cooperative yield bounds: keep readers from starving writers sitting
+        /// in this worker's LIFO slot for both small (message count) and large
+        /// (byte volume) payloads.
+        const YIELD_EVERY: usize = 1024;
+        const YIELD_BYTES: usize = 128 * 1024;
         if self.send_initial_info {
             let info = self.initial_info.to_wire_string()?;
             self.sender_to_writer
@@ -769,10 +943,12 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                 .await
                 .map_err(|_| ServerError::ClientDisconnected)?;
         }
-        let mut processed = 0;
+        let mut processed = 0usize;
+        let mut processed_bytes = 0usize;
+        let mut line_buf = Vec::with_capacity(256);
         loop {
-            let line = self.read_line().await?;
-            let line = line.strip_suffix(b"\n").unwrap_or(&line);
+            self.read_line_into(&mut line_buf).await?;
+            let line = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             // PUB dominates traffic: parse and validate its arguments once
             // instead of also running the generic splitter over the line.
@@ -795,6 +971,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
             }
             let result = if let Some(parsed) = fast_pub {
                 let (subject, reply, size) = parsed?;
+                processed_bytes += size;
                 self.publish(subject, reply, None, size).await
             } else {
                 self.handle_command_bytes(command, args).await
@@ -826,10 +1003,11 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
                 Err(e) => return Err(e),
             }
             processed += 1;
-            if processed == 1024 {
+            if processed == YIELD_EVERY || processed_bytes >= YIELD_BYTES {
                 self.handler.flush();
                 tokio::task::yield_now().await;
                 processed = 0;
+                processed_bytes = 0;
             }
         }
     }
@@ -1264,5 +1442,120 @@ mod tests {
             tx.try_send(ServerCommand::Send(Bytes::new())),
             Err(CloseReason::WriteDeadline)
         );
+    }
+
+    #[derive(Clone)]
+    struct VectoredShortWriter {
+        out: Arc<std::sync::Mutex<Vec<u8>>>,
+        vectored_calls: Arc<std::sync::atomic::AtomicUsize>,
+        max_per_call: usize,
+        pending_every: usize,
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl VectoredShortWriter {
+        fn new(max_per_call: usize, pending_every: usize) -> Self {
+            Self {
+                out: Arc::new(std::sync::Mutex::new(Vec::new())),
+                vectored_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_per_call,
+                pending_every,
+                polls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl AsyncWrite for VectoredShortWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let n = buf.len().min(self.max_per_call);
+            self.out.lock().unwrap().extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let poll = self.polls.fetch_add(1, Ordering::Relaxed);
+            if self.pending_every > 0 && poll.is_multiple_of(self.pending_every) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.vectored_calls.fetch_add(1, Ordering::Relaxed);
+            let mut remaining = self.max_per_call;
+            let mut written = 0usize;
+            let mut out = self.out.lock().unwrap();
+            for slice in bufs {
+                if remaining == 0 {
+                    break;
+                }
+                let take = slice.len().min(remaining);
+                out.extend_from_slice(&slice[..take]);
+                written += take;
+                remaining -= take;
+            }
+            Poll::Ready(Ok(written))
+        }
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_commands_vectored_frame_handles_short_writes_and_overflow_iov() {
+        // 80 messages => 161 slices (> MAX_IOV = 128), split by short partial writes
+        // and interspersed Poll::Pending wakeups.
+        let (tx, mut rx) = outbound::test_channel(1024);
+        let mut batch = outbound::Batch::default();
+        let mut expected = Vec::new();
+        for i in 0..80u8 {
+            let payload = vec![b'A' + (i % 26); 600 + (i as usize % 7)];
+            crate::command::encode_message(&mut expected, b"MSG t 1 ", None, None, &payload);
+            batch.push_message_bytes(b"MSG t 1 ", None, None, Bytes::from(payload));
+        }
+        tx.try_send_batch(&mut batch).unwrap();
+        let pong = b"PONG\r\n";
+        expected.extend_from_slice(pong);
+        tx.try_send(ServerCommand::SendImmediate(Bytes::from_static(pong)))
+            .unwrap();
+        drop(tx);
+
+        let writer = VectoredShortWriter::new(37, 5);
+        write_commands(writer.clone(), &mut rx, 128 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(*writer.out.lock().unwrap(), expected);
+        assert!(writer.vectored_calls.load(Ordering::Relaxed) > 1);
+    }
+
+    #[tokio::test]
+    async fn write_commands_vectored_frame_falls_back_when_writer_not_vectored() {
+        let (tx, mut rx) = outbound::test_channel(64);
+        let mut batch = outbound::Batch::default();
+        let mut expected = Vec::new();
+        for i in 0..3u8 {
+            let payload = vec![b'0' + i; 512];
+            crate::command::encode_message(&mut expected, b"MSG a 1 ", None, None, &payload);
+            batch.push_message_bytes(b"MSG a 1 ", None, None, Bytes::from(payload));
+        }
+        tx.try_send_batch(&mut batch).unwrap();
+        drop(tx);
+
+        let writer = RecordingWriter::default();
+        write_commands(writer.clone(), &mut rx, 65536)
+            .await
+            .unwrap();
+        let bytes: Vec<_> = writer.0.lock().unwrap().iter().flatten().copied().collect();
+        assert_eq!(bytes, expected);
     }
 }

@@ -201,8 +201,149 @@ pub fn command_matches(command_bytes: &[u8], target: &[u8]) -> bool {
     command_bytes.eq_ignore_ascii_case(target)
 }
 
+/// Fast-path parser for plain ASCII `PUB <subject> <size>` without reply-to.
+/// Returns `None` if the line has non-ASCII bytes, wildcards, a reply-to, or
+/// unusual whitespace, so the caller falls back to full `parse_pub_args`.
+#[inline]
+pub fn try_parse_pub_simple(args: &[u8]) -> Option<(&str, usize)> {
+    let mut i = 0;
+    while i < args.len() && args[i] == b' ' {
+        i += 1;
+    }
+    let subj_start = i;
+    while i < args.len() {
+        let b = args[i];
+        if b == b' ' {
+            break;
+        }
+        if b >= 0x80 || b == b'*' || b == b'>' || b.is_ascii_whitespace() {
+            return None;
+        }
+        i += 1;
+    }
+    if i == subj_start || i >= args.len() {
+        return None;
+    }
+    let subj_end = i;
+    while i < args.len() && args[i] == b' ' {
+        i += 1;
+    }
+    if i >= args.len() {
+        return None;
+    }
+    let mut size = 0usize;
+    let mut digits = 0usize;
+    while i < args.len() {
+        let b = args[i];
+        if b.is_ascii_digit() {
+            size = size.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+            digits += 1;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    while i < args.len() && args[i] == b' ' {
+        i += 1;
+    }
+    if i != args.len() {
+        return None;
+    }
+    // SAFETY: all bytes in subj_start..subj_end were verified < 0x80 (valid ASCII/UTF-8).
+    let subject = std::str::from_utf8(&args[subj_start..subj_end]).ok()?;
+    Some((subject, size))
+}
+
+/// Fast-path parser for plain ASCII `RMSG <account> <subject> <size>` without
+/// reply-to or queue groups. Falls back to `parse_rmsg_args` otherwise.
+#[inline]
+pub fn try_parse_rmsg_simple(args: &[u8]) -> Option<(&str, &str, usize)> {
+    let mut i = 0;
+    while i < args.len() && args[i] == b' ' {
+        i += 1;
+    }
+    let acc_start = i;
+    while i < args.len() {
+        let b = args[i];
+        if b == b' ' {
+            break;
+        }
+        if b >= 0x80 || b.is_ascii_whitespace() {
+            return None;
+        }
+        i += 1;
+    }
+    if i == acc_start || i >= args.len() {
+        return None;
+    }
+    let acc_end = i;
+    while i < args.len() && args[i] == b' ' {
+        i += 1;
+    }
+    let subj_start = i;
+    let mut prev_dot = true;
+    while i < args.len() {
+        let b = args[i];
+        if b == b' ' {
+            break;
+        }
+        if b >= 0x80 || b == b'*' || b == b'>' || b.is_ascii_whitespace() {
+            return None;
+        }
+        if b == b'.' {
+            if prev_dot {
+                return None;
+            }
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+        i += 1;
+    }
+    if i == subj_start || prev_dot || i >= args.len() {
+        return None;
+    }
+    let subj_end = i;
+    while i < args.len() && args[i] == b' ' {
+        i += 1;
+    }
+    if i >= args.len() {
+        return None;
+    }
+    let mut size = 0usize;
+    let mut digits = 0usize;
+    while i < args.len() {
+        let b = args[i];
+        if b.is_ascii_digit() {
+            size = size.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+            digits += 1;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    while i < args.len() && args[i] == b' ' {
+        i += 1;
+    }
+    if i != args.len() {
+        return None;
+    }
+    let account = std::str::from_utf8(&args[acc_start..acc_end]).ok()?;
+    let subject = std::str::from_utf8(&args[subj_start..subj_end]).ok()?;
+    Some((account, subject, size))
+}
+
 /// Returns true if the subject contains wildcard tokens (`*` or `>`)
 pub fn subject_contains_wildcard(subject: &str) -> bool {
+    if memchr::memchr2(b'*', b'>', subject.as_bytes()).is_none() {
+        return false;
+    }
     subject.split('.').any(|token| token == "*" || token == ">")
 }
 
@@ -780,5 +921,73 @@ mod tests {
         assert_eq!(leaf_interest_frame("a.b", None, 0), "LS- a.b\r\n");
         assert_eq!(leaf_interest_frame("a.b", Some("q"), 2), "LS+ a.b q 2\r\n");
         assert_eq!(leaf_interest_frame("a.b", Some("q"), 0), "LS- a.b q\r\n");
+    }
+
+    #[test]
+    fn fast_pub_and_rmsg_parsers_match_full_parsers() {
+        for (input, expected) in [
+            ("foo 0", ("foo", 0)),
+            ("foo.bar.baz 1024", ("foo.bar.baz", 1024)),
+            ("  a.b   42  ", ("a.b", 42)),
+            ("$G.test 1048576", ("$G.test", 1_048_576)),
+        ] {
+            assert_eq!(try_parse_pub_simple(input.as_bytes()), Some(expected));
+            let (subj, reply, size) = parse_pub_args(input).unwrap();
+            assert_eq!((subj, reply, size), (expected.0, None, expected.1));
+        }
+        for fallback in [
+            "",
+            "foo",
+            "foo reply 10",
+            "foo.* 10",
+            "foo.> 10",
+            "foo\t10",
+            "foo 10 extra",
+            "foo -1",
+            "foo 99999999999999999999999999999",
+            "f\u{00e9}o 5",
+        ] {
+            assert_eq!(
+                try_parse_pub_simple(fallback.as_bytes()),
+                None,
+                "{fallback}"
+            );
+        }
+
+        for (input, expected) in [
+            ("$G foo 0", ("$G", "foo", 0)),
+            ("$G a.b.c 1024", ("$G", "a.b.c", 1024)),
+            ("  acct   bench.1k   1024  ", ("acct", "bench.1k", 1024)),
+        ] {
+            assert_eq!(try_parse_rmsg_simple(input.as_bytes()), Some(expected));
+            let parsed = parse_rmsg_args(input, false).unwrap();
+            assert_eq!(
+                (parsed.account, parsed.subject, parsed.reply, parsed.size),
+                (expected.0, expected.1, None, expected.2)
+            );
+            assert!(parsed.queues.is_empty());
+        }
+        for fallback in [
+            "",
+            "$G foo",
+            "$G foo reply 10",
+            "$G foo | q1 10",
+            "$G foo + inbox q1 10",
+            "$G foo.* 10",
+            "$G foo.> 10",
+            "$G foo..bar 10",
+            "$G .foo 10",
+            "$G foo. 10",
+            "$G\tfoo 10",
+            "$G foo 10 extra",
+            "$G foo 99999999999999999999999999999",
+            "$G f\u{00e9}o 5",
+        ] {
+            assert_eq!(
+                try_parse_rmsg_simple(fallback.as_bytes()),
+                None,
+                "{fallback}"
+            );
+        }
     }
 }

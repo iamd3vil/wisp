@@ -46,8 +46,9 @@ fn reconnect_delay() -> Duration {
     RECONNECT_DELAY + Duration::from_millis(random % RECONNECT_JITTER_MS)
 }
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Route commands processed between cooperative yields.
+/// Route commands or payload bytes processed between cooperative yields.
 const YIELD_EVERY: usize = 1024;
+const YIELD_BYTES: usize = 128 * 1024;
 /// Discovered (gossiped) routes are retried this many times, then forgotten
 /// until a peer gossips them again.
 const IMPLICIT_ATTEMPTS: u32 = 3;
@@ -917,23 +918,27 @@ impl<H: NatsServerHandler + Clone, R: AsyncRead + Unpin> Session<'_, H, R> {
     }
 
     async fn process(&mut self) -> ServerResult<()> {
+        use bytes::Buf;
         if self.solicited.is_some() {
             self.send(self.cluster.connect_frame(self.encrypted))?;
         }
         self.send(self.cluster.info())?;
-        let mut processed = 0;
+        let mut processed = 0usize;
+        let mut processed_bytes = 0usize;
+        let mut line_buf = Vec::with_capacity(256);
         loop {
             // As on client connections: hand held deliveries over and yield
             // periodically. A writer this task wakes waits in its worker's
             // LIFO slot, which other workers cannot steal, so a route that
             // never runs dry would otherwise starve the writers it feeds.
             processed += 1;
-            if processed == YIELD_EVERY {
+            if processed == YIELD_EVERY || processed_bytes >= YIELD_BYTES {
                 processed = 0;
+                processed_bytes = 0;
                 self.flush();
                 tokio::task::yield_now().await;
             }
-            let line = crate::transport::read_line(
+            let len = crate::transport::read_line_len(
                 &mut self.reader,
                 &mut self.buffer,
                 self.settings.max_control_line,
@@ -944,14 +949,35 @@ impl<H: NatsServerHandler + Clone, R: AsyncRead + Unpin> Session<'_, H, R> {
                 },
             )
             .await?;
-            let line = line.strip_suffix(b"\n").unwrap_or(&line);
+            line_buf.clear();
+            line_buf.extend_from_slice(&self.buffer[..len]);
+            self.buffer.advance(len);
+            let line = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let (command, args) = protocol::parse_command_line_bytes(line)?;
-            let args = std::str::from_utf8(args)
-                .map_err(|_| ServerError::InvalidProtocol("Invalid UTF-8 arguments".into()))?;
             // An accepted route must authenticate before anything is acted on.
             let requires_connect =
                 self.cluster.auth.is_some() && self.solicited.is_none() && !self.authenticated;
+            if !requires_connect
+                && line.len() >= 5
+                && line[..4].eq_ignore_ascii_case(b"RMSG")
+                && line[4].is_ascii_whitespace()
+            {
+                if let Some((account, subject, size)) = protocol::try_parse_rmsg_simple(&line[5..])
+                {
+                    processed_bytes += self
+                        .routed_message_parts(account, subject, None, &[], None, size)
+                        .await?;
+                } else {
+                    let args = std::str::from_utf8(&line[5..]).map_err(|_| {
+                        ServerError::InvalidProtocol("Invalid UTF-8 arguments".into())
+                    })?;
+                    processed_bytes += self.routed_message(args, false).await?;
+                }
+                continue;
+            }
+            let (command, args) = protocol::parse_command_line_bytes(line)?;
+            let args = std::str::from_utf8(args)
+                .map_err(|_| ServerError::InvalidProtocol("Invalid UTF-8 arguments".into()))?;
             if requires_connect
                 && !command.eq_ignore_ascii_case(b"CONNECT")
                 && !command.eq_ignore_ascii_case(b"PING")
@@ -964,7 +990,7 @@ impl<H: NatsServerHandler + Clone, R: AsyncRead + Unpin> Session<'_, H, R> {
             // nats-server routes header messages as HMSG, not HRMSG.
             let routed_headers = command.eq_ignore_ascii_case(b"HMSG");
             if routed_headers || command.eq_ignore_ascii_case(b"RMSG") {
-                self.routed_message(args, routed_headers).await?;
+                processed_bytes += self.routed_message(args, routed_headers).await?;
                 continue;
             }
             self.stats
@@ -1189,16 +1215,35 @@ impl<H: NatsServerHandler + Clone, R: AsyncRead + Unpin> Session<'_, H, R> {
         }
     }
 
-    async fn routed_message(&mut self, args: &str, headers: bool) -> ServerResult<()> {
+    async fn routed_message(&mut self, args: &str, headers: bool) -> ServerResult<usize> {
         let parsed = protocol::parse_rmsg_args(args, headers)?;
-        if parsed.size > self.settings.max_payload {
+        self.routed_message_parts(
+            parsed.account,
+            parsed.subject,
+            parsed.reply,
+            &parsed.queues,
+            parsed.header_len,
+            parsed.size,
+        )
+        .await
+    }
+
+    async fn routed_message_parts(
+        &mut self,
+        account: &str,
+        subject: &str,
+        reply: Option<&str>,
+        queues_slice: &[&str],
+        header_len: Option<usize>,
+        size: usize,
+    ) -> ServerResult<usize> {
+        if size > self.settings.max_payload {
             return Err(ServerError::InvalidProtocol(
                 "Maximum Payload Violation".into(),
             ));
         }
-        let body =
-            crate::transport::read_payload(&mut self.reader, &mut self.buffer, parsed.size).await?;
-        if let Some(n) = parsed.header_len {
+        let body = crate::transport::read_payload(&mut self.reader, &mut self.buffer, size).await?;
+        if let Some(n) = header_len {
             protocol::validate_headers(&body[..n])?;
         }
         // A superseded connection still delivers what the peer sent on it.
@@ -1211,40 +1256,35 @@ impl<H: NatsServerHandler + Clone, R: AsyncRead + Unpin> Session<'_, H, R> {
             .metrics
             .routed_messages
             .fetch_add(1, Ordering::Relaxed);
-        if !self.publishers.contains_key(parsed.account) {
-            let Some(shared) = self.accounts.get(parsed.account) else {
-                debug!(
-                    account = parsed.account,
-                    "Dropping routed message for unknown account"
-                );
-                return Ok(());
+        let handler = if let Some(handler) = self.publishers.get(account) {
+            handler
+        } else {
+            let Some(shared) = self.accounts.get(account) else {
+                debug!(account, "Dropping routed message for unknown account");
+                return Ok(size);
             };
             let cloned = (*shared).clone();
             cloned.attach_stats(self.stats.clone());
-            self.publishers.insert(parsed.account.to_owned(), cloned);
-        }
-        let handler = &self.publishers[parsed.account];
+            self.publishers.entry(account.to_owned()).or_insert(cloned)
+        };
+        let queues = if queues_slice.is_empty() {
+            Vec::new()
+        } else {
+            queues_slice
+                .iter()
+                .map(|q| Bytes::copy_from_slice(q.as_bytes()))
+                .collect()
+        };
         let publication = Publication {
             body,
-            header_len: parsed.header_len,
+            header_len,
             no_responders: false,
-            origin: crate::command::Origin::Route(
-                parsed
-                    .queues
-                    .iter()
-                    .map(|q| Bytes::copy_from_slice(q.as_bytes()))
-                    .collect(),
-            ),
+            origin: crate::command::Origin::Route(queues),
         };
         handler
-            .handle_pub(
-                route_id,
-                parsed.subject,
-                parsed.reply,
-                publication,
-                &self.sender,
-            )
-            .await
+            .handle_pub(route_id, subject, reply, publication, &self.sender)
+            .await?;
+        Ok(size)
     }
 }
 

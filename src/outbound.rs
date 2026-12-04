@@ -45,15 +45,25 @@ struct Queued {
 /// Allocation unit for producer frames: one full batch plus headroom for the
 /// message that crosses the 64 KiB flush threshold.
 const FRAME_CHUNK: usize = 72 * 1024;
+/// Allocation unit for header-only buffers when payloads stay zero-copy.
+const HEADER_CHUNK: usize = 4 * 1024;
+/// Payloads at or above this size stay in their shared `Bytes` buffers and are
+/// written via `writev`, avoiding copying them into a contiguous frame.
+const ZERO_COPY_PAYLOAD_BYTES: usize = 512;
 
 /// Deliveries a producer has accepted locally but not yet handed to a
-/// recipient, already encoded as one contiguous wire frame. One admission then
-/// moves the whole frame, so many publications share a single reservation,
-/// critical section, queue entry, and writer wake-up, and a backlog costs the
-/// recipient its protocol bytes rather than a queue entry per message.
+/// recipient, already encoded as one wire frame (contiguous for small payloads,
+/// or pre-encoded headers paired with shared `Bytes` payloads for larger ones).
+/// One admission then moves the whole frame, so many publications share a
+/// single reservation, critical section, queue entry, and writer wake-up, and
+/// a backlog costs the recipient its protocol bytes rather than a queue entry
+/// per message.
 #[derive(Debug, Default)]
 pub struct Batch {
     frame: bytes::BytesMut,
+    header_ends: Vec<u32>,
+    payloads: Vec<bytes::Bytes>,
+    wire_bytes: usize,
     messages: usize,
     payload_bytes: usize,
 }
@@ -63,35 +73,96 @@ impl Batch {
     pub fn push(&mut self, command: ServerCommand) {
         let (_, payload) = command.delivery_stats();
         command.encode(&mut self.frame);
+        self.wire_bytes = self.frame.len();
         self.messages += 1;
         self.payload_bytes += payload as usize;
     }
-    /// Encode a message from borrowed parts, so batching never touches the
-    /// shared refcounts of a subscription header or an input chunk.
-    pub fn push_message(
+    /// Encode a message into this batch. Small payloads are copied into one
+    /// contiguous wire buffer; larger payloads stay in `payload` and are
+    /// interleaved with pre-encoded headers for `writev`.
+    pub fn push_message_bytes(
         &mut self,
         header_prefix: &[u8],
         reply_to: Option<&[u8]>,
         header_len: Option<usize>,
-        payload: &[u8],
+        payload: bytes::Bytes,
     ) {
-        // Upper bound: H, prefix, reply and space, two sizes, CRLFs, payload.
-        let needed = header_prefix.len() + reply_to.map_or(0, |r| r.len() + 1) + 48 + payload.len();
-        if self.frame.capacity() - self.frame.len() < needed {
-            // Grow in whole chunks: frames split off a chunk keep sharing its
-            // remainder, where doubling from empty reallocated and copied the
-            // partial frame several times per batch.
-            self.frame.reserve(needed.max(FRAME_CHUNK));
+        use bytes::BufMut;
+        let plen = payload.len();
+        if plen < ZERO_COPY_PAYLOAD_BYTES && self.payloads.is_empty() {
+            // Upper bound: H, prefix, reply and space, two sizes, CRLFs, payload.
+            let needed = header_prefix.len() + reply_to.map_or(0, |r| r.len() + 1) + 48 + plen;
+            if self.frame.capacity() - self.frame.len() < needed {
+                // Grow in whole chunks: frames split off a chunk keep sharing its
+                // remainder, where doubling from empty reallocated and copied the
+                // partial frame several times per batch.
+                self.frame.reserve(needed.max(FRAME_CHUNK));
+            }
+            crate::command::encode_message(
+                &mut self.frame,
+                header_prefix,
+                reply_to,
+                header_len,
+                &payload,
+            );
+            self.wire_bytes = self.frame.len();
+        } else {
+            // Reserve room for optional previous CRLF + header + final CRLF.
+            let needed = header_prefix.len() + reply_to.map_or(0, |r| r.len() + 1) + 52;
+            if self.frame.capacity() - self.frame.len() < needed {
+                self.frame.reserve(needed.max(HEADER_CHUNK));
+            }
+            let has_prev = !self.payloads.is_empty();
+            if !has_prev {
+                // Pre-size for a typical 64 KiB batch of 1 KiB messages to avoid
+                // repeated doubling allocations per batch.
+                self.header_ends.reserve(64);
+                self.payloads.reserve(64);
+            }
+            let header_bytes = if needed <= 128 && reply_to.is_none() && header_len.is_none() {
+                // Fast path: assemble the short header on the stack and copy into
+                // `self.frame` in one slice extend instead of 4 separate put_slice calls.
+                let mut stack = [0u8; 128];
+                let mut pos = 0usize;
+                if has_prev {
+                    stack[0] = b'\r';
+                    stack[1] = b'\n';
+                    pos = 2;
+                }
+                let hdr_start = pos;
+                let pfx_len = header_prefix.len();
+                stack[pos..pos + pfx_len].copy_from_slice(header_prefix);
+                pos += pfx_len;
+                let mut size_buf = itoa::Buffer::new();
+                let sz = size_buf.format(plen).as_bytes();
+                stack[pos..pos + sz.len()].copy_from_slice(sz);
+                pos += sz.len();
+                stack[pos] = b'\r';
+                stack[pos + 1] = b'\n';
+                pos += 2;
+                self.frame.extend_from_slice(&stack[..pos]);
+                pos - hdr_start
+            } else {
+                if has_prev {
+                    // Previous message's trailing CRLF was already counted in wire_bytes.
+                    self.frame.put_slice(b"\r\n");
+                }
+                let before = self.frame.len();
+                crate::command::encode_message_header(
+                    &mut self.frame,
+                    header_prefix,
+                    reply_to,
+                    header_len,
+                    plen,
+                );
+                self.frame.len() - before
+            };
+            self.header_ends.push(self.frame.len() as u32);
+            self.payloads.push(payload);
+            self.wire_bytes += header_bytes + plen + 2;
         }
-        crate::command::encode_message(
-            &mut self.frame,
-            header_prefix,
-            reply_to,
-            header_len,
-            payload,
-        );
         self.messages += 1;
-        self.payload_bytes += payload.len();
+        self.payload_bytes += plen;
     }
     pub fn messages(&self) -> usize {
         self.messages
@@ -100,7 +171,7 @@ impl Batch {
         self.messages == 0
     }
     pub fn bytes(&self) -> usize {
-        self.frame.len()
+        self.wire_bytes
     }
 }
 
@@ -278,16 +349,29 @@ impl Sender {
     /// exceed a cap closes the connection exactly as its first over-limit
     /// message would. The batch is always left empty.
     pub fn try_send_batch(&self, batch: &mut Batch) -> Result<bool, CloseReason> {
+        use bytes::BufMut;
         if batch.is_empty() {
             return Ok(self.is_pressured());
         }
-        let bytes = batch.frame.len();
+        let bytes = std::mem::take(&mut batch.wire_bytes);
         let messages = std::mem::take(&mut batch.messages);
         let payload_bytes = std::mem::take(&mut batch.payload_bytes);
-        let command = ServerCommand::Frame {
-            bytes: batch.frame.split().freeze(),
-            messages,
-            payload_bytes,
+        let command = if batch.payloads.is_empty() {
+            ServerCommand::Frame {
+                bytes: batch.frame.split().freeze(),
+                messages,
+                payload_bytes,
+            }
+        } else {
+            batch.frame.put_slice(b"\r\n");
+            ServerCommand::VectoredFrame(Box::new(crate::command::VectoredFrame {
+                headers: batch.frame.split().freeze(),
+                header_ends: std::mem::take(&mut batch.header_ends),
+                payloads: std::mem::take(&mut batch.payloads),
+                wire_bytes: bytes,
+                messages,
+                payload_bytes,
+            }))
         };
         self.admit(bytes, messages, |queue| {
             queue.push_back(Queued { command, bytes })
@@ -943,5 +1027,162 @@ mod tests {
             "Queued grew to {} bytes",
             std::mem::size_of::<Queued>()
         );
+    }
+
+    #[tokio::test]
+    async fn batch_small_payloads_stay_contiguous_frame() {
+        let (tx, mut rx) = test_channel(16);
+        let mut batch = Batch::default();
+        batch.push_message_bytes(b"MSG a 1 ", None, None, bytes::Bytes::from_static(b"hello"));
+        batch.push_message_bytes(
+            b"MSG a 1 ",
+            Some(b"r.1"),
+            None,
+            bytes::Bytes::from_static(b"world"),
+        );
+        assert_eq!(batch.messages(), 2);
+        let expected = b"MSG a 1 5\r\nhello\r\nMSG a 1 r.1 5\r\nworld\r\n";
+        assert_eq!(batch.bytes(), expected.len());
+        tx.try_send_batch(&mut batch).unwrap();
+        assert!(batch.is_empty());
+
+        let mut drained = Vec::new();
+        assert_eq!(
+            rx.recv_batch(&mut drained, 65536).await,
+            Some((expected.len(), 2))
+        );
+        assert_eq!(drained.len(), 1);
+        assert!(matches!(drained[0], ServerCommand::Frame { .. }));
+        assert_eq!(drained[0].wire_len(), expected.len());
+        assert_eq!(drained[0].delivery_stats(), (2, 10));
+        let mut out = Vec::new();
+        drained.pop().unwrap().encode(&mut out);
+        assert_eq!(out, expected);
+    }
+
+    #[tokio::test]
+    async fn batch_large_payloads_use_zero_copy_vectored_frame() {
+        let (tx, mut rx) = test_channel(16);
+        let mut batch = Batch::default();
+        let p1 = bytes::Bytes::from(vec![b'a'; ZERO_COPY_PAYLOAD_BYTES]);
+        let p1_ptr = p1.as_ptr();
+        let p2 = bytes::Bytes::from(vec![b'b'; 1024]);
+        let p2_ptr = p2.as_ptr();
+        let mut hpayload = b"NATS/1.0\r\n\r\n".to_vec();
+        hpayload.resize(600, b'c');
+        let p3 = bytes::Bytes::from(hpayload);
+        let p3_ptr = p3.as_ptr();
+
+        batch.push_message_bytes(b"MSG foo 1 ", None, None, p1);
+        batch.push_message_bytes(b"MSG foo 1 ", Some(b"inbox"), None, p2);
+        batch.push_message_bytes(b"MSG foo 1 ", None, Some(12), p3);
+
+        let mut expected = Vec::new();
+        crate::command::encode_message(
+            &mut expected,
+            b"MSG foo 1 ",
+            None,
+            None,
+            &vec![b'a'; ZERO_COPY_PAYLOAD_BYTES],
+        );
+        crate::command::encode_message(
+            &mut expected,
+            b"MSG foo 1 ",
+            Some(b"inbox"),
+            None,
+            &vec![b'b'; 1024],
+        );
+        let mut expected_h = b"NATS/1.0\r\n\r\n".to_vec();
+        expected_h.resize(600, b'c');
+        crate::command::encode_message(&mut expected, b"MSG foo 1 ", None, Some(12), &expected_h);
+
+        assert_eq!(batch.messages(), 3);
+        assert_eq!(batch.bytes(), expected.len());
+        tx.try_send_batch(&mut batch).unwrap();
+        assert!(batch.is_empty());
+
+        let mut drained = Vec::new();
+        assert_eq!(
+            rx.recv_batch(&mut drained, 65536).await,
+            Some((expected.len(), 3))
+        );
+        assert_eq!(drained.len(), 1);
+        let cmd = drained.pop().unwrap();
+        assert_eq!(cmd.wire_len(), expected.len());
+        assert_eq!(cmd.messages(), 3);
+        assert_eq!(
+            cmd.delivery_stats(),
+            (3, (ZERO_COPY_PAYLOAD_BYTES + 1024 + 600) as u64)
+        );
+        match &cmd {
+            ServerCommand::VectoredFrame(vf) => {
+                assert_eq!(vf.payloads[0].as_ptr(), p1_ptr);
+                assert_eq!(vf.payloads[1].as_ptr(), p2_ptr);
+                assert_eq!(vf.payloads[2].as_ptr(), p3_ptr);
+            }
+            other => panic!("expected VectoredFrame, got {other:?}"),
+        }
+        let mut out = Vec::new();
+        cmd.encode(&mut out);
+        assert_eq!(out, expected);
+    }
+
+    #[tokio::test]
+    async fn batch_mixed_small_and_large_payloads_preserve_wire_order() {
+        let (tx, mut rx) = test_channel(16);
+        let mut batch = Batch::default();
+        let small1 = bytes::Bytes::from_static(b"tiny");
+        let large = bytes::Bytes::from(vec![b'L'; 700]);
+        let small2 = bytes::Bytes::from_static(b"after");
+        let empty = bytes::Bytes::new();
+
+        batch.push_message_bytes(b"MSG s 1 ", None, None, small1.clone());
+        batch.push_message_bytes(b"MSG s 1 ", None, None, large.clone());
+        batch.push_message_bytes(b"MSG s 1 ", None, None, small2.clone());
+        batch.push_message_bytes(b"MSG s 1 ", None, None, empty.clone());
+
+        let mut expected = Vec::new();
+        for p in [&small1, &large, &small2, &empty] {
+            crate::command::encode_message(&mut expected, b"MSG s 1 ", None, None, p);
+        }
+        assert_eq!(batch.messages(), 4);
+        assert_eq!(batch.bytes(), expected.len());
+        tx.try_send_batch(&mut batch).unwrap();
+
+        let mut drained = Vec::new();
+        assert_eq!(
+            rx.recv_batch(&mut drained, 65536).await,
+            Some((expected.len(), 4))
+        );
+        let cmd = drained.pop().unwrap();
+        assert!(matches!(cmd, ServerCommand::VectoredFrame(_)));
+        assert_eq!(cmd.wire_len(), expected.len());
+        let mut out = Vec::new();
+        cmd.encode(&mut out);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn vectored_batch_enforces_pending_limits_and_clears_batch() {
+        let (tx, _rx) = channel(
+            0,
+            Limits {
+                max_bytes: 1000,
+                max_messages: 10,
+                ..Limits::default()
+            },
+        );
+        let mut batch = Batch::default();
+        batch.push_message_bytes(
+            b"MSG x 1 ",
+            None,
+            None,
+            bytes::Bytes::from(vec![b'z'; 1024]),
+        );
+        assert_eq!(
+            tx.try_send_batch(&mut batch),
+            Err(CloseReason::PendingBytes)
+        );
+        assert!(batch.is_empty());
     }
 }

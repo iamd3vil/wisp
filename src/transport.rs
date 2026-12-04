@@ -345,15 +345,37 @@ pub struct LeafTls {
     pub remotes: Vec<Option<LeafClientTls>>,
 }
 
-/// Split one control line (including its terminator) from `buffer`, reading
-/// more input as needed. `refill` runs before every blocking read so callers
+const READ_CHUNK: usize = 64 * 1024;
+const MIN_READ_SPARE: usize = 8 * 1024;
+
+/// Ensure `buffer` has room for at least `min_spare` additional bytes without
+/// abandoning partially filled shared buffers or letting `BytesMut::reserve`
+/// double backing allocations when earlier payload slices are still queued.
+#[inline]
+fn reserve_read_chunk(buffer: &mut bytes::BytesMut, min_spare: usize) {
+    let want_spare = min_spare.max(MIN_READ_SPARE);
+    if buffer.capacity() - buffer.len() >= want_spare {
+        return;
+    }
+    if buffer.try_reclaim(want_spare) {
+        return;
+    }
+    let new_cap = (buffer.len() + want_spare).max(READ_CHUNK);
+    let mut fresh = bytes::BytesMut::with_capacity(new_cap);
+    fresh.extend_from_slice(buffer);
+    *buffer = fresh;
+}
+
+/// Ensure one control line (including its trailing `\n`) is present at the
+/// front of `buffer` and return its byte length, without splitting a `Bytes`
+/// slice out of `buffer`. `refill` runs before every blocking read so callers
 /// can flush batched work first.
-pub async fn read_line<R: AsyncRead + Unpin>(
+pub async fn read_line_len<R: AsyncRead + Unpin>(
     reader: &mut R,
     buffer: &mut bytes::BytesMut,
     max_control_line: usize,
     mut refill: impl FnMut(),
-) -> crate::error::ServerResult<bytes::Bytes> {
+) -> crate::error::ServerResult<usize> {
     use tokio::io::AsyncReadExt;
     loop {
         if let Some(end) = memchr::memchr(b'\n', buffer) {
@@ -362,7 +384,7 @@ pub async fn read_line<R: AsyncRead + Unpin>(
                     "Control line too long".into(),
                 ));
             }
-            return Ok(buffer.split_to(end + 1).freeze());
+            return Ok(end + 1);
         }
         if buffer.len() >= max_control_line {
             return Err(crate::error::ServerError::InvalidProtocol(
@@ -370,13 +392,24 @@ pub async fn read_line<R: AsyncRead + Unpin>(
             ));
         }
         refill();
-        // Reserve a chunk rather than promoting every individual payload into
-        // its own allocation. read_buf initializes only bytes read from TCP.
-        buffer.reserve(64 * 1024);
+        reserve_read_chunk(buffer, 1);
         if reader.read_buf(buffer).await? == 0 {
             return Err(crate::error::ServerError::ClientDisconnected);
         }
     }
+}
+
+/// Split one control line (including its terminator) from `buffer`, reading
+/// more input as needed. `refill` runs before every blocking read so callers
+/// can flush batched work first.
+pub async fn read_line<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buffer: &mut bytes::BytesMut,
+    max_control_line: usize,
+    refill: impl FnMut(),
+) -> crate::error::ServerResult<bytes::Bytes> {
+    let len = read_line_len(reader, buffer, max_control_line, refill).await?;
+    Ok(buffer.split_to(len).freeze())
 }
 
 /// Read a `size`-byte body followed by CRLF; the body shares the read buffer.
@@ -388,7 +421,7 @@ pub async fn read_payload<R: AsyncRead + Unpin>(
     use tokio::io::AsyncReadExt;
     let total = size + 2; // The caller validates max_payload before reserving.
     while buffer.len() < total {
-        buffer.reserve(64 * 1024);
+        reserve_read_chunk(buffer, total - buffer.len());
         if reader.read_buf(buffer).await? == 0 {
             return Err(crate::error::ServerError::ClientDisconnected);
         }
@@ -435,6 +468,22 @@ impl AsyncWrite for Writer {
             Self::Tls(w) => Pin::new(w.as_mut()).poll_write(cx, buf),
         }
     }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+            Self::Tls(w) => Pin::new(w.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(w) => w.is_write_vectored(),
+            Self::Tls(w) => w.is_write_vectored(),
+        }
+    }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(w) => Pin::new(w).poll_flush(cx),
@@ -446,5 +495,75 @@ impl AsyncWrite for Writer {
             Self::Plain(w) => Pin::new(w).poll_shutdown(cx),
             Self::Tls(w) => Pin::new(w.as_mut()).poll_shutdown(cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::{Buf, BytesMut};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn reserve_read_chunk_reclaims_exclusive_and_bounds_shared_growth() {
+        // Exclusive buffer reclaims space in place without growing.
+        let mut buf = BytesMut::with_capacity(READ_CHUNK);
+        buf.extend_from_slice(&vec![b'a'; READ_CHUNK - 1024]);
+        buf.advance(READ_CHUNK - 2048);
+        let ptr_before = buf.as_ptr();
+        reserve_read_chunk(&mut buf, 1);
+        assert!(buf.capacity() - buf.len() >= MIN_READ_SPARE);
+        assert_eq!(buf.capacity(), READ_CHUNK);
+        assert!(buf.as_ptr() <= ptr_before);
+
+        // Shared buffer keeps filling until spare < MIN_READ_SPARE, then allocates
+        // a bounded READ_CHUNK rather than doubling.
+        let mut shared = BytesMut::with_capacity(READ_CHUNK);
+        shared.extend_from_slice(&vec![b'b'; 16 * 1024]);
+        let held = shared.split_to(16 * 1024).freeze();
+        assert_eq!(shared.capacity(), READ_CHUNK - 16 * 1024);
+        reserve_read_chunk(&mut shared, 1);
+        assert_eq!(shared.capacity(), READ_CHUNK - 16 * 1024);
+
+        shared.extend_from_slice(&vec![b'c'; READ_CHUNK - 16 * 1024 - 1024]);
+        let held2 = shared.split_to(shared.len() - 100).freeze();
+        reserve_read_chunk(&mut shared, 1);
+        assert_eq!(shared.len(), 100);
+        assert_eq!(shared.capacity(), READ_CHUNK);
+        drop((held, held2));
+    }
+
+    #[tokio::test]
+    async fn read_line_len_reads_lines_invokes_refill_and_enforces_limit() {
+        let mut input: &[u8] = b"PUB foo 3\r\nbar\r\nPING\r\n";
+        let mut buf = BytesMut::new();
+        let refills = AtomicUsize::new(0);
+        let len = read_line_len(&mut input, &mut buf, 64, || {
+            refills.fetch_add(1, Ordering::Relaxed);
+        })
+        .await
+        .unwrap();
+        assert_eq!(&buf[..len], b"PUB foo 3\r\n");
+        assert_eq!(refills.load(Ordering::Relaxed), 1);
+        buf.advance(len);
+
+        let payload = read_payload(&mut input, &mut buf, 3).await.unwrap();
+        assert_eq!(&payload[..], b"bar");
+
+        let len2 = read_line_len(&mut input, &mut buf, 64, || {
+            refills.fetch_add(1, Ordering::Relaxed);
+        })
+        .await
+        .unwrap();
+        assert_eq!(&buf[..len2], b"PING\r\n");
+        // Already buffered: refill was not invoked again.
+        assert_eq!(refills.load(Ordering::Relaxed), 1);
+
+        let mut too_long: &[u8] = b"0123456789\r\n";
+        let mut buf2 = BytesMut::new();
+        let err = read_line_len(&mut too_long, &mut buf2, 8, || {})
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::error::ServerError::InvalidProtocol(_)));
     }
 }

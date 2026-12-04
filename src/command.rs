@@ -1,6 +1,29 @@
 use bytes::Bytes;
 use std::sync::Arc;
 
+/// Pre-encoded headers interleaved with shared payload slices, written with
+/// `writev` without copying large payloads out of the input buffer.
+#[derive(Debug)]
+pub struct VectoredFrame {
+    /// Contiguous encoded headers: message `i`'s header is
+    /// `headers[prev..header_ends[i]]`, followed by `payloads[i]`. Every header
+    /// after the first begins with the previous message's trailing `\r\n`; the
+    /// final `\r\n` sits at `headers[last_end..]`.
+    pub headers: Bytes,
+    pub header_ends: Vec<u32>,
+    pub payloads: Vec<Bytes>,
+    pub wire_bytes: usize,
+    pub messages: usize,
+    pub payload_bytes: usize,
+}
+
+impl VectoredFrame {
+    #[inline]
+    pub fn slice_count(&self) -> usize {
+        self.payloads.len() * 2 + 1
+    }
+}
+
 /// Commands sent internally from handler/server logic to the client connection task.
 #[derive(Debug)]
 pub enum ServerCommand {
@@ -29,6 +52,9 @@ pub enum ServerCommand {
         messages: usize,
         payload_bytes: usize,
     },
+    /// Several messages whose headers are pre-encoded and whose payloads stay
+    /// in their shared `Bytes` buffers for vectored writes.
+    VectoredFrame(Box<VectoredFrame>),
 }
 
 impl ServerCommand {
@@ -43,6 +69,17 @@ impl ServerCommand {
             }
             Self::Send(bytes) | Self::Frame { bytes, .. } => {
                 buf.put_slice(&bytes);
+                false
+            }
+            Self::VectoredFrame(frame) => {
+                let mut start = 0usize;
+                for (end, payload) in frame.header_ends.iter().zip(&frame.payloads) {
+                    let end = *end as usize;
+                    buf.put_slice(&frame.headers[start..end]);
+                    buf.put_slice(payload);
+                    start = end;
+                }
+                buf.put_slice(&frame.headers[start..]);
                 false
             }
             Self::SendMessage {
@@ -73,10 +110,21 @@ impl ServerCommand {
         }
     }
 
+    /// Number of ready-to-write byte slices if this command needs no encoding.
+    #[inline]
+    pub fn slice_count(&self) -> Option<usize> {
+        match self {
+            Self::Send(_) | Self::SendImmediate(_) | Self::Frame { .. } => Some(1),
+            Self::VectoredFrame(frame) => Some(frame.slice_count()),
+            Self::SendMessage { .. } => None,
+        }
+    }
+
     /// Protocol messages this command carries.
     pub fn messages(&self) -> usize {
         match self {
             Self::Frame { messages, .. } => *messages,
+            Self::VectoredFrame(frame) => frame.messages,
             _ => 1,
         }
     }
@@ -91,6 +139,7 @@ impl ServerCommand {
                 payload_bytes,
                 ..
             } => (*messages as u64, *payload_bytes as u64),
+            Self::VectoredFrame(frame) => (frame.messages as u64, frame.payload_bytes as u64),
         }
     }
 
@@ -100,6 +149,7 @@ impl ServerCommand {
             Self::Send(bytes) | Self::SendImmediate(bytes) | Self::Frame { bytes, .. } => {
                 bytes.len()
             }
+            Self::VectoredFrame(frame) => frame.wire_bytes,
             Self::SendMessage {
                 header_prefix,
                 reply_to,
@@ -124,15 +174,15 @@ impl ServerCommand {
     }
 }
 
-/// Append one `MSG`/`HMSG` frame from borrowed parts. `header_prefix` is
-/// `MSG <subject> <sid> `; a present `header_len` makes it `HMSG`.
+/// Append the control line of a `MSG`/`HMSG` frame (including its trailing CRLF),
+/// without the payload or final CRLF.
 #[inline]
-pub fn encode_message(
+pub fn encode_message_header(
     buf: &mut impl bytes::BufMut,
     header_prefix: &[u8],
     reply_to: Option<&[u8]>,
     header_len: Option<usize>,
-    payload: &[u8],
+    payload_len: usize,
 ) {
     if header_len.is_some() {
         buf.put_u8(b'H');
@@ -147,8 +197,21 @@ pub fn encode_message(
         buf.put_slice(size_buf.format(n).as_bytes());
         buf.put_u8(b' ');
     }
-    buf.put_slice(size_buf.format(payload.len()).as_bytes());
+    buf.put_slice(size_buf.format(payload_len).as_bytes());
     buf.put_slice(b"\r\n");
+}
+
+/// Append one `MSG`/`HMSG` frame from borrowed parts. `header_prefix` is
+/// `MSG <subject> <sid> `; a present `header_len` makes it `HMSG`.
+#[inline]
+pub fn encode_message(
+    buf: &mut impl bytes::BufMut,
+    header_prefix: &[u8],
+    reply_to: Option<&[u8]>,
+    header_len: Option<usize>,
+    payload: &[u8],
+) {
+    encode_message_header(buf, header_prefix, reply_to, header_len, payload.len());
     buf.put_slice(payload);
     buf.put_slice(b"\r\n");
 }
