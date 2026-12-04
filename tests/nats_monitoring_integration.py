@@ -390,7 +390,14 @@ class NatsMonitoringTests(unittest.TestCase):
         for _ in range(3):
             pub.send(b'PUB cross.topic 5\r\nhello\r\n')
         pub.flush()
-        self.assertEqual(len(sub.flush()), 3)
+        # A PONG from n0 does not mean n1 has the messages yet: the route
+        # frame can still be in flight, as with nats-server. Wait briefly.
+        received = len(sub.flush())
+        deadline = time.time() + 2
+        while received < 3 and time.time() < deadline:
+            time.sleep(0.01)
+            received += len(sub.flush())
+        self.assertEqual(received, 3)
 
         rz0_after = wait_json(
             n0.http,
