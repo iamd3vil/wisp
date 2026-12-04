@@ -92,7 +92,6 @@ impl Batch {
         header_len: Option<usize>,
         payload: bytes::Bytes,
     ) {
-        use bytes::BufMut;
         let plen = payload.len();
         if plen < ZERO_COPY_PAYLOAD_BYTES && self.payloads.is_empty() {
             // Upper bound: H, prefix, reply and space, two sizes, CRLFs, payload.
@@ -124,44 +123,14 @@ impl Batch {
                 self.header_ends.reserve(64);
                 self.payloads.reserve(64);
             }
-            let header_bytes = if needed <= 128 && reply_to.is_none() && header_len.is_none() {
-                // Fast path: assemble the short header on the stack and copy into
-                // `self.frame` in one slice extend instead of 4 separate put_slice calls.
-                let mut stack = [0u8; 128];
-                let mut pos = 0usize;
-                if has_prev {
-                    stack[0] = b'\r';
-                    stack[1] = b'\n';
-                    pos = 2;
-                }
-                let hdr_start = pos;
-                let pfx_len = header_prefix.len();
-                stack[pos..pos + pfx_len].copy_from_slice(header_prefix);
-                pos += pfx_len;
-                let mut size_buf = itoa::Buffer::new();
-                let sz = size_buf.format(plen).as_bytes();
-                stack[pos..pos + sz.len()].copy_from_slice(sz);
-                pos += sz.len();
-                stack[pos] = b'\r';
-                stack[pos + 1] = b'\n';
-                pos += 2;
-                self.frame.extend_from_slice(&stack[..pos]);
-                pos - hdr_start
-            } else {
-                if has_prev {
-                    // Previous message's trailing CRLF was already counted in wire_bytes.
-                    self.frame.put_slice(b"\r\n");
-                }
-                let before = self.frame.len();
-                crate::command::encode_message_header(
-                    &mut self.frame,
-                    header_prefix,
-                    reply_to,
-                    header_len,
-                    plen,
-                );
-                self.frame.len() - before
-            };
+            let mut w = crate::small_copy::SpareWriter::new(&mut self.frame, needed);
+            if has_prev {
+                // Previous message's trailing CRLF was already counted in wire_bytes.
+                w.put_crlf();
+            }
+            crate::command::write_message_header(&mut w, header_prefix, reply_to, header_len, plen);
+            let total_written = w.finish();
+            let header_bytes = total_written - if has_prev { 2 } else { 0 };
             self.header_ends.push(self.frame.len() as u32);
             self.payloads.push(payload);
             self.wire_bytes += header_bytes + plen + 2;
@@ -354,7 +323,6 @@ impl Sender {
     /// exceed a cap closes the connection exactly as its first over-limit
     /// message would. The batch is always left empty.
     pub fn try_send_batch(&self, batch: &mut Batch) -> Result<bool, CloseReason> {
-        use bytes::BufMut;
         if batch.is_empty() {
             return Ok(self.is_pressured());
         }
@@ -363,7 +331,7 @@ impl Sender {
         let payload_bytes = std::mem::take(&mut batch.payload_bytes);
         let command = if batch.payloads.is_empty() {
             let frame_bytes = if bytes < COMPACT_BATCH_BYTES {
-                let copy = bytes::Bytes::copy_from_slice(&batch.frame);
+                let copy = crate::small_copy::copy_to_bytes_small(&batch.frame);
                 batch.frame.clear();
                 copy
             } else {
@@ -383,12 +351,12 @@ impl Sender {
             let mut start = 0usize;
             for (&end, payload) in batch.header_ends.iter().zip(&batch.payloads) {
                 let end = end as usize;
-                compact.put_slice(&batch.frame[start..end]);
-                compact.put_slice(payload);
+                crate::small_copy::extend_small(&mut compact, &batch.frame[start..end]);
+                crate::small_copy::extend_small(&mut compact, payload);
                 start = end;
             }
-            compact.put_slice(&batch.frame[start..]);
-            compact.put_slice(b"\r\n");
+            crate::small_copy::extend_small(&mut compact, &batch.frame[start..]);
+            crate::small_copy::extend_small(&mut compact, b"\r\n");
             batch.frame.clear();
             batch.header_ends.clear();
             batch.payloads.clear();
@@ -400,7 +368,7 @@ impl Sender {
                 payload_bytes,
             }
         } else {
-            batch.frame.put_slice(b"\r\n");
+            crate::small_copy::extend_small(&mut batch.frame, b"\r\n");
             ServerCommand::Frame {
                 bytes: batch.frame.split().freeze(),
                 vectored: Some(Box::new(crate::command::VectoredParts {

@@ -1,3 +1,4 @@
+use crate::small_copy::{ByteBuf, SpareWriter, extend_small};
 use bytes::Bytes;
 use std::sync::Arc;
 
@@ -49,29 +50,29 @@ pub enum ServerCommand {
 
 #[cold]
 #[inline(never)]
-fn encode_vectored(buf: &mut impl bytes::BufMut, headers: &[u8], parts: &VectoredParts) {
+fn encode_vectored(buf: &mut impl ByteBuf, headers: &[u8], parts: &VectoredParts) {
     let mut start = 0usize;
     for (end, payload) in parts.header_ends.iter().zip(&parts.payloads) {
         let end = *end as usize;
-        buf.put_slice(&headers[start..end]);
-        buf.put_slice(payload);
+        extend_small(buf, &headers[start..end]);
+        extend_small(buf, payload);
         start = end;
     }
-    buf.put_slice(&headers[start..]);
+    extend_small(buf, &headers[start..]);
 }
 
 impl ServerCommand {
     /// Append the complete wire frame. Returns whether the command must end
     /// the current writer batch.
     #[inline]
-    pub fn encode(self, buf: &mut impl bytes::BufMut) -> bool {
+    pub fn encode(self, buf: &mut impl ByteBuf) -> bool {
         match self {
             Self::SendImmediate(bytes) => {
-                buf.put_slice(&bytes);
+                extend_small(buf, &bytes);
                 true
             }
             Self::Send(bytes) => {
-                buf.put_slice(&bytes);
+                extend_small(buf, &bytes);
                 false
             }
             Self::Frame {
@@ -80,7 +81,7 @@ impl ServerCommand {
                 if let Some(parts) = vectored {
                     encode_vectored(buf, &bytes, &parts);
                 } else {
-                    buf.put_slice(&bytes);
+                    extend_small(buf, &bytes);
                 }
                 false
             }
@@ -191,46 +192,55 @@ impl ServerCommand {
     }
 }
 
-/// Append the control line of a `MSG`/`HMSG` frame (including its trailing CRLF),
-/// without the payload or final CRLF.
-#[inline]
-pub fn encode_message_header(
-    buf: &mut impl bytes::BufMut,
+/// Maximum overhead bytes for a `MSG`/`HMSG` control line (excluding
+/// `header_prefix` and `reply_to`): `H` (1) + reply space (1) + header_len (20)
+/// + space (1) + payload_len (20) + `\r\n` (2) = 45 bytes.
+pub const MAX_HEADER_OVERHEAD: usize = 46;
+
+#[inline(always)]
+pub(crate) fn write_message_header<B: ByteBuf>(
+    w: &mut SpareWriter<'_, B>,
     header_prefix: &[u8],
     reply_to: Option<&[u8]>,
     header_len: Option<usize>,
     payload_len: usize,
 ) {
     if header_len.is_some() {
-        buf.put_u8(b'H');
+        w.put_u8(b'H');
     }
-    buf.put_slice(header_prefix);
+    w.put_slice(header_prefix);
     if let Some(reply) = reply_to {
-        buf.put_slice(reply);
-        buf.put_u8(b' ');
+        w.put_slice(reply);
+        w.put_u8(b' ');
     }
-    let mut size_buf = itoa::Buffer::new();
     if let Some(n) = header_len {
-        buf.put_slice(size_buf.format(n).as_bytes());
-        buf.put_u8(b' ');
+        w.put_usize(n);
+        w.put_u8(b' ');
     }
-    buf.put_slice(size_buf.format(payload_len).as_bytes());
-    buf.put_slice(b"\r\n");
+    w.put_usize(payload_len);
+    w.put_crlf();
 }
 
 /// Append one `MSG`/`HMSG` frame from borrowed parts. `header_prefix` is
 /// `MSG <subject> <sid> `; a present `header_len` makes it `HMSG`.
 #[inline]
 pub fn encode_message(
-    buf: &mut impl bytes::BufMut,
+    buf: &mut impl ByteBuf,
     header_prefix: &[u8],
     reply_to: Option<&[u8]>,
     header_len: Option<usize>,
     payload: &[u8],
 ) {
-    encode_message_header(buf, header_prefix, reply_to, header_len, payload.len());
-    buf.put_slice(payload);
-    buf.put_slice(b"\r\n");
+    let needed = header_prefix.len()
+        + reply_to.map_or(0, |r| r.len())
+        + MAX_HEADER_OVERHEAD
+        + payload.len()
+        + 2;
+    let mut w = SpareWriter::new(buf, needed);
+    write_message_header(&mut w, header_prefix, reply_to, header_len, payload.len());
+    w.put_slice(payload);
+    w.put_crlf();
+    w.finish();
 }
 
 /// Where a publication entered this server.

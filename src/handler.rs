@@ -612,7 +612,7 @@ impl Drop for PlanLease<'_> {
         if let Some(last) = local.last_dispatch.as_mut()
             && last.plan.is_none()
             && last.generation == self.generation
-            && last.subject == self.subject
+            && crate::small_copy::str_eq_small(&last.subject, self.subject)
         {
             last.plan = self.plan.take();
         }
@@ -973,7 +973,7 @@ impl ClientHandler {
             let mut local = self.local.lock().unwrap();
             if let Some(last) = local.last_dispatch.as_mut()
                 && last.generation == generation
-                && last.subject == subject
+                && crate::small_copy::str_eq_small(&last.subject, subject)
                 && let Some(plan) = last.plan.take()
             {
                 return lease(generation, plan, true);
@@ -1092,7 +1092,10 @@ impl ClientHandler {
     fn remember(&self, subject: &str, generation: u64, plan: &Arc<DispatchPlan>) {
         let mut local = self.local.lock().unwrap();
         match local.last_dispatch.as_mut() {
-            Some(last) if last.subject == subject && last.generation == generation => {
+            Some(last)
+                if last.generation == generation
+                    && crate::small_copy::str_eq_small(&last.subject, subject) =>
+            {
                 last.plan = Some(plan.clone());
             }
             Some(last) => {
@@ -1259,10 +1262,9 @@ impl ClientHandler {
             stall_budget,
             pending,
         } = &mut *local;
-        let Some(last) = last_dispatch
-            .as_mut()
-            .filter(|last| last.generation == generation && last.subject == subject)
-        else {
+        let Some(last) = last_dispatch.as_mut().filter(|last| {
+            last.generation == generation && crate::small_copy::str_eq_small(&last.subject, subject)
+        }) else {
             return Some(None);
         };
         let Some(plan) = last.plan.as_deref() else {
@@ -1740,7 +1742,7 @@ impl NatsServerHandler for ClientHandler {
                 }
             }
         }
-        let reply = reply_to.map(|s| Bytes::copy_from_slice(s.as_bytes()));
+        let reply = reply_to.map(|s| crate::small_copy::copy_to_bytes_small(s.as_bytes()));
         let mut delivered = 0u64;
         let mut delivered_bytes = 0u64;
         let mut client_delivered = 0u64;

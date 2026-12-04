@@ -362,7 +362,7 @@ fn reserve_read_chunk(buffer: &mut bytes::BytesMut, min_spare: usize) {
     }
     let new_cap = (buffer.len() + want_spare).max(READ_CHUNK);
     let mut fresh = bytes::BytesMut::with_capacity(new_cap);
-    fresh.extend_from_slice(buffer);
+    crate::small_copy::extend_small(&mut fresh, buffer);
     *buffer = fresh;
 }
 

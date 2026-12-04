@@ -909,7 +909,7 @@ impl<H: NatsServerHandler + Clone> ClientConnectionLogic<H> {
         )
         .await?;
         line_buf.clear();
-        line_buf.extend_from_slice(&self.read_buffer[..len]);
+        crate::small_copy::extend_small(line_buf, &self.read_buffer[..len]);
         self.read_buffer.advance(len);
         Ok(())
     }

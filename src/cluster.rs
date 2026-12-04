@@ -950,7 +950,7 @@ impl<H: NatsServerHandler + Clone, R: AsyncRead + Unpin> Session<'_, H, R> {
             )
             .await?;
             line_buf.clear();
-            line_buf.extend_from_slice(&self.buffer[..len]);
+            crate::small_copy::extend_small(&mut line_buf, &self.buffer[..len]);
             self.buffer.advance(len);
             let line = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
             let line = line.strip_suffix(b"\r").unwrap_or(line);

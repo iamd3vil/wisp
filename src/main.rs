@@ -19,6 +19,7 @@ mod protocol;
 mod resources;
 mod security;
 mod server;
+mod small_copy;
 mod transport;
 mod x509;
 
