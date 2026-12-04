@@ -121,11 +121,14 @@ The other limits, timeouts and the file key for each are in
 ## Delivery and slow consumers
 
 Each connection has an output queue that a writer task drains in batches of up
-to 64 KiB. When a subject has a single subscriber, the publisher encodes its
-messages into one frame and hands it over every 1,024 messages or 64 KiB, or
-sooner when it runs out of input to read. Fan-out and queue groups queue each
-delivery on its own. Frames a publisher is still filling don't count against
-the subscriber's limits yet.
+to 64 KiB. When a subject has a single subscriber (or a single route), the
+publisher batches its messages into one frame and hands it over every 1,024
+messages or 64 KiB, or sooner when it runs out of input to read. Payloads under
+512 bytes are copied into a contiguous buffer; payloads of 512 bytes or more
+keep their headers in a separate buffer and leave the payload in its shared
+read-buffer chunk so the writer can flush them with `writev` without copying.
+Fan-out and queue groups queue each delivery on its own. Frames a publisher is
+still filling don't count against the subscriber's limits yet.
 
 Once a subscriber has half its limit queued, capped at 4 MiB or 32,768 messages,
 publishers sending to it wait for up to 2 ms at a time, and no more than 10 ms

@@ -28,15 +28,21 @@ is reserved before acquiring a recipient's queue lock; rejected admissions refun
 the reservation. The writer swaps queued work into a private buffer in constant
 time and assembles batches after releasing the lock. Private queued commands still
 count toward every pending limit, and older work is written before newly queued work.
-A publisher whose subject has exactly one plain subscriber encodes its deliveries
-into one wire frame and admits the frame as a single queue entry once it holds
-1024 messages or 64 KiB, and earlier before the connection blocks on input, waits
-for a pressured recipient, processes a non-publish command, or emits anything to
-itself. Fan-out, queue-group, and no-responders deliveries admit directly, after
-any held deliveries, so each publisher's wire order is preserved. Held deliveries
-are not yet counted against the recipient's or the aggregate pending limits; one
-batch admission checks the whole frame against both caps, counting every message
-it carries, and closes the recipient if it does not fit.
+A publisher whose subject has exactly one plain subscriber (or a single route)
+batches its deliveries into one wire frame and admits the frame as a single
+queue entry once it holds 1024 messages or 64 KiB, and earlier before the
+connection blocks on input, waits for a pressured recipient, processes a
+non-publish command, yields cooperatively (at least every 1024 messages or
+128 KiB of payload bytes), or emits anything to itself. Payloads smaller than
+512 bytes are encoded into a contiguous 72 KiB frame chunk; payloads of 512
+bytes or more keep pre-encoded headers in a separate 4 KiB header chunk and
+retain zero-copy slices into bounded 64 KiB read-buffer chunks so the writer
+flushes them with `writev` (in batches of up to 128 `IoSlice`s) without copying
+payloads. Fan-out, queue-group, and no-responders deliveries admit directly,
+after any held deliveries, so each publisher's wire order is preserved. Held
+deliveries are not yet counted against the recipient's or the aggregate pending
+limits; one batch admission checks the whole frame against both caps, counting
+every message it carries, and closes the recipient if it does not fit.
 
 Because a frame costs the recipient only its protocol bytes, a deep backlog no
 longer needs a queue entry per message. The default pending-message limit is

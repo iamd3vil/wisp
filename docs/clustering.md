@@ -61,7 +61,11 @@ Structural cluster settings (enabling or disabling `cluster`, `name`, `host`,
 restart; a reload that changes them is rejected. `cluster.tls` can be reloaded
 on SIGHUP. Route connections use the same output limits, write deadline, and
 heartbeat interval as client connections, taken from the configuration in force
-when the route was accepted.
+when the route was accepted. When a subject's only recipient is a route, the
+publisher batches routed messages up to 1,024 messages or 64 KiB, keeping
+payloads of 512 bytes or more zero-copy for vectored socket writes (`writev`),
+and both client and route readers cooperatively flush and yield at least every
+1,024 messages or 128 KiB of message bodies.
 
 ## Route TLS
 
