@@ -7,10 +7,9 @@ persistence are out of scope, so a message nobody is subscribed to is gone.
 
 ## Quick start
 
-Each [release](https://github.com/iamd3vil/wisp/releases) provides a single
-fully static Linux x86_64 binary (`wisp-Linux-x86_64`) that runs on any x86_64
-Linux without a glibc dependency. The same release is published as an image on
-GitHub's container registry:
+Each [release](https://github.com/iamd3vil/wisp/releases) has one fully static
+Linux x86_64 binary, `wisp-Linux-x86_64`, which runs on any x86_64 Linux. The
+same release is published as an image on GitHub's container registry:
 
 ```bash
 docker run --rm -p 4222:4222 ghcr.io/iamd3vil/wisp:latest
