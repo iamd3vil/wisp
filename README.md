@@ -7,11 +7,10 @@ persistence are out of scope, so a message nobody is subscribed to is gone.
 
 ## Quick start
 
-Each [release](https://github.com/iamd3vil/wisp/releases) has two Linux x86_64
-binaries. `wisp-Linux-x86_64` needs glibc 2.34 or newer (Ubuntu 22.04, Debian
-12, RHEL 9). `wisp-Linux-musl-x86_64` is fully static and runs anywhere, but is
-about 25% slower with small messages because of musl's `memcpy`. The same
-release is published as an image on GitHub's container registry:
+Each [release](https://github.com/iamd3vil/wisp/releases) provides a single
+fully static Linux x86_64 binary (`wisp-Linux-x86_64`) that runs on any x86_64
+Linux without a glibc dependency. The same release is published as an image on
+GitHub's container registry:
 
 ```bash
 docker run --rm -p 4222:4222 ghcr.io/iamd3vil/wisp:latest
