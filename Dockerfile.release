@@ -1,7 +1,7 @@
-# Release image: packages the glibc binary built by the Release workflow instead
-# of compiling it again. Build context is a directory holding that `wisp`.
-# distroless/cc provides glibc and libgcc and runs as a non-root user.
-FROM gcr.io/distroless/cc-debian12:nonroot
+# Release image: packages the static binary built by the Release workflow
+# instead of compiling it again. Build context is a directory holding `wisp`.
+# distroless/static has no libc and runs as a non-root user.
+FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --chmod=755 wisp /usr/local/bin/wisp
 

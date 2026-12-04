@@ -11,21 +11,13 @@ releases:
       - "README.md"
       - "LICENSE"
     builds:
-      # glibc build: the recommended binary. Needs glibc 2.34 or newer.
-      - command: "cargo build --locked --profile dist --target x86_64-unknown-linux-gnu"
-        artifact: "target/x86_64-unknown-linux-gnu/dist/wisp"
-        bin_name: "wisp"
-        archive_name: "wisp-Linux-x86_64"
-        archive_format: "tar_gz"
-        name: "Linux glibc build"
-      # Fully static build for older or musl-based systems. musl's memcpy makes
-      # small-message throughput about 25% lower than the glibc build.
+      # Fully static Linux x86_64 binary (musl).
       - command: "cargo build --locked --profile dist --target x86_64-unknown-linux-musl"
         artifact: "target/x86_64-unknown-linux-musl/dist/wisp"
         bin_name: "wisp"
-        archive_name: "wisp-Linux-musl-x86_64"
+        archive_name: "wisp-Linux-x86_64"
         archive_format: "tar_gz"
-        name: "Linux musl build"
+        name: "Linux static build"
 changelog:
   format: "github"
   exclude:
